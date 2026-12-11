@@ -1,5 +1,8 @@
 # Building the Multikernel Kernel
 
+> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build (`etc/reference-build.conf`); on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
+
+
 ## Fork constant (REQUIRED for child pools > ~64G)
 
 The multikernel identity page table allocates one page-table page per GB of
@@ -52,75 +55,47 @@ tooling variant. `mk-susboot/install.sh` maps `kali*` → `deb` automatically.
 
 ---
 
-## Step 1: Build the kernel (adapted from multikernel.io Getting Started)
+## Step 1: Build the kernel
+
+The installer runs this for you. By hand:
 
 ```bash
-# 1. Fetch the pinned source
-git clone --filter=blob:none https://github.com/multikernel/linux.git /opt/multikernel/linux
-cd /opt/multikernel/linux
-git checkout 4bc24ec0b394
-
-# 2. Base config, then merge the PROJ-MK-ULTRA fragment
-#    Base is vanilla defconfig BY DESIGN - distro-seeded configs drop most
-#    symbols on vanilla source (evaluated and removed as a misfeature).
-#    Manual review step: MENUCONFIG=1 ./build-multikernel.sh launches
-#    menuconfig after the merge - review/toggle, SAVE, build continues.
-make defconfig
-scripts/kconfig/merge_config.sh -m .config \
-    /home/<you>/proj-mk-ultra/config/multikernel-proj-mk-ultra.fragment
-make olddefconfig
-
-# 3. VERIFY the required flags before compiling (non-negotiable)
-for opt in CONFIG_MULTIKERNEL=y CONFIG_OF=y CONFIG_OF_OVERLAY=y CONFIG_KEXEC=y; do
-    grep -q "^${opt}$" .config || { echo "MISSING: ${opt}"; exit 1; }
-done
-grep -qE "^CONFIG_MULTIKERNEL_VSOCKETS=(y|m)$" .config || { echo "MISSING: VSOCKETS"; exit 1; }
-# Config visibility (verified here and by every zgrep check in this repo):
-grep -q "^CONFIG_IKCONFIG=y$" .config && grep -q "^CONFIG_IKCONFIG_PROC=y$" .config \
-    || { echo "MISSING: IKCONFIG/IKCONFIG_PROC"; exit 1; }
-
-# 4. Build and install
-make -j"$(nproc)"
-sudo make modules_install install
+sudo pre-install/build-multikernel.sh                 # base = running kernel config (default)
+sudo pre-install/build-multikernel.sh --base running-local   # faster: only loaded modules
+sudo pre-install/build-multikernel.sh --menuconfig --config-only   # review, don't build
 ```
 
-## Step 2: Boot entry (systemd-boot)
+What it does:
 
-Create `/boot/loader/entries/multikernel.conf`:
+1. clone `multikernel/linux` and check out the chosen track: `--track latest` (upstream master, the default - the kernel current kerf releases are developed against) or `--track pinned` (`KERNEL_PINNED_COMMIT`, the reference build). Apply `patches/*.patch` (idempotent; on `latest` a patch that no longer applies is skipped with a warning). The built commit and its date are recorded so the installer can install the matching kerf
+2. base config from the **running kernel** (upstream's recommended path - keeps your root filesystem, dm-crypt, NVMe and GPU drivers; v1 used vanilla `defconfig`, which lacks e.g. btrfs), clear distro signing-key paths, `LOCALVERSION=-mkultra`
+3. merge `config/multikernel-proj-mk-ultra.fragment`, then enable the child's disk/filesystem drivers from `config/child-drivers.list` as modules wherever the base config has them off (includes the `MEMORY_HOTPLUG` / `MEMORY_HOTREMOVE` / `CONTIG_ALLOC` dependencies without which `CONFIG_MULTIKERNEL` is silently dropped, plus `CONFIG_MKTTY` and both Intel and AMD IOMMU)
+4. verify every required option and that this host's root filesystem driver is present
+5. build with a RAM-aware job count, install explicitly to `/boot/vmlinuz-<kver>` (+ System.map, config) and build the initramfs with this distro's tool (mkinitcpio / dracut / initramfs-tools)
 
-```
-title   Arch Linux Multi-Kernel (PROJ-MK-ULTRA)
-linux   /vmlinuz-7.0.0-mk2-g4bc24ec0b394
-initrd  /initramfs-7.0.0-mk2-g4bc24ec0b394.img
-options root=<YOUR-ROOT> rw intel_iommu=on iommu=pt movablecore=116G nouveau.config=NvGpuRm=1
-```
+## Step 2: Boot entries
 
-Then rebuild the initramfs **at the installed path** (`mkinitcpio -P` does
-not cover non-packaged kernels):
+`sudo mkultra boot-entries refresh` (the installer does this) writes two entries -
+"PROJ-MK-ULTRA - host only" and "PROJ-MK-ULTRA - isolated agent" - for
+systemd-boot or GRUB. The options line is your current kernel command line
+plus the IOMMU parameter for your CPU vendor and `movablecore=` if configured.
+Preview: `sudo mkultra boot-entries preview`.
 
-```bash
-sudo mkinitcpio --kernel 7.0.0-mk2-g4bc24ec0b394 \
-    -g /boot/initramfs-7.0.0-mk2-g4bc24ec0b394.img
-```
-
-Verify after reboot: `uname -r` contains `mk2`; `zgrep -E "^CONFIG_(MULTIKERNEL|OF)=" /proc/config.gz` both `=y`.
+Verify after reboot: `uname -r` ends in `-mkultra`; `sudo mkultra detect` shows `multikernel: yes`.
 
 ## Module signing note (honest scope)
 
-Self-built kernels ship unsigned modules. `enforce-module-signing.sh`
-probes for this and refuses `module.sig_enforce=1` if boot-critical modules
-(nouveau) are unsigned — enforcing would break the next boot. Options:
+Distro-seeded configs usually set `CONFIG_MODULE_SIG_ALL=y`, so the build signs its own modules. `enforce-module-signing.sh` only ever adds `module.sig_enforce=1` to the PROJ-MK-ULTRA entries, and refuses while unsigned modules remain — enforcing would break the next boot. Options:
 (a) build with `CONFIG_MODULE_SIG_ALL=y` + `CONFIG_MODULE_SIG_KEY` pointing at
 a generated key; (b) Secure Boot hosts: enroll via `mokutil --import` (MOK
-trust chain); (c) leave `MODULE_SIGNING_ENFORCE=false` until (a)/(b) are done.
+trust chain - for MODULES; the kernel image itself must also be signed for
+the firmware to boot it, which this project does not automate); (c) leave `MODULE_SIGNING_ENFORCE=false` until (a)/(b) are done.
 The trust chain (key → kernel) is what matters — a generated key alone
 signs nothing the kernel will accept.
 
-## Repo entry scripts (sequential)
+## Entry points
 
-`1_pre-install.sh` (repo root) → deps, clone/pin, fragment merge, build, install, boot entry, human checklist.
-`2_setup.sh` (repo root) → the 8-phase wizard — run AFTER rebooting into the built kernel.
-Optional build env: `MENUCONFIG=1` (manual config review before build).
+`sudo ./install` (interactive, resumable) and `sudo mkultra ...`. `1_pre-install.sh` / `2_setup.sh` forward to the installer.
 
 ## Upstream relationship
 

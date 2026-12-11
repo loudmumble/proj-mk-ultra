@@ -1,0 +1,31 @@
+[Unit]
+Description=PROJ-MK-ULTRA: reserve the child resource pool early (host-only boot)
+Documentation=file://@PREFIX@/README.md
+# Large pools need contiguous ZONE_MOVABLE memory, which only exists before
+# the session pins pages. Host-only boots with movablecore= reserve early so
+# a later 'mkultra launch' succeeds. Autolaunch boots do this themselves.
+ConditionKernelCommandLine=movablecore
+ConditionKernelCommandLine=!mkultra.autolaunch
+ConditionPathExists=/etc/mkultra/mkultra.conf
+DefaultDependencies=no
+RequiresMountsFor=/var/lib/mkultra /var/log/mkultra @PREFIX@
+After=local-fs.target systemd-modules-load.service
+# Deliberately NOT ordered before the display manager or multi-user.target:
+# reserving a large pool can take a minute or more, and the login screen
+# must never wait for it (a slow reservation would look like a dead boot).
+Before=shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# --boot: nothing is reserved until the smoke test has passed on this machine
+ExecStart=@PREFIX@/bin/mkultra pool apply --boot
+# Shutdown: stop children, but do not hand the pool back first - the machine
+# is going down anyway and returning tens of GB only delays the power-off.
+ExecStop=@PREFIX@/bin/mkultra stop --all --quiet
+TimeoutStartSec=180
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

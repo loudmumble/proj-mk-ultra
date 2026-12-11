@@ -1,561 +1,464 @@
 #!/usr/bin/env bash
-# install-child-kernel.sh - Install child kernel to secondary disk
-# SUSPICIOUS Framework: Pre-Installation
+# install-child-kernel.sh - install the child OS onto the partitioned child disk
 #
-# Installs:
-# - Multikernel kernel to boot partition
-# - Minimal root filesystem to root partition
-# - User data directory structure to user data partition
+# What the child gets:
+#   - a minimal base system (Arch: pacstrap, Debian/Ubuntu: debootstrap,
+#     Fedora: dnf --installroot); default = same family as the host
+#   - the HOST-BUILT multikernel kernel's modules (the child boots that same
+#     kernel image via kerf load; no distro kernel is installed)
+#   - fstab, hostname, root + 'agent' user, console login on mktty0
+#   - no network services; an nftables drop-all ruleset that the CHILD
+#     kernel loads at its own boot
 #
-# Usage: sudo ./install-child-kernel.sh
+# Safety: everything is configured OFFLINE against the mounted child root
+# (systemctl --root, plain files). Nothing here runs a command that could
+# change the host's firewall, services or network - the v1 script's
+# 'chroot ... iptables -P ... DROP' hit the HOST netfilter. The root
+# partition is always freshly formatted or empty when this runs, so the
+# tree it works in holds only what the package manager just put there.
+#
+# --ram builds the same system into a directory instead of onto a disk and
+# packs it as an initramfs (/var/lib/mkultra/child/ramroot-<kver>.img,
+# CHILD_ROOT_MODE=ram): the whole child OS lives in the child's memory. No
+# disk, no device handover, nothing to erase - the middle test stage
+# between the smoke test and a disk-rooted child. Everything written inside
+# such a child is gone when it stops.
+#
+# NVIDIA (CHILD_NVIDIA=auto|true|false, or --nvidia / --no-nvidia): when an
+# NVIDIA GPU is among the child's devices, the child also gets NVIDIA's
+# user-space (nvidia-utils) and NVIDIA's open kernel modules, compiled here
+# against the multikernel kernel and placed ONLY in the child's module
+# directory. The host never installs or loads them, so the host kernel
+# stays untainted. Arch only for now.
+#
+# Usage: sudo pre-install/install-child-kernel.sh [--ram] [--distro auto|arch|debian|fedora]
+#                         [--nvidia | --no-nvidia]
+#                         [--password-file FILE | --no-password] [--dry-run]
 
 set -euo pipefail
-
-# Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-NC='\033[0m'
-BOLD='\033[1m'
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONFIG_FILE="${SCRIPT_DIR}/../etc/proj-mk-ultra.conf"
+# shellcheck source=../lib/common.sh
+. "${SCRIPT_DIR}/../lib/common.sh"
+. "${SCRIPT_DIR}/../lib/detect.sh"
+. "${SCRIPT_DIR}/../lib/backend.sh"
+mk_load_config
 
-if [ -f "${CONFIG_FILE}" ]; then
-    source "${CONFIG_FILE}"
+DISTRO="${CHILD_DISTRO:-auto}"; PWFILE=""; NOPW=0; RAM=0; NV="${CHILD_NVIDIA:-auto}"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --distro) DISTRO="$2"; shift ;;
+        --password-file) PWFILE="$2"; shift ;;
+        --no-password) NOPW=1 ;;
+        --ram) RAM=1 ;;
+        --nvidia) NV=true ;;
+        --no-nvidia) NV=false ;;
+        --dry-run) MK_DRY_RUN=1 ;;
+        -h|--help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) mk_die "unknown option: $1" ;;
+    esac
+    shift
+done
+
+mk_require_root
+mk_detect_load
+# run by hand before any scan was saved: scan now
+[ -n "${DET_DISTRO_ID:-}" ] || { mk_detect_all >/dev/null 2>&1 || true; mk_detect_load; }
+: "${DET_DISTRO_ID:=unknown}" "${DET_DISTRO_FAMILY:=unknown}" "${DET_DISTRO_CODENAME:=}"
+[ "${DISTRO}" = auto ] && DISTRO="${DET_DISTRO_FAMILY:-unknown}"
+case "${DISTRO}" in arch|debian|fedora) ;; *) mk_die "unsupported child distro '${DISTRO}' (arch|debian|fedora)" ;; esac
+
+# PCI devices the child is configured to get, and whether one is an NVIDIA GPU
+child_pci_devices() { local d; for d in ${CHILD_DEVICES:-}; do mk_is_pci "${d}" && echo "${d}"; done; return 0; }
+has_nvidia_gpu() {
+    local d
+    for d in $(child_pci_devices); do
+        [ "$(cat "/sys/bus/pci/devices/${d}/vendor" 2>/dev/null)" = 0x10de ] \
+            && [[ "$(cat "/sys/bus/pci/devices/${d}/class" 2>/dev/null)" == 0x03* ]] && return 0
+    done
+    return 1
+}
+case "${NV}" in
+    auto) if has_nvidia_gpu; then NV=true; else NV=false; fi ;;
+    true|false) ;;
+    *) mk_die "CHILD_NVIDIA must be auto, true or false (is '${NV}')" ;;
+esac
+if [ "${NV}" = true ] && [ "${DISTRO}" != arch ]; then
+    mk_warn "the NVIDIA driver for the child is only implemented for an Arch child so far - continuing without it (the GPU will be visible in the child but not usable for compute)"
+    NV=false
+fi
+if [ "${MK_DRY_RUN:-0}" = 1 ]; then
+    if [ "${RAM}" = 1 ]; then echo "  [dry-run] would build a minimal ${DISTRO} system in ${MK_STATE}/child/ramroot.build and pack it as an in-memory root image,"
+    else echo "  [dry-run] would install a minimal ${DISTRO} system on ${CHILD_ROOT_DEVICE:-<the new root partition>} (${CHILD_ROOT_FS}),"; fi
+    echo "            copy the modules of ${HOST_KERNEL_VERSION:-<the multikernel kernel>} and firmware, write fstab/hostname/console login,"
+    echo "            mask all network services, enable a drop-all nftables ruleset, create the user 'agent',"
+    echo "            and build the child initramfs"
+    exit 0
+fi
+KVER="${HOST_KERNEL_VERSION:-}"
+[ -n "${KVER}" ] && [ -d "/lib/modules/${KVER}" ] || mk_die "multikernel kernel not installed (HOST_KERNEL_VERSION='${KVER}') - build it first"
+[ "${RAM}" = 1 ] && { CHILD_BOOT_DEVICE=""; CHILD_ROOT_DEVICE=""; CHILD_DATA_DEVICE=""; }
+for v in CHILD_BOOT_DEVICE CHILD_ROOT_DEVICE CHILD_DATA_DEVICE; do
+    [ "${RAM}" = 1 ] && break
+    [ -n "${!v}" ] && [ -b "${!v}" ] || mk_die "${v} not set or missing ('${!v}') - run partition-disk.sh first"
+done
+for d in $( [ "${RAM}" = 1 ] || mk_disks_under "${CHILD_ROOT_DEVICE}"); do
+    grep -qw "${d}" <<< "$(mk_root_disks)" && mk_die "child root ${CHILD_ROOT_DEVICE} is on the host root disk - refusing"
+done
+for v in CHILD_BOOT_DEVICE CHILD_ROOT_DEVICE CHILD_DATA_DEVICE; do
+    [ "${RAM}" = 1 ] && break
+    if mk_dev_mounted "${!v}"; then
+        mk_die "${!v} is mounted at $(findmnt -rn -o TARGET -S "$(readlink -f "${!v}")" | head -1) (did the desktop auto-mount it?) - unmount it first"
+    fi
+done
+if [ "${RAM}" = 0 ] && mountpoint -q "${MK_SYSFS}" 2>/dev/null && [ -n "$(mk_instances)" ]; then mk_die "a child instance exists - stop it first: sudo mkultra stop --all --release"; fi
+case "${CHILD_ROOT_FS}" in ext4|btrfs|xfs|f2fs) ;; *) mk_die "unsupported CHILD_ROOT_FS '${CHILD_ROOT_FS}'" ;; esac
+if [ -n "${PWFILE}" ] || [ "${NOPW}" = 0 ]; then mk_have openssl || mk_die "openssl is needed to set the child password (install it, or use --no-password)"; fi
+
+if [ "${RAM}" = 1 ]; then
+    # a build directory on a filesystem that allows device nodes, setuid
+    # programs and execution (the package manager unpacks and runs there)
+    R="${MK_RAMROOT_BUILD_DIR:-${MK_STATE}/child}/ramroot.build"
+    case "${R}" in /*mkultra*/ramroot.build) ;; *) mk_die "build directory '${R}' must be an absolute path containing 'mkultra'" ;; esac
+    grep -q " ${R}/" /proc/mounts && mk_die "something is still mounted under ${R} from an earlier run - unmount it (findmnt -R ${R}) and retry"
+    rm -rf --one-file-system "${R}"; mkdir -p "${R}"; chmod 0755 "${R}"
+    bopts=",$(findmnt -no OPTIONS -T "${R}" 2>/dev/null),"
+    case "${bopts}" in *,nodev,*|*,noexec,*|*,nosuid,*) mk_die "${R} is on a filesystem mounted ${bopts//,/ } - set MK_RAMROOT_BUILD_DIR to a directory (name containing 'mkultra') on a normal filesystem" ;; esac
+    bfree=$(df -Pm "${R}" | awk 'NR==2{print $4}')
+    [ "${bfree:-0}" -ge 3000 ] || mk_die "only ${bfree} MiB free for the build directory ${R}; about 3 GB is needed"
+else
+    R="$(mktemp -d /run/mkultra-child-root.XXXXXX)"
+fi
+cleanup() {
+    local m
+    sync
+    if [ "${RAM}" = 1 ]; then
+        # package managers mount /proc & co inside the tree while they run
+        { grep " ${R}/" /proc/mounts || true; } | awk '{print $2}' | sort -r | while read -r m; do umount -R "${m}" 2>/dev/null || true; done
+        if grep -q " ${R}/" /proc/mounts; then mk_err "mounts are left under ${R} - not removing it (findmnt -R ${R})"
+        else rm -rf --one-file-system "${R}"; fi
+        return 0
+    fi
+    for m in data boot; do mountpoint -q "${R}/${m}" 2>/dev/null && umount -R "${R}/${m}" 2>/dev/null; done
+    mountpoint -q "${R}" 2>/dev/null && umount -R "${R}" 2>/dev/null
+    if mountpoint -q "${R}" 2>/dev/null; then
+        # never leave this unnoticed: a child started while the host still
+        # has its disk mounted would corrupt the filesystem
+        mk_err "could NOT unmount ${R} - something is still using it. Do not launch the child until this succeeds: sudo umount -R ${R}"
+    else
+        rmdir "${R}" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+
+if [ "${RAM}" = 0 ]; then
+mk_step "Mounting child partitions at ${R}"
+mk_child_mount "${CHILD_ROOT_DEVICE}" "${CHILD_ROOT_FS}" "${R}" || mk_die "cannot mount the child root (run partition-disk.sh again if its filesystem was changed)"
+# Only ever install onto an EMPTY root. Anything already there is either a
+# half-finished install or a filesystem a child has run on (untrusted:
+# planted symlinks would redirect the root writes below onto the host).
+if [ -n "$(ls -A "${R}" 2>/dev/null | grep -vx 'lost+found' || true)" ]; then
+    mk_warn "child root partition is not empty - reformatting it (${CHILD_ROOT_FS}) before installing"
+    umount "${R}"
+    mk_mkfs "${CHILD_ROOT_FS}" "${CHILD_ROOT_DEVICE}" mkultra-root || mk_die "mkfs failed"
+    mk_have udevadm && udevadm settle
+    mk_config_set CHILD_ROOT_UUID "$(blkid -s UUID -o value "${CHILD_ROOT_DEVICE}")"
+    mk_child_mount "${CHILD_ROOT_DEVICE}" "${CHILD_ROOT_FS}" "${R}" || mk_die "mount failed"
+fi
+# the installed system needs device nodes and setuid programs to be
+# unpacked: this fresh, empty filesystem is remounted without nosuid/nodev
+mount -o remount,suid,dev "${R}" || mk_die "remount failed"
+mkdir -p "${R}/boot" "${R}/data"
+# the boot partition is recreated: the child never needs anything from an
+# earlier life of it (the kernel is loaded by the host)
+mkfs.fat -F 32 -n MKBOOT "${CHILD_BOOT_DEVICE}" >/dev/null || mk_die "formatting the child boot partition failed"
+mk_child_mount "${CHILD_BOOT_DEVICE}" vfat "${R}/boot" || mk_die "cannot mount the child boot partition"
+# (the data partition is mounted only for the short data-layout step below)
 fi
 
-# shellcheck source=../scripts/lib-hardware.sh
-. "${SCRIPT_DIR}/../scripts/lib-hardware.sh"
-
-ROOT_FILESYSTEM="${CORE_HOST_FILESYSTEM:-ext4}"
-USER_DATA_FILESYSTEM="${CORE_HOST_FILESYSTEM:-ext4}"
-
-DISK=""
-
-
-# by-id TARGET_DISK: resolve to the kernel name for the partN construction
-
-
-BOOT_PARTITION=""
-ROOT_PARTITION=""
-USER_PARTITION=""
-
-# Function to display banner
-show_banner() {
-    echo -e "${CYAN}${BOLD}"
-    cat << 'EOF'
-╔══════════════════════════════════════════════════════════════════════╗
-║         CHILD KERNEL INSTALLATION                                 ║
-║         SUSPICIOUS Framework Pre-Installation                      ║
-╚══════════════════════════════════════════════════════════════════════╝
-EOF
-    echo -e "${NC}"
-}
-
-# Function to display step
-show_step() {
-    local step_name="$1"
-    local step_number="$2"
-    echo -e "\n${BOLD}[Step ${step_number}] ${step_name}${NC}"
-}
-
-# Function to display status
-show_status() {
-    local status="$1"
-    local message="$2"
-    
-    case "${status}" in
-        OK)
-            echo -e "  ${GREEN}✓ ${message}${NC}"
-            ;;
-        WARN)
-            echo -e "  ${YELLOW}⚠ ${message}${NC}"
-            ;;
-        ERROR)
-            echo -e "  ${RED}✗ ${message}${NC}"
-            ;;
-        INFO)
-            echo -e "  ${BLUE}→ ${message}${NC}"
-            ;;
-    esac
-}
-
-# Function to check if running as root
-check_root() {
-    if [ "$EUID" -ne 0 ]; then
-        echo -e "${RED}${BOLD}[ERROR] This script must be run as root${NC}"
-        exit 1
-    fi
-}
-
-# Function to select disk
-select_disk() {
-    show_step "Select Disk" 1
-    
-    if [ -n "${TARGET_DISK:-}" ]; then
-        # Accept bare names, /dev/ paths, AND stable by-id paths - by-id
-        # survives USB letter flips; resolve to the bare kernel name for the
-        # partN construction below.
-        local configured_disk
-        case "${TARGET_DISK}" in
-            /dev/*) configured_disk=$(basename "$(readlink -f "${TARGET_DISK}" 2>/dev/null)") ;;
-            *)      configured_disk="${TARGET_DISK}" ;;
+fs_pkgs() { # distro -> filesystem tool packages for the child's own filesystems
+    local p="" fs
+    [ "${RAM}" = 1 ] && return 0          # no disks, no filesystem tools
+    for fs in "${CHILD_ROOT_FS}" "${CHILD_DATA_FS}"; do
+        case "${fs}:$1" in
+            btrfs:*) p+=" btrfs-progs" ;;
+            xfs:*)   p+=" xfsprogs" ;;
+            f2fs:*)  p+=" f2fs-tools" ;;
+            ext4:fedora) p+=" e2fsprogs" ;;
+            ext4:*)  p+=" e2fsprogs" ;;
         esac
-        if [ -b "/dev/${configured_disk}" ]; then
-            DISK="${configured_disk}"
-            show_status "INFO" "Using configured target disk: /dev/${DISK}"
-        else
-            show_status "WARN" "Configured TARGET_DISK=/dev/${TARGET_DISK} not found, falling back to interactive selection"
-        fi
-    fi
-    
-    if [ -z "${DISK:-}" ]; then
-        # Find all physical disks that are NOT the root disk (or its parent)
-        local root_pkname disks=()
-        root_pkname=$(lsblk -no PKNAME "$(findmnt -n -o SOURCE / 2>/dev/null)" 2>/dev/null | head -1 || true)
-        while IFS= read -r disk; do
-            [ -z "${disk}" ] && continue
-            [[ "${disk}" == zram* ]] && continue
-            [ -n "${root_pkname}" ] && [ "${disk}" = "${root_pkname}" ] && continue
-            disks+=("${disk}")
-        done < <(lsblk -dno NAME,TYPE 2>/dev/null | awk '$2 == "disk" {print $1}')
+    done
+    echo "${p}" | tr ' ' '\n' | sort -u | tr '\n' ' '
+}
 
-        if [ ${#disks[@]} -eq 0 ]; then
-            show_status "ERROR" "No secondary disk found"
-            exit 1
-        fi
-        
-        if [ ${#disks[@]} -eq 1 ]; then
-            DISK="${disks[0]}"
-            show_status "OK" "Using single secondary disk: /dev/${DISK}"
-        else
-            echo -e "${BOLD}Available secondary disks:${NC}"
-            for i in "${!disks[@]}"; do
-                local size
-                size=$(lsblk -dno SIZE "/dev/${disks[$i]}" 2>/dev/null | head -1)
-                echo -e "  $((i+1)). /dev/${disks[$i]} - ${size}"
+mk_step "Installing base system (${DISTRO})"
+case "${DISTRO}" in
+    arch)
+        mk_have pacstrap || mk_die "pacstrap missing (pacman -S arch-install-scripts)"
+        # -G: the host's pacman keyring (it holds a private signing key) stays on the host
+        # shellcheck disable=SC2046
+        mk_run pacstrap -c -G "${R}" base kmod nftables sudo nano dosfstools pciutils $(fs_pkgs arch) $([ "${NV}" = true ] && echo nvidia-utils)
+        ;;
+    debian)
+        mk_have debootstrap || mk_die "debootstrap missing (apt install debootstrap)"
+        # Same distribution as the host by default. Kali's packages live on
+        # http.kali.org under suite kali-rolling (deb.debian.org has no such
+        # suite); Ubuntu on archive.ubuntu.com.
+        suite="${CHILD_SUITE:-${DET_DISTRO_CODENAME:-stable}}"
+        mirror="${CHILD_MIRROR:-http://deb.debian.org/debian}"; kr=""
+        case "${DET_DISTRO_ID}" in
+            kali)   suite="${CHILD_SUITE:-kali-rolling}"; mirror="${CHILD_MIRROR:-http://http.kali.org/kali}"
+                    kr=/usr/share/keyrings/kali-archive-keyring.gpg ;;
+            ubuntu) mirror="${CHILD_MIRROR:-http://archive.ubuntu.com/ubuntu}"; kr=/usr/share/keyrings/ubuntu-archive-keyring.gpg ;;
+            *)      kr=/usr/share/keyrings/debian-archive-keyring.gpg ;;
+        esac
+        [ -f "/usr/share/debootstrap/scripts/${suite}" ] || mk_die "debootstrap has no script for '${suite}' - update debootstrap or set CHILD_SUITE"
+        # Packages arrive over plain http: the archive signature check is
+        # what makes that safe, so it is mandatory.
+        if [ -f "${kr}" ]; then kropt=(--keyring="${kr}")
+        elif [ "${CHILD_ALLOW_UNVERIFIED:-false}" = true ]; then kropt=(--no-check-gpg); mk_warn "installing the child WITHOUT signature verification (CHILD_ALLOW_UNVERIFIED=true)"
+        else mk_die "archive keyring ${kr} not found - install it (kali-archive-keyring / debian-archive-keyring / ubuntu-keyring) so the child's packages can be verified"; fi
+        mk_info "debootstrap ${suite} from ${mirror}"
+        inc="systemd-sysv,udev,kmod,nftables,sudo,nano,dosfstools,pciutils,$(fs_pkgs debian | tr -s ' ' ',')"; inc="$(sed 's/,,*/,/g;s/,$//' <<< "${inc}")"
+        mk_run debootstrap "${kropt[@]}" --include="${inc}" "${suite}" "${R}" "${mirror}"
+        ;;
+    fedora)
+        mk_have dnf || mk_die "dnf missing"
+        rel="$( . /etc/os-release; echo "${VERSION_ID}")"
+        # shellcheck disable=SC2046
+        mk_run dnf -y --installroot="${R}" --releasever="${rel}" --setopt=install_weak_deps=False \
+            install @core systemd kmod nftables sudo nano dosfstools pciutils $(fs_pkgs fedora)
+        ;;
+esac
+[ -d "${R}/etc" ] && [ -e "${R}/usr/bin" ] || mk_die "the base system did not install (no /etc or /usr/bin in the child root) - see the package manager's output above"
+
+mk_step "Kernel modules for ${KVER}"
+mkdir -p "${R}/lib/modules"
+mk_run cp -a "/lib/modules/${KVER}" "${R}/lib/modules/"
+rm -f "${R}/lib/modules/${KVER}/build" "${R}/lib/modules/${KVER}/source"
+if [ "${RAM}" = 1 ] && [ -z "$(child_pci_devices)" ]; then
+    # every megabyte here is child memory: drop driver families a child
+    # without devices cannot use. A child that is given devices keeps them
+    # all - it needs the graphics, USB and input drivers for what it gets.
+    for x in drivers/gpu drivers/media drivers/net/wireless drivers/net/ethernet drivers/infiniband drivers/staging drivers/iio drivers/bluetooth sound net/mac80211 net/wireless net/bluetooth; do
+        rm -rf "${R}/lib/modules/${KVER}/kernel/${x}"
+    done
+fi
+# firmware for devices handed to the child (GPU, Wi-Fi, NVMe quirks)
+if [ "${RAM}" = 0 ] && [ -d /lib/firmware ] && [ -z "$(ls -A "${R}/lib/firmware" 2>/dev/null)" ]; then
+    mk_have rsync && mk_run rsync -a /lib/firmware/ "${R}/lib/firmware/" || mk_run cp -a /lib/firmware "${R}/lib/"
+elif [ "${RAM}" = 1 ] && [ -n "$(child_pci_devices)" ] && [ "${MK_DRY_RUN:-0}" != 1 ]; then
+    # in-memory child: only the firmware files the handed-over devices'
+    # drivers name (the whole of /lib/firmware would cost ~1 GB of memory)
+    fwn=0
+    for d in $(child_pci_devices); do
+        mod="$(basename "$(readlink -f "/sys/bus/pci/devices/${d}/driver/module" 2>/dev/null)" 2>/dev/null || true)"
+        [ -n "${mod}" ] || continue
+        while IFS= read -r fw; do
+            [ -n "${fw}" ] || continue
+            for f in /lib/firmware/${fw} /lib/firmware/${fw}.zst /lib/firmware/${fw}.xz; do
+                [ -f "${f}" ] || continue
+                mkdir -p "${R}$(dirname "${f}")" && cp -L "${f}" "${R}${f}" && fwn=$((fwn + 1))
             done
-            
-            echo
-            echo -e "${BOLD}Select disk (1-${#disks[@]}): ${NC}"
-            if [ ! -t 0 ]; then
-                show_status "ERROR" "Multiple candidate disks and no TTY - set TARGET_DISK in etc/proj-mk-ultra.conf"
-                exit 1
-            fi
-            read -r selection
-            
-            if [[ "${selection}" =~ ^[0-9]+$ ]] && [ "${selection}" -ge 1 ] && [ "${selection}" -le ${#disks[@]} ]; then
-                DISK="${disks[$((selection-1))]}"
-                show_status "OK" "Selected disk: /dev/${DISK}"
-            else
-                show_status "ERROR" "Invalid selection"
-                exit 1
-            fi
-        fi
-    fi
-    
-    BOOT_PARTITION="/dev/${DISK}1"
-    ROOT_PARTITION="/dev/${DISK}2"
-    USER_PARTITION="/dev/${DISK}3"
-}
-
-# Function to verify partitions
-verify_partitions() {
-    show_step "Verifying Partitions" 2
-    
-    for partition in "${BOOT_PARTITION}" "${ROOT_PARTITION}" "${USER_PARTITION}"; do
-        if [ -b "${partition}" ]; then
-            show_status "OK" "Partition exists: ${partition}"
-        else
-            show_status "ERROR" "Partition not found: ${partition}"
-            exit 1
-        fi
+        done < <(modinfo -k "${KVER}" -F firmware "${mod}" 2>/dev/null)
     done
-    
-    local boot_fs
-    boot_fs=$(blkid -s TYPE -o value "${BOOT_PARTITION}" 2>/dev/null || echo "unknown")
-    
-    local root_fs
-    root_fs=$(blkid -s TYPE -o value "${ROOT_PARTITION}" 2>/dev/null || echo "unknown")
-    
-    local user_fs
-    user_fs=$(blkid -s TYPE -o value "${USER_PARTITION}" 2>/dev/null || echo "unknown")
-    
-    if [ "${boot_fs}" = "vfat" ] || [ "${boot_fs}" = "fat32" ]; then
-        show_status "OK" "Boot partition: ${boot_fs}"
-    else
-        show_status "WARN" "Boot partition: ${boot_fs} (expected vfat/fat32)"
-    fi
-    
-    if [ "${root_fs}" = "${ROOT_FILESYSTEM}" ]; then
-        show_status "OK" "Root partition: ${root_fs}"
-    else
-        show_status "WARN" "Root partition: ${root_fs} (expected ${ROOT_FILESYSTEM})"
-    fi
-    
-    if [ "${user_fs}" = "${USER_DATA_FILESYSTEM}" ]; then
-        show_status "OK" "User data partition: ${user_fs}"
-    else
-        show_status "WARN" "User data partition: ${user_fs} (expected ${USER_DATA_FILESYSTEM})"
-    fi
-}
+    mk_info "firmware for the child's devices: ${fwn} file(s) copied"
+fi
 
-# Function to create mount points
-create_mount_points() {
-    show_step "Creating Mount Points" 3
-    
-    local mount_points=("/mnt/child-boot" "/mnt/child-root" "/mnt/child-user")
-    
-    for mount_point in "${mount_points[@]}"; do
-        if [ -d "${mount_point}" ]; then
-            show_status "OK" "Mount point exists: ${mount_point}"
-        else
-            mkdir -p "${mount_point}"
-            show_status "OK" "Created mount point: ${mount_point}"
+# ----- NVIDIA open kernel modules, for the child only ------------------------
+# Source: Arch's nvidia-open-dkms package, same version as the nvidia-utils
+# just installed into the child. It is only downloaded and unpacked - never
+# installed on the host, where DKMS would build and load it for the host's
+# kernels and taint them. The modules are compiled here against the
+# multikernel kernel's build tree and copied into the child's module
+# directory. A failure is not fatal: the child is built without them.
+build_nvidia_arch() {
+    local kbuild="/lib/modules/${KVER}/build" loc pkg bdir src n=0 ko ver log="${MK_LOG_DIR}/nvidia-build.log"
+    mkdir -p "${MK_LOG_DIR}" 2>/dev/null || true
+    [ -f "${kbuild}/Makefile" ] || { mk_warn "NVIDIA: the kernel build tree (${kbuild}) is not available - it is needed to compile the modules"; return 1; }
+    mk_have bsdtar || { mk_warn "NVIDIA: bsdtar is missing (pacman -S libarchive)"; return 1; }
+    mk_run pacman -Swdd --noconfirm nvidia-open-dkms || { mk_warn "NVIDIA: could not download nvidia-open-dkms"; return 1; }
+    loc="$(pacman -Sddp nvidia-open-dkms 2>/dev/null | tail -1)"
+    pkg="$(pacman-conf CacheDir 2>/dev/null | head -1)"; pkg="${pkg:-/var/cache/pacman/pkg/}"; pkg="${pkg%/}/$(basename "${loc}")"
+    [ -f "${pkg}" ] || { mk_warn "NVIDIA: downloaded package not found (${pkg})"; return 1; }
+    bdir="$(mktemp -d "${MK_STATE}/child/nvidia-build.XXXXXX")" || return 1
+    bsdtar -xf "${pkg}" -C "${bdir}" usr/src 2>/dev/null || { mk_warn "NVIDIA: could not unpack ${pkg}"; rm -rf "${bdir}"; return 1; }
+    src="$(find "${bdir}/usr/src" -maxdepth 2 -name dkms.conf -printf '%h\n' 2>/dev/null | head -1)"
+    [ -n "${src}" ] && [ -f "${src}/Makefile" ] || { mk_warn "NVIDIA: no module source found in ${pkg}"; rm -rf "${bdir}"; return 1; }
+    ver="$(basename "${src}")"; ver="${ver#nvidia-}"
+    # kernel modules and user-space libraries must be the same release
+    if ls "${R}"/usr/lib/libnvidia-ml.so.*.* >/dev/null 2>&1 && [ ! -e "${R}/usr/lib/libnvidia-ml.so.${ver}" ]; then
+        mk_warn "NVIDIA: module source ${ver} and the nvidia-utils in the child differ - they must match; run 'sudo pacman -Syu' and rebuild the child"
+    fi
+    mk_info "compiling NVIDIA open modules ${ver} for ${KVER} (5-15 minutes; log: ${log})"
+    if ! make -C "${src}" -j"$(nproc)" KERNEL_UNAME="${KVER}" SYSSRC="${kbuild}" IGNORE_CC_MISMATCH=1 modules > "${log}" 2>&1; then
+        mk_warn "NVIDIA: the modules did not compile against ${KVER} - last lines:"; tail -n 12 "${log}" | sed 's/^/      /' >&2
+        rm -rf "${bdir}"; return 1
+    fi
+    mkdir -p "${R}/lib/modules/${KVER}/updates/nvidia"
+    while IFS= read -r ko; do
+        strip --strip-debug "${ko}" 2>/dev/null || true
+        # signed with the kernel's own build key when there is one, so the
+        # child can keep module signature checking and lockdown on
+        if [ -x "${kbuild}/scripts/sign-file" ] && [ -f "${kbuild}/certs/signing_key.pem" ] && [ -f "${kbuild}/certs/signing_key.x509" ]; then
+            "${kbuild}/scripts/sign-file" sha512 "${kbuild}/certs/signing_key.pem" "${kbuild}/certs/signing_key.x509" "${ko}" 2>/dev/null || true
         fi
-    done
+        install -m 0644 "${ko}" "${R}/lib/modules/${KVER}/updates/nvidia/" && n=$((n + 1))
+    done < <(find "${src}" -name 'nvidia*.ko' -type f)
+    rm -rf "${bdir}"
+    [ "${n}" -gt 0 ] || { mk_warn "NVIDIA: the build produced no modules (see ${log})"; return 1; }
+    # the child loads them at its own boot; nouveau must not grab the card first
+    mkdir -p "${R}/etc/modules-load.d" "${R}/etc/modprobe.d"
+    printf '%s\n' nvidia nvidia_uvm > "${R}/etc/modules-load.d/mkultra-nvidia.conf"
+    printf '%s\n' 'blacklist nouveau' 'options nouveau modeset=0' > "${R}/etc/modprobe.d/mkultra-nvidia.conf"
+    mk_ok "NVIDIA open modules ${ver}: ${n} module(s) installed into the child (not on the host)"
+    NV_BUILT="${ver}"
 }
+NV_BUILT=""
+if [ "${NV}" = true ]; then
+    mk_step "NVIDIA driver for the child"
+    if [ "${MK_DRY_RUN:-0}" = 1 ]; then echo "  [dry-run] would download nvidia-open-dkms, compile its modules against ${KVER} and install them into the child"
+    else build_nvidia_arch || mk_warn "the child is built WITHOUT NVIDIA kernel modules: the GPU will be visible in it (lspci) but not usable for compute"; fi
+fi
+mk_run depmod -b "${R}" "${KVER}"
 
-# Function to mount partitions
-mount_partitions() {
-    show_step "Mounting Partitions" 4
-    
-    show_status "INFO" "Mounting root partition (${ROOT_FILESYSTEM})"
-    mount -t "${ROOT_FILESYSTEM}" "${ROOT_PARTITION}" /mnt/child-root
-    
-    show_status "INFO" "Mounting boot partition"
-    mkdir -p /mnt/child-root/boot
-    mount -t vfat "${BOOT_PARTITION}" /mnt/child-root/boot
-    
-    show_status "INFO" "Mounting user data partition (${USER_DATA_FILESYSTEM})"
-    mkdir -p /mnt/child-root/data
-    mount -t "${USER_DATA_FILESYSTEM}" "${USER_PARTITION}" /mnt/child-root/data
-    
-    show_status "OK" "All partitions mounted"
-}
+mk_step "fstab, hostname, console"
+if [ "${RAM}" = 1 ]; then
+printf '# PROJ-MK-ULTRA child (root in memory)\ntmpfs       /tmp   tmpfs  defaults,nosuid,nodev,mode=1777  0 0\n' > "${R}/etc/fstab"
+else
+ru=$(blkid -s UUID -o value "${CHILD_ROOT_DEVICE}"); bu=$(blkid -s UUID -o value "${CHILD_BOOT_DEVICE}"); du=$(blkid -s UUID -o value "${CHILD_DATA_DEVICE}")
+[ -n "${ru}" ] && [ -n "${bu}" ] && [ -n "${du}" ] || mk_die "could not read the filesystem UUIDs of the child partitions"
+# fsck only where the checker is certain to exist (ext4); nofail on /boot
+# and /data so that a missing driver there cannot keep the child from booting
+rp=0; dp=0; [ "${CHILD_ROOT_FS}" = ext4 ] && rp=1; [ "${CHILD_DATA_FS}" = ext4 ] && dp=2
+cat > "${R}/etc/fstab" <<EOF
+# PROJ-MK-ULTRA child
+UUID=${ru}  /      ${CHILD_ROOT_FS}  defaults,noatime  0 ${rp}
+UUID=${bu}  /boot  vfat   defaults,noatime,umask=0077,nofail,x-systemd.device-timeout=10s  0 0
+UUID=${du}  /data  ${CHILD_DATA_FS}  defaults,noatime,nosuid,nodev,nofail,x-systemd.device-timeout=30s  0 ${dp}
+tmpfs       /tmp   tmpfs  defaults,nosuid,nodev,mode=1777  0 0
+EOF
+fi
+echo "mkultra-agent" > "${R}/etc/hostname"
+printf '127.0.0.1 localhost\n::1 localhost\n127.0.1.1 mkultra-agent\n' > "${R}/etc/hosts"
+echo "# PROJ-MK-ULTRA child: no network" > "${R}/etc/resolv.conf"
+echo "mktty0" >> "${R}/etc/securetty" 2>/dev/null || true
+# systemd starts a serial getty only once the tty has a device unit, and
+# udev creates those only for the tty names in its own list (ttyS*, hvc*,
+# ...). mktty0 is not in it: without this rule the login prompt never comes.
+mkdir -p "${R}/etc/udev/rules.d"
+printf '%s\n' '# PROJ-MK-ULTRA: give the multikernel console a systemd device unit' \
+    'SUBSYSTEM=="tty", KERNEL=="mktty*", TAG+="systemd"' > "${R}/etc/udev/rules.d/99-mkultra-console.rules"
+mkdir -p "${R}/etc/systemd/system/getty.target.wants"
+systemctl --root="${R}" enable serial-getty@mktty0.service >/dev/null 2>&1 || \
+    ln -sf /usr/lib/systemd/system/serial-getty@.service "${R}/etc/systemd/system/getty.target.wants/serial-getty@mktty0.service" 2>/dev/null || true
 
-# Function to install base system
-install_base_system() {
-    show_step "Installing Base System" 5
-    
-    # Detect distro and install accordingly
-    if command -v pacman &> /dev/null; then
-        install_arch_base
-    elif command -v apt &> /dev/null; then
-        install_debian_base
-    elif command -v dnf &> /dev/null; then
-        install_fedora_base
-    else
-        show_status "ERROR" "Unsupported package manager"
-        exit 1
-    fi
-}
-
-# Function to install Arch base system
-install_arch_base() {
-    show_status "INFO" "Installing Arch Linux base system"
-    
-    local fs_tool="e2fsprogs"
-    case "${ROOT_FILESYSTEM}" in
-        btrfs) fs_tool="btrfs-progs" ;;
-        xfs)   fs_tool="xfsprogs" ;;
-        f2fs)  fs_tool="f2fs-tools" ;;
-        zfs)   show_status "WARN" "zfs requires the archzfs repository - install manually in the child" ;;
-    esac
-    
-    # The multikernel kernel is built from source on the host - no such Arch
-    # package exists; the kernel image is copied from the host below
-    pacstrap -c /mnt/child-root base base-devel mkinitcpio dtc "${fs_tool}"
-    show_status "OK" "Arch base system installed"
-    
-    install_child_kernel_image
-}
-
-# Copy the host-built multikernel kernel, its modules, and generate a child
-# initramfs so the child root is self-contained for both sysfs-spawned boots
-# and standalone SD recovery
-install_child_kernel_image() {
-    local kernel_path
-    kernel_path=$(find_child_kernel) || {
-        show_status "WARN" "Host multikernel kernel image not found - child root has no kernel (sysfs spawn still works)"
-        return 0
-    }
-    
-    local mk_version=""
-    case "$(uname -r)" in
-        *mk2*|*multikernel*) mk_version="$(uname -r)" ;;
-    esac
-    if [ -z "${mk_version}" ]; then
-        mk_version=$(basename "$(dirname "${kernel_path}")")
-    fi
-    
-    show_status "INFO" "Copying kernel image: ${kernel_path}"
-    cp "${kernel_path}" /mnt/child-root/boot/vmlinuz-linux-multikernel
-    
-    local initrd_path
-    initrd_path=$(find_child_initrd "${kernel_path}") || initrd_path=""
-    if [ -n "${initrd_path}" ]; then
-        cp "${initrd_path}" /mnt/child-root/boot/initramfs-linux-multikernel.img
-    fi
-    
-    show_status "INFO" "Copying kernel modules (${mk_version})"
-    mkdir -p /mnt/child-root/lib/modules
-    cp -a "/lib/modules/${mk_version}" /mnt/child-root/lib/modules/
-    
-    show_status "INFO" "Generating child initramfs (${ROOT_FILESYSTEM} root)"
-    mount --bind /proc /mnt/child-root/proc
-    mount --bind /sys /mnt/child-root/sys
-    mount --bind /dev /mnt/child-root/dev
-    chroot /mnt/child-root depmod "${mk_version}"
-    # Host-side autodetect sees the HOST's NVMe root - it will NOT include the
-    # USB storage stack the child needs for its USB-attached root disk. Carry
-    # the USB modules explicitly (harmless when the child root is not USB).
-    sed -i "s/^MODULES=([^)]*)/MODULES=(${ROOT_FILESYSTEM} xhci_pci usb_storage uas sd_mod)/" /mnt/child-root/etc/mkinitcpio.conf
-    chroot /mnt/child-root mkinitcpio -k "${mk_version}" -g /boot/initramfs-linux-multikernel.img
-    umount /mnt/child-root/proc /mnt/child-root/sys /mnt/child-root/dev 2>/dev/null || true
-    
-    show_status "OK" "Child kernel image installed (${mk_version})"
-    
-    install_child_tooling
-}
-
-# Copy the SUSPICIOUS tooling (spawn/audit scripts + config) into the child
-# rootfs so nested spawn (test-checklist Phase 11) works from inside the child
-install_child_tooling() {
-    show_status "INFO" "Installing proj-mk-ultra tooling into child (/opt/proj-mk-ultra)"
-    mkdir -p /mnt/child-root/opt/proj-mk-ultra
-    cp -a "${SCRIPT_DIR}/../scripts" /mnt/child-root/opt/proj-mk-ultra/
-    cp -a "${SCRIPT_DIR}/../etc" /mnt/child-root/opt/proj-mk-ultra/
-    show_status "OK" "Child tooling installed (spawn/audit available inside child)"
-}
-
-# Function to install Debian base system
-install_debian_base() {
-    show_status "INFO" "Installing Debian base system"
-    
-    # Use debootstrap to install base system
-    debootstrap --include=linux-image-amd64 bookworm /mnt/child-root http://deb.debian.org/debian
-    
-    show_status "OK" "Debian base system installed"
-}
-
-# Function to install Fedora base system
-install_fedora_base() {
-    show_status "INFO" "Installing Fedora base system"
-    
-    # Use dnf to install base system
-    dnf --installroot=/mnt/child-root --releasever=/ install -y @core kernel
-    
-    show_status "OK" "Fedora base system installed"
-}
-
-# Function to configure boot
-# The child boots via multikernel kexec from the host — no GRUB needed.
-# The boot partition holds the kernel image and initramfs for the
-# multikernel spawn path. A standalone BLS entry is created for
-# direct-boot recovery if systemd-boot is available.
-configure_boot() {
-    show_step "Configuring Boot" 6
-    
-    # Verify kernel + initramfs are in place
-    if [ ! -f /mnt/child-root/boot/vmlinuz-linux-multikernel ]; then
-        show_status "WARN" "Kernel image not found in child /boot"
-        return 1
-    fi
-    show_status "OK" "Kernel image: /boot/vmlinuz-linux-multikernel"
-    
-    if [ -f /mnt/child-root/boot/initramfs-linux-multikernel.img ]; then
-        show_status "OK" "Initramfs: /boot/initramfs-linux-multikernel.img"
-    else
-        show_status "WARN" "Initramfs not found — generate with mkinitcpio after spawn"
-    fi
-    
-    # Best-effort standalone EFI bootloader for direct-boot recovery
-    show_status "INFO" "Installing standalone EFI bootloader (best-effort)"
-    if command -v grub-install &>/dev/null; then
-        mkdir -p /mnt/child-root/boot/grub
-        cat > /mnt/child-root/boot/grub/grub.cfg << EOF
-set default=0
-set timeout=5
-menuentry "Child Kernel (SUSPICIOUS)" {
-    linux /vmlinuz-linux-multikernel root=UUID=$(blkid -s UUID -o value "${ROOT_PARTITION}") rw multikernel.role=child
-    initrd /initramfs-linux-multikernel.img
+mk_step "Network: none (structural) + child-side drop-all firewall"
+for s in NetworkManager.service systemd-networkd.service systemd-networkd.socket systemd-networkd-wait-online.service \
+         systemd-resolved.service wpa_supplicant.service iwd.service dhcpcd.service sshd.service ssh.service sshd.socket ssh.socket \
+         rpcbind.service rpcbind.socket avahi-daemon.service avahi-daemon.socket; do
+    systemctl --root="${R}" disable "${s}" >/dev/null 2>&1 || true
+    systemctl --root="${R}" mask "${s}" >/dev/null 2>&1 || true
+done
+# no first-boot wizard asking questions on a console nobody may be watching
+systemctl --root="${R}" mask systemd-firstboot.service >/dev/null 2>&1 || true
+nft_conf="${R}/etc/nftables.conf"; [ -d "${R}/etc/sysconfig" ] && [ "${DISTRO}" = fedora ] && nft_conf="${R}/etc/sysconfig/nftables.conf"
+cat > "${nft_conf}" <<'EOF'
+#!/usr/sbin/nft -f
+# PROJ-MK-ULTRA child firewall - loaded by the CHILD kernel at its boot.
+flush ruleset
+table inet mkultra {
+    chain input   { type filter hook input priority 0; policy drop; iif "lo" accept; }
+    chain forward { type filter hook forward priority 0; policy drop; }
+    chain output  { type filter hook output priority 0; policy drop; oif "lo" accept; }
 }
 EOF
-        grub-install --target=x86_64-efi --efi-directory=/mnt/child-root/boot \
-            --boot-directory=/mnt/child-root/boot --removable --no-nvram 2>/dev/null \
-            && show_status "OK" "Standalone EFI bootloader installed" \
-            || show_status "WARN" "grub-install failed - multikernel spawn unaffected"
+systemctl --root="${R}" enable nftables.service >/dev/null 2>&1 || mk_warn "could not enable nftables.service in the child"
+
+mk_step "Accounts"
+pw=""
+if [ -n "${PWFILE}" ]; then pw="$(cat "${PWFILE}")"; shred -u "${PWFILE}" 2>/dev/null || rm -f "${PWFILE}"
+elif [ "${NOPW}" = 0 ] && mk_is_tty; then
+    while :; do
+        read -r -s -p "  child password (root and 'agent'): " pw; echo
+        read -r -s -p "  again: " pw2; echo
+        [ -n "${pw}" ] && [ "${pw}" = "${pw2}" ] && break
+        mk_warn "empty or mismatched - try again"
+    done
+fi
+# 'agent' is an ordinary user: no sudo, no wheel. Root inside the child can
+# attack the child KERNEL, which is the isolation boundary, so the agent
+# should not get there by default (CHILD_AGENT_SUDO=true changes that).
+if ! grep -q '^agent:' "${R}/etc/passwd"; then
+    sh_agent=/bin/bash; [ -x "${R}/bin/bash" ] || [ -x "${R}/usr/bin/bash" ] || sh_agent=/bin/sh
+    useradd -R "${R}" -m -s "${sh_agent}" agent || mk_die "could not create the user 'agent' in the child"
+fi
+if [ -n "${pw}" ]; then
+    printf '%s' "${pw}" | mk_child_set_password "${R}" || mk_die "could not set the child passwords"
+    mk_ok "passwords set for root and agent"
+else
+    mk_child_lock_passwords "${R}" || mk_die "could not lock the child accounts"
+    if [ "${RAM}" = 1 ]; then mk_warn "no password given - console login is disabled in this image (rebuild it with a password to log in)"
+    else mk_warn "no password given - console login disabled; set one later: sudo mkultra child-passwd"; fi
+fi
+unset pw pw2
+if [ "${CHILD_AGENT_SUDO}" = true ]; then
+    mkdir -p "${R}/etc/sudoers.d"; echo 'agent ALL=(ALL:ALL) ALL' > "${R}/etc/sudoers.d/10-agent"; chmod 0440 "${R}/etc/sudoers.d/10-agent"
+    mk_warn "agent has sudo inside the child (CHILD_AGENT_SUDO=true)"
+fi
+
+mk_step "Data layout"
+# Only on a fresh data partition. A used one belongs to a child that has
+# run: its entries may be symlinks, and mkdir/chown through them as root
+# would land on the host.
+if [ "${RAM}" = 1 ]; then
+    agent_ids="$(awk -F: '$1=="agent"{print $3":"$4}' "${R}/etc/passwd")"
+    for d in workspace documents downloads config logs; do mkdir -p "${R}/data/${d}" && chown "${agent_ids:-1000:1000}" "${R}/data/${d}"; done
+    mk_ok "/data prepared (in memory - its contents do not survive a stop)"
+elif mk_child_mount "${CHILD_DATA_DEVICE}" "${CHILD_DATA_FS}" "${R}/data" noexec; then
+    if [ -z "$(ls -A "${R}/data" 2>/dev/null | grep -vx 'lost+found' || true)" ]; then
+        agent_ids="$(awk -F: '$1=="agent"{print $3":"$4}' "${R}/etc/passwd")"
+        for d in workspace documents downloads config logs; do
+            mkdir "${R}/data/${d}" && chown "${agent_ids:-1000:1000}" "${R}/data/${d}"
+        done
+        chmod 0755 "${R}/data"
+        mk_ok "/data prepared for the agent"
     else
-        show_status "WARN" "grub-install not available - skipping standalone boot"
+        mk_info "existing /data kept as it is (not modified from the host)"
     fi
-}
+    umount "${R}/data" || mk_die "could not unmount the child data partition"
+else
+    mk_warn "the data partition was not prepared (see above) - the child will boot without /data"
+fi
 
-# Function to configure fstab
-configure_fstab() {
-    show_step "Configuring fstab" 7
-    
-    show_status "INFO" "Generating fstab"
-    
-    local root_uuid
-    root_uuid=$(blkid -s UUID -o value "${ROOT_PARTITION}")
-    
-    local boot_uuid
-    boot_uuid=$(blkid -s UUID -o value "${BOOT_PARTITION}")
-    
-    local user_uuid
-    user_uuid=$(blkid -s UUID -o value "${USER_PARTITION}")
-    
-    cat > /mnt/child-root/etc/fstab << EOF
-UUID=${root_uuid} / ${ROOT_FILESYSTEM} defaults,noatime 0 1
-UUID=${boot_uuid} /boot vfat defaults,noatime 0 2
-UUID=${user_uuid} /data ${USER_DATA_FILESYSTEM} defaults,noatime,nosuid,nodev,x-systemd.after=local-fs.target 0 2
+if [ "${RAM}" = 1 ]; then
+    mk_step "Packing the in-memory root image"
+    # nothing the running child needs: package caches, documentation
+    rm -rf "${R}"/var/cache/apt/archives/*.deb "${R}"/var/lib/apt/lists/* "${R}"/var/cache/pacman/pkg/* "${R}"/var/cache/dnf/* \
+           "${R}"/usr/share/doc/* "${R}"/usr/share/man/* "${R}"/usr/share/info/* 2>/dev/null || true
+    # the kernel starts /init of an initramfs; here that is the child's own init
+    [ -e "${R}/sbin/init" ] || [ -L "${R}/sbin/init" ] || mk_die "the child system has no /sbin/init"
+    ln -sfn sbin/init "${R}/init"
+    # the kernel opens /dev/console for init before anything is mounted
+    [ -e "${R}/dev/console" ] || mknod -m 600 "${R}/dev/console" c 5 1 2>/dev/null || true
+    [ -e "${R}/dev/null" ]    || mknod -m 666 "${R}/dev/null" c 1 3 2>/dev/null || true
+    size_mib=$(du -sm "${R}" | cut -f1)
+    out="$(mk_ramroot_path "${KVER}")"; mkdir -p "$(dirname "${out}")"
+    mk_info "unpacked size ${size_mib} MiB - compressing (a minute or two)"
+    ( umask 077; MK_GZIP_LEVEL=3 mk_pack_initrd "${R}" "${out}.tmp" ) && mv -f "${out}.tmp" "${out}" || { rm -f "${out}.tmp"; mk_die "packing the image failed"; }
+    chmod 0600 "${out}"       # it contains the child's password hashes
+    mk_config_set CHILD_RAMROOT_MIB "${size_mib}"
+    mk_config_set CHILD_NVIDIA_BUILT "${NV_BUILT}"
+    mk_config_set CHILD_DISTRO "${DISTRO}"
+    mk_config_set CHILD_ROOT_MODE ram
+    mk_ok "in-memory child root: ${out} ($(( $(stat -c %s "${out}") / 1048576 )) MiB packed, ${size_mib} MiB in the child's memory)"
+    need=$(( size_mib * 5 / 2 + 512 ))
+    [ "$(mk_size_mib "${CHILD_MEMORY:-0}" 2>/dev/null || echo 0)" -ge "${need}" ] || mk_warn "CHILD_MEMORY=${CHILD_MEMORY:-unset} is small for this image: the root may use at most half of the child's memory. Give the child at least $(( (need + 1023) / 1024 ))G (sudo mkultra config set CHILD_MEMORY ...)"
+    exit 0
+fi
+mk_step "Child initramfs (built on the host, generic)"
+mk_build_child_initrd "${KVER}"
 
-tmpfs /tmp tmpfs defaults,nosuid,nodev,noexec,mode=1777 0 0
-tmpfs /run tmpfs defaults,nosuid,nodev,mode=755 0 0
-EOF
-    
-    show_status "OK" "fstab configured"
-}
-
-# Function to configure network
-configure_network() {
-    show_step "Configuring Network" 8
-    
-    # Disable networking (SUSPICIOUS Framework requirement)
-    show_status "INFO" "Disabling networking (SUSPICIOUS Framework)"
-    
-    # Disable NetworkManager
-    chroot /mnt/child-root systemctl disable NetworkManager 2>/dev/null || true
-    
-    # Disable systemd-networkd
-    chroot /mnt/child-root systemctl disable systemd-networkd 2>/dev/null || true
-    
-    # Create empty resolv.conf
-    echo "# SUSPICIOUS Framework - No network access" > /mnt/child-root/etc/resolv.conf
-    
-    show_status "OK" "Networking disabled"
-}
-
-# Function to configure security
-configure_security() {
-    show_step "Configuring Security" 9
-    
-    show_status "INFO" "Disabling SSH"
-    chroot /mnt/child-root systemctl disable sshd 2>/dev/null || true
-    
-    show_status "INFO" "Disabling remote services"
-    chroot /mnt/child-root systemctl disable rpcbind 2>/dev/null || true
-    
-    show_status "INFO" "Configuring firewall (deny all)"
-    if command -v iptables &> /dev/null; then
-        chroot /mnt/child-root iptables -P INPUT DROP
-        chroot /mnt/child-root iptables -P FORWARD DROP
-        chroot /mnt/child-root iptables -P OUTPUT DROP
-    fi
-    
-    show_status "INFO" "Mounting /data as noexec,nosuid,nodev"
-    
-    show_status "OK" "Security configured"
-}
-
-# Function to create user data structure
-create_user_data_structure() {
-    show_step "Creating User Data Structure" 10
-    
-    # Create directory structure
-    local directories=(
-        "/data/workspace"
-        "/data/documents"
-        "/data/downloads"
-        "/data/config"
-        "/data/logs"
-    )
-    
-    for dir in "${directories[@]}"; do
-        mkdir -p "/mnt/child-root${dir}"
-        show_status "OK" "Created: ${dir}"
-    done
-    
-    # Create .gitkeep files
-    for dir in "${directories[@]}"; do
-        touch "/mnt/child-root${dir}/.gitkeep"
-    done
-    
-    show_status "OK" "User data structure created"
-}
-
-# Function to cleanup
-cleanup() {
-    show_step "Cleaning Up" 11
-    
-    # Unmount partitions
-    show_status "INFO" "Unmounting partitions"
-    
-    umount /mnt/child-root/boot 2>/dev/null || true
-    umount /mnt/child-root/data 2>/dev/null || true
-    umount /mnt/child-root 2>/dev/null || true
-    
-    # Remove mount points
-    rmdir /mnt/child-root/boot 2>/dev/null || true
-    rmdir /mnt/child-root/data 2>/dev/null || true
-    rmdir /mnt/child-root 2>/dev/null || true
-    
-    show_status "OK" "Cleanup complete"
-}
-
-# Function to display summary
-show_summary() {
-    echo -e "\n${BOLD}══════════════════════════════════════════════════════════════${NC}"
-    echo -e "${BOLD}  INSTALLATION COMPLETE${NC}"
-    echo -e "${BOLD}══════════════════════════════════════════════════════════════${NC}\n"
-    
-    echo -e "  Disk: /dev/${DISK}"
-    echo -e "  Partitions:"
-    echo -e "    ${BOOT_PARTITION} - Boot (FAT32)"
-    echo -e "    ${ROOT_PARTITION} - Root (${ROOT_FILESYSTEM})"
-    echo -e "    ${USER_PARTITION} - User Data (${USER_DATA_FILESYSTEM})"
-    echo
-    
-    echo -e "${BOLD}Directory Structure:${NC}"
-    echo -e "  /boot/ - Kernel and boot files"
-    echo -e "  / - Root filesystem"
-    echo -e "  /data/ - User data (persists across child kernel rebuilds)"
-    echo
-    
-    echo -e "${BOLD}Next Steps (launch-pad model — NO REBOOT):${NC}"
-    echo "  1. Verify multikernel sysfs: ls /sys/fs/multikernel/instances/"
-    echo "  2. Pre-spawn baseline: sudo ./scripts/first-spawn-validate.sh --pre-spawn"
-    echo "  3. Spawn: sudo ./scripts/spawn-child-instance.sh child-fsv"
-    echo "  4. Validate: sudo ./scripts/first-spawn-validate.sh"
-    echo
-}
-
-# Main function
-main() {
-    show_banner
-    check_root
-    
-    echo -e "${BOLD}Host: $(hostname)${NC}"
-    echo -e "${BOLD}Date: $(date)${NC}"
-    
-    select_disk
-    verify_partitions
-    create_mount_points
-    mount_partitions
-    install_base_system
-    configure_boot
-    configure_fstab
-    configure_network
-    configure_security
-    create_user_data_structure
-    cleanup
-    
-    show_summary
-}
-
-# Run main function
-main "$@"
+mk_config_set CHILD_DISTRO "${DISTRO}"
+mk_config_set CHILD_NVIDIA_BUILT "${NV_BUILT}"
+mk_config_set CHILD_ROOT_MODE disk
+mk_ok "child OS installed on $(mk_disks_under "${CHILD_ROOT_DEVICE}" | head -1)"

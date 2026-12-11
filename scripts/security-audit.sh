@@ -1,29 +1,37 @@
 #!/usr/bin/env bash
-# security-audit.sh - Run security audit on PROJ-MK-ULTRA
-# SUSPICIOUS Framework: Utility Script
+# security-audit.sh - one-shot security audit (mkultra audit / mkultra-audit.timer)
 #
-# Iterates all detection layer scripts and runs each in audit mode.
-# Aggregates results for a single-pass security posture check.
+# Runs the read-only detection checks once and summarises. It does NOT run
+# the resident watcher (an endless loop - v1 ran every detection/*.sh, which
+# hung on it) and never re-baselines anything.
+#   --quiet   only print problems (used by the daily timer; results go to the journal)
 
-set -euo pipefail
-
+set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "${SCRIPT_DIR}/../lib/common.sh"
+QUIET=0; [ "${1:-}" = "--quiet" ] && QUIET=1
+mk_require_root
+D="${SCRIPT_DIR}/../detection"
+fails=0
 
-echo "╔══════════════════════════════════════════════════════════════════════════════╗"
-echo "║                    S U S P I C I O U S   S E C U R I T Y   A U D I T        ║"
-echo "╚══════════════════════════════════════════════════════════════════════════════╝"
-echo
-
-echo "Running security audit..."
-echo
-
-# Detection monitors are read-only one-shot checks - safe to run for audit
-for script in "${SCRIPT_DIR}/../detection/"*.sh; do
-    if [ -x "${script}" ]; then
-        echo "Running: $(basename "${script}")"
-        bash "${script}" --audit 2>/dev/null || true
-        echo
+run() { # name cmd...
+    local name="$1" out rc; shift
+    out=$("$@" 2>&1); rc=$?
+    if [ "${rc}" -ne 0 ] || grep -q '✗' <<< "${out}"; then
+        fails=$((fails + 1)); echo "== ${name}: PROBLEM"; echo "${out}" | grep -E '✗|⚠' | sed 's/^/   /'
+    elif [ "${QUIET}" = 0 ]; then
+        echo "== ${name}: ok"; echo "${out}" | grep -E '⚠' | sed 's/^/   /'
     fi
-done
+}
 
-echo "Security audit complete."
+[ "${QUIET}" = 0 ] && { echo "PROJ-MK-ULTRA security audit - $(date)"; echo; }
+run "boot integrity"      bash "${D}/monitor-boot-integrity.sh" --verify
+run "hardware isolation"  bash "${D}/monitor-hardware-isolation.sh"
+grep -qw multikernel /proc/filesystems 2>/dev/null && run "multikernel sysfs" bash "${D}/monitor-sysfs-access.sh"
+run "module loading"      bash "${D}/monitor-module-loading.sh"
+run "installation"        bash "${D}/monitor-behavioral-anomalies.sh"
+read -r t b <<< "$(. "${SCRIPT_DIR}/lib-hardware.sh"; assess_host_taint)"
+case "${t}" in clean|exception) [ "${QUIET}" = 0 ] && echo "== host taint: ${t} (${b})" ;; *) fails=$((fails+1)); echo "== host taint: ${t} (bits ${b})" ;; esac
+mk_log INFO "audit finished: ${fails} problem area(s)"
+[ "${QUIET}" = 0 ] && { echo; [ "${fails}" = 0 ] && echo "No problems found." || echo "${fails} area(s) need attention."; }
+[ "${fails}" = 0 ]

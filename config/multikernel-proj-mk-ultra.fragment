@@ -1,36 +1,61 @@
 # PROJ-MK-ULTRA kernel config fragment
-# Applied via scripts/kconfig/merge_config.sh on top of the base config
-# (defconfig or the distribution config) for the pinned multikernel commit.
-# See docs/BUILD-MULTIKERNEL.md for the full procedure.
+# Merged (scripts/kconfig/merge_config.sh) on top of the base config chosen
+# by pre-install/build-multikernel.sh --base (default: the running kernel's
+# config). Options a given upstream version does not have are dropped by
+# olddefconfig; build-multikernel.sh then checks the ones that are required.
 
-# Multikernel core
+# Multikernel core + its hard dependencies (CONFIG_MULTIKERNEL is dropped
+# silently by olddefconfig if any of these are missing)
+CONFIG_MEMORY_HOTPLUG=y
+CONFIG_MEMORY_HOTREMOVE=y
+CONFIG_CONTIG_ALLOC=y
+CONFIG_HOTPLUG_CPU=y
 CONFIG_MULTIKERNEL=y
+# only in older trees (the pinned commit); newer upstream has no such option
 CONFIG_MULTIKERNEL_VSOCKETS=y
+# child console (console=mktty0, /dev/mktty on the host)
+CONFIG_MKTTY=y
 
-# Device tree (instance configuration is DT-overlay based)
+# Instance configuration is device-tree overlay based
 CONFIG_OF=y
 CONFIG_OF_OVERLAY=y
 
-# Kexec (instance loading path)
+# Loading the spawn kernel (kerf load -> kexec_file_load)
 CONFIG_KEXEC=y
 CONFIG_KEXEC_FILE=y
 
-# IOMMU (hardware isolation is load-bearing)
-CONFIG_INTEL_IOMMU=y
+# IOMMU: both vendors built in, so one kernel works on Intel and AMD hosts
 CONFIG_IOMMU_SUPPORT=y
+CONFIG_INTEL_IOMMU=y
+CONFIG_AMD_IOMMU=y
+CONFIG_IRQ_REMAP=y
 
-# TTY for child consoles (per multikernel.io getting started)
-CONFIG_MKTTY=y
+# Child boot basics (initramfs + devtmpfs)
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
 
-# In-kernel config visibility: scripts verify flags via zgrep /proc/config.gz
+# Child disk/filesystem drivers are NOT listed here: they are enabled as
+# modules by build-multikernel.sh only where the base config has them off
+# (config/child-drivers.list), so a host that has e.g. ext4 built in is
+# never downgraded to a module.
+
+# Child hardening. Nothing below a child kernel confines it, so root inside
+# the child must not be able to run its own kernel code: the child boots
+# with lockdown= and module.sig_enforce=1 (lib/backend.sh), which need the
+# lockdown LSM and build-time module signing.
+CONFIG_SECURITY=y
+CONFIG_SECURITY_LOCKDOWN_LSM=y
+CONFIG_SECURITY_LOCKDOWN_LSM_EARLY=y
+CONFIG_MODULE_SIG=y
+CONFIG_MODULE_SIG_ALL=y
+CONFIG_MODULE_SIG_SHA256=y
+
+# Config visibility for every check in this repo (zgrep /proc/config.gz)
 CONFIG_IKCONFIG=y
 CONFIG_IKCONFIG_PROC=y
 
-# Live kernel headers archive (debug/inspection)
-CONFIG_IKHEADERS=y
-
-# Build-time: full debug info doubles build time and produces 20GB+ of
-# artifacts for a deployment that reads config via /proc/config.gz (IKCONFIG
-# above) — debug info adds nothing here. This one setting is the difference
-# between a ~40min and a 2.5h+ build.
+# Build time: full debug info doubles the build and adds 20GB+ of output
+# for nothing this deployment uses.
 CONFIG_DEBUG_INFO_NONE=y
+# CONFIG_DEBUG_INFO_BTF is not set

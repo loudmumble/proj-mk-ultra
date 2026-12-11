@@ -1,0 +1,763 @@
+#!/usr/bin/env bash
+# install - PROJ-MK-ULTRA interactive installer
+#
+#   sudo bash ./install          guided install; run it again to resume after a reboot
+#   sudo bash ./install --plain  plain prompts instead of dialog boxes
+#   sudo bash ./install --reset  forget progress and start over (keeps your config)
+#   sudo bash ./install --dry-run  walk every screen; nothing is built, partitioned,
+#                                installed or written outside PROJ-MK-ULTRA's own
+#                                state directory (scan results and log only)
+#   sudo bash ./install --answers FILE --yes
+#                                unattended: answers from FILE (mkultra.conf keys),
+#                                recommendations for the rest. A disk wipe additionally
+#                                needs MK_CONFIRM_TOKEN=WIPE-<disk>.
+#
+# Every default shown was detected on THIS machine. Nothing destructive
+# happens without its own typed confirmation, and every system file written
+# is recorded so 'mkultra uninstall' can reverse it.
+# Step-by-step walkthrough with screenshots-in-words: docs/TESTING-GUIDE.md
+
+set -uo pipefail
+SRC_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=lib/common.sh
+. "${SRC_ROOT}/lib/common.sh"
+. "${SRC_ROOT}/lib/ui.sh"
+. "${SRC_ROOT}/lib/detect.sh"
+. "${SRC_ROOT}/lib/backend.sh"
+. "${SRC_ROOT}/lib/bootloader.sh"
+
+ANSWERS=""; UNATTENDED=0; RESET=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --plain) MK_UI=plain ;;
+        --dry-run) MK_DRY_RUN=1 ;;
+        --reset) RESET=1 ;;
+        --answers) [ $# -ge 2 ] || { echo "--answers needs a file"; exit 1; }; ANSWERS="$2"; shift ;;
+        --yes|-y) UNATTENDED=1; MK_UI=plain; MK_ASSUME_YES=1 ;;
+        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "unknown option: $1 (see: sudo bash ./install --help)"; exit 1 ;;
+    esac
+    shift
+done
+
+[ "${BASH_VERSINFO[0]}" -ge 4 ] || { echo "bash 4+ required"; exit 1; }
+mk_require_root
+# File modes can be lost when the repo is copied between machines
+chmod +x "${SRC_ROOT}/install" "${SRC_ROOT}/bin/mkultra" "${SRC_ROOT}"/*.sh "${SRC_ROOT}"/*/*.sh "${SRC_ROOT}/tests/fake-kerf" 2>/dev/null || true
+
+STATE_FILE="${MK_STATE}/install.state"
+mkdir -p "${MK_STATE}" "${MK_LOG_DIR}" "${MK_ETC}"
+chown root:root "${MK_STATE}" "${MK_LOG_DIR}" "${MK_ETC}"
+chmod 0755 "${MK_ETC}" "${MK_STATE}"; chmod 0750 "${MK_LOG_DIR}"
+export MK_DRY_RUN MKULTRA_CONF 2>/dev/null || true
+mk_log INFO "installer started (ui=${MK_UI:-auto}, dry-run=${MK_DRY_RUN:-0})"
+[ "${RESET}" = 1 ] && rm -f "${STATE_FILE}"
+done_step() { grep -qx "$1=done" "${STATE_FILE}" 2>/dev/null; }
+mark()      { [ "${MK_DRY_RUN:-0}" = 1 ] || echo "$1=done" >> "${STATE_FILE}"; }
+
+ui_init
+[ "${UNATTENDED}" = 1 ] && MK_UI=plain
+
+[ -f "${MK_CONF}" ] || [ "${MK_DRY_RUN:-0}" = 1 ] || { : > "${MK_CONF}"; chmod 0644 "${MK_CONF}"; }
+mk_load_config
+if [ -n "${ANSWERS}" ]; then
+    [ -f "${ANSWERS}" ] || mk_die "answers file not found: ${ANSWERS}"
+    mk_conf_trusted "${ANSWERS}" || mk_die "refusing answers file ${ANSWERS}: must be owned by root and not group/world-writable"
+    # shellcheck disable=SC1090
+    . "${ANSWERS}"
+fi
+set_conf() { [ "${MK_DRY_RUN:-0}" = 1 ] && { printf -v "$1" '%s' "$2"; return; }; mk_config_set "$1" "$2"; }
+
+TOTAL=12
+T() { echo "Step $1 of ${TOTAL}: $2"; }          # dialog title
+LOGHINT="Full log: ${MK_LOG_DIR}/install.log"
+FAILHINT="Nothing after this step was changed. Fix the cause, then run  sudo bash ./install  again - it resumes at this step.\nIf you are stuck: sudo mkultra report  (or: sudo bash ${SRC_ROOT}/bin/mkultra report) and bring back the file it prints."
+
+# ============================================================ 1. welcome ===
+step_welcome() {
+    mk_info "scanning this machine (read-only)..."
+    mk_detect_all; mk_detect_load
+    local rep; rep=$(mktemp); mk_detect_report > "${rep}"
+    cp "${rep}" "${MK_STATE}/detect-report.txt"
+    if [ "${UNATTENDED}" = 0 ] && ! done_step welcome; then
+        ui_msg "PROJ-MK-ULTRA installer" "PROJ-MK-ULTRA runs an isolated agent in its OWN Linux kernel, beside your normal Linux, on CPUs and memory taken away from the host (and optionally whole devices such as a GPU).\n\nThe whole process, start to finish:\n\n  A. This session (30 min to a few hours - mostly the kernel build)\n     scan -> packages -> build kernel -> kerf -> CPU/memory split\n     -> devices -> child disk -> child OS -> protection -> boot entries\n\n  B. Reboot and pick  'PROJ-MK-ULTRA - host only'  in the boot menu\n\n  C. Run  sudo bash ./install  again: it resumes and runs a SMOKE TEST\n     (a tiny child kernel, no devices - proves the boot path works)\n\n  D. Reboot and pick  'PROJ-MK-ULTRA - isolated agent'\n     -> the child starts by itself.\n\nYour existing boot entries are never modified - you can always boot your normal system. You can quit at any screen (Esc / Cancel); progress is kept.\n\nNext: what the scan found on this machine."
+        ui_text "$(T 1 'What was detected')" "${rep}"
+    elif [ "${UNATTENDED}" = 1 ]; then
+        cat "${rep}"
+    fi
+    rm -f "${rep}"
+    local b fatal=""
+    for b in ${REC_BLOCKERS}; do
+        case "${b}" in too-few-cpus|too-little-ram|not-systemd|not-x86_64) fatal+="${b} " ;; esac
+    done
+    if [ -n "${fatal}" ]; then
+        ui_msg "Cannot continue" "This machine does not meet the minimum: ${fatal}\n\nNeeded: a 64-bit x86 (Intel/AMD) machine running systemd, at least 3 CPUs, about 16 GB RAM or more."
+        exit 1
+    fi
+    done_step welcome && return 0
+    if grep -qw bootloader-unknown <<< "${REC_BLOCKERS}"; then
+        ui_yesno "$(T 1 'Bootloader')" "No systemd-boot or GRUB installation was recognised.\n\nYou can continue, but you will have to add the boot entries by hand (the installer shows the exact lines at the end).\n\nContinue?" n || exit 1
+    fi
+    if [ "${DET_IOMMU_ACTIVE}" != yes ]; then
+        local how="enable 'VT-d' (Intel) in your firmware setup"
+        [ "${DET_CPU_VENDOR}" = amd ] && how="enable 'IOMMU' / 'AMD-Vi' (often under Advanced > AMD CBS > NBIO) in your firmware setup"
+        ui_msg "$(T 1 'IOMMU (device isolation)')" "The IOMMU is not active right now.\n\nThat is fine for the first test (the smoke test hands over no devices). The new boot entries add '${DET_IOMMU_PARAM}'.\n\nIf 'mkultra status' still shows the IOMMU inactive after rebooting into a PROJ-MK-ULTRA entry, ${how}. Handing devices (GPU, USB, disks) to the child requires it."
+    fi
+    if [ "${DET_SECUREBOOT}" = enabled ]; then
+        ui_msg "$(T 1 'Secure Boot is ON')" "Secure Boot is enabled. A kernel you build yourself will NOT boot until its image is signed with a key your firmware trusts, and starting the child kernel requires a signed image too.\n\nThis installer does NOT sign the kernel image. For testing: turn Secure Boot off in your firmware setup now, then continue.\n\nKeeping it on means signing /boot/vmlinuz-<version>-mkultra yourself after the build (sbctl, or sbsign with an enrolled MOK key) before you reboot; that path has not been tested with this project.\n\nThe installer will continue either way."
+    fi
+    if [ "${DET_SSHD_ACTIVE}" != yes ]; then
+        ui_msg "$(T 1 'Tip: SSH')" "SSH is not running on this machine.\n\nFor the smoke test you do not need it. If you later hand the GPU or the USB controller with your keyboard to the child, SSH from a second computer is the only way to reach the host while the child runs.\n\nTo enable it:\n  Kali/Debian:  sudo systemctl enable --now ssh\n  Arch:         sudo pacman -S openssh && sudo systemctl enable --now sshd"
+    fi
+    mark welcome
+}
+
+# =========================================================== 2. packages ===
+pkg_list() {
+    local fs="${CHILD_ROOT_FS:-ext4} ${CHILD_DATA_FS:-ext4}" extra=""
+    grep -q btrfs <<< "${fs}" && extra+=" btrfs-progs"; grep -q xfs <<< "${fs}" && extra+=" xfsprogs"
+    case "${DET_PKG}" in
+        pacman) echo "base-devel bc bison flex libelf openssl zstd xz cpio perl git kmod pahole dtc parted dosfstools e2fsprogs rsync libnewt busybox python musl swig util-linux pciutils arch-install-scripts${extra}" ;;
+        apt)    echo "build-essential bc bison flex libelf-dev libssl-dev openssl zstd xz-utils cpio kmod dwarves git libncurses-dev device-tree-compiler parted dosfstools e2fsprogs rsync whiptail busybox-static python3 python3-venv python3-pip python3-dev musl-tools swig libfdt-dev pkg-config bsdextrautils pciutils debootstrap${extra}" ;;
+        dnf)    echo "@development-tools bc bison flex elfutils-libelf-devel openssl-devel openssl zstd xz cpio kmod dwarves git ncurses-devel dtc parted dosfstools e2fsprogs rsync newt busybox python3 python3-devel musl-gcc swig libfdt-devel pciutils${extra}" ;;
+        *) echo "" ;;
+    esac
+}
+step_packages() {
+    local pkgs; pkgs=$(pkg_list)
+    if [ -z "${pkgs}" ]; then
+        ui_msg "$(T 2 'Packages')" "Unknown package manager - install by hand: compiler toolchain, bison, flex, libelf/openssl headers, git, dtc, parted, dosfstools, e2fsprogs, rsync, busybox (static), python3 + venv, musl, whiptail."
+        mark packages; return
+    fi
+    ui_yesno "$(T 2 'Packages')" "These packages are needed to build the kernel, create the child disk and run the tools (ones already installed are skipped):\n\n${pkgs}\n\nThis uses ${DET_PKG} and needs internet access. It takes 1-10 minutes.\n\nInstall them now?" y || { mk_warn "skipped package install - later steps may fail"; mark packages; return; }
+    local cmd
+    case "${DET_PKG}" in
+        # no -y: refreshing the package lists without a full upgrade is a
+        # "partial upgrade", which Arch does not support
+        pacman) cmd="pacman -S --needed --noconfirm ${pkgs}" ;;
+        apt)    cmd="apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y ${pkgs}" ;;
+        dnf)    cmd="dnf install -y ${pkgs}" ;;
+    esac
+    [ "${MK_DRY_RUN:-0}" = 1 ] && cmd="echo $(printf '%q' "[dry-run] ${cmd}")"
+    ui_run "Step 2 of ${TOTAL}: installing packages" sh -c "${cmd}" \
+        || { ui_yesno "$(T 2 'Packages - error')" "The package manager reported an error (shown above; ${LOGHINT}).\n\nCommon causes: no internet, package lists out of date (Arch: run  sudo pacman -Syu  first, reboot if the kernel was updated, then run the installer again; Kali: sudo apt update), a package name that differs on your release.\n\nContinue anyway?" n || exit 1; }
+    hash -r; mk_detect_all; mk_detect_load
+    ui_init
+    mark packages
+}
+
+# ============================================================= 3. kernel ===
+step_kernel() {
+    mk_detect_all; mk_detect_load
+    local choice="build"
+    if [ -n "${DET_MK_KERNEL}" ]; then
+        choice=$(ui_menu "$(T 3 'Multikernel kernel')" "A multikernel kernel is already installed: ${DET_MK_KERNEL}${DET_MK_CONFIG_MISSING:+\n\nWARNING - its config lacks: ${DET_MK_CONFIG_MISSING}\nRebuilding is recommended.}" \
+            use "Use ${DET_MK_KERNEL}" build "Build a fresh one from source") || ui_cancelled
+    fi
+    if [ "${choice}" = use ]; then
+        set_conf HOST_KERNEL_VERSION "${DET_MK_KERNEL}"
+        # an existing kernel: its source date is unknown unless we built it
+        [ -f "${MK_STATE}/kernel-source.env" ] || set_conf KERNEL_TRACK latest
+        mark kernel; return
+    fi
+    local src base jobs menu need free track
+    ui_msg "$(T 3 'Build the multikernel kernel')" "The host must run the multikernel kernel (a Linux fork that can start a second kernel on reserved CPUs). It is built from source.\n\nYour current kernel stays installed and in the boot menu; nothing you boot today changes.\n\nNext screens: where to put the source, which base configuration to use."
+    track=$(ui_menu "$(T 3 'Which multikernel version')" "The multikernel kernel and the kerf tool are developed together and must match.\n\n- latest: current upstream kernel + current kerf release. This is the combination upstream supports and documents. Recommended.\n- pinned: commit ${KERNEL_PINNED_COMMIT}, the one this project's reference machine was built from (with its large-pool patch). kerf is then installed from its source as of that same date." \
+        latest "Latest upstream kernel + latest kerf (recommended)" \
+        pinned "Pinned reference commit ${KERNEL_PINNED_COMMIT} + kerf of the same date") || ui_cancelled
+    set_conf KERNEL_TRACK "${track}"
+    src=$(ui_input "$(T 3 'Kernel source location')" "Directory for the multikernel source tree (about 5 GB, plus build output):" "${KERNEL_SRC}") || ui_cancelled
+    base=$(ui_menu "$(T 3 'Kernel configuration')" "Which configuration to start from (the multikernel options are always added on top):\n\n- running-local: your current kernel's config, but only drivers that are loaded right now. Builds in 15-60 min. Plug in every device you will use (child disk, USB) BEFORE choosing this.\n- running: your current kernel's full config. Safest for hardware support, but builds thousands of modules: 1-4 hours, ~25 GB.\n- defconfig: minimal upstream config; may miss drivers your disk/filesystem needs." \
+        running-local "Current config, loaded drivers only (recommended for testing)" \
+        running "Current config, everything (slowest, most complete)" \
+        defconfig "Minimal upstream defconfig") || ui_cancelled
+    need=$([ "${base}" = running ] && echo 30000 || echo 12000)
+    mk_detect_all >/dev/null 2>&1; mk_detect_load
+    free="${DET_BUILD_FREE_MIB:-0}"
+    if [ -n "${free}" ] && [ "${free}" -lt "${need}" ]; then
+        ui_yesno "$(T 3 'Disk space')" "The build needs about $(( need / 1000 )) GB free where the source goes; only $(( free / 1000 )) GB is free there.\n\nCancel and free space / choose another directory, or continue at your own risk?" n || ui_cancelled
+    fi
+    menu=false; ui_yesno "$(T 3 'Review configuration?')" "Open 'menuconfig' to review the merged kernel configuration before building?\n\nOnly needed if you know you want to change something. Choose No to build straight away." n && menu=true
+    set_conf KERNEL_SRC "${src}"; set_conf KERNEL_BASE_CONFIG "${base}"; set_conf KERNEL_MENUCONFIG "${menu}"
+    ui_yesno "$(T 3 'Start the build')" "Ready to build. This is the long step:\n\n- running-local: ~15-60 min\n- running: ~1-4 hours\n\nThe build output scrolls on screen; you can leave it running. If it fails, the error is the last lines shown and in ${MK_LOG_DIR}/install.log.\n\nStart now?" y || { mk_warn "kernel build postponed - run the installer again to continue"; exit 0; }
+    local flags=(--src "${src}" --base "${base}" --track "${track}"); [ "${menu}" = true ] && flags+=(--menuconfig)
+    [ "${MK_DRY_RUN:-0}" = 1 ] && flags+=(--dry-run)
+    ui_run "Step 3 of ${TOTAL}: building the multikernel kernel" bash "${SRC_ROOT}/pre-install/build-multikernel.sh" "${flags[@]}" \
+        || { ui_msg "$(T 3 'Kernel build failed')" "The build stopped (see the last lines above).\n\nCommon causes: a missing package (re-run the installer - step 2 is skipped once done, so install it by hand), out of disk space, or 'required options missing' (choose 'running' instead of 'running-local').\n\n${FAILHINT}"; exit 1; }
+    if [ "${MK_DRY_RUN:-0}" != 1 ]; then
+        local kv; kv=$(cat "${MK_STATE}/built-kernel" 2>/dev/null)
+        [ -n "${kv}" ] && [ -d "/lib/modules/${kv}" ] || { ui_msg "$(T 3 'Kernel build failed')" "The build finished without recording an installed kernel version.\n\n${FAILHINT}"; exit 1; }
+        set_conf HOST_KERNEL_VERSION "${kv}"
+    fi
+    ui_init
+    [ "${DET_SECUREBOOT}" = enabled ] && ui_msg "$(T 3 'Secure Boot reminder')" "Secure Boot is on: the new kernel image is NOT signed and will be refused at boot. Turn Secure Boot off in the firmware setup, or sign /boot/vmlinuz-${HOST_KERNEL_VERSION:-<version>} yourself before rebooting."
+    mark kernel
+}
+
+# =============================================================== 4. kerf ===
+# kerf must match the kernel it drives. latest track: the current release.
+# pinned track: kerf's source as of the kernel commit's date.
+KERF_REPO="https://github.com/multikernel/kerf.git"
+kerf_from_source() { # ref-or-empty  date-or-empty
+    local ref="$1" date="$2" src="${MK_PREFIX}/kerf-src" venv="${MK_PREFIX}/venv"
+    rm -rf "${src}"; mkdir -p "${MK_PREFIX}"
+    git clone --quiet "${KERF_REPO}" "${src}" || return 1
+    if [ -n "${date}" ]; then
+        ref=$(git -C "${src}" rev-list -1 --before="${date} 23:59:59" HEAD)
+        [ -n "${ref}" ] || { ref=$(git -C "${src}" rev-list --max-parents=0 HEAD | tail -1); echo "  kernel commit predates kerf's history - using kerf's first commit"; }
+    fi
+    [ -n "${ref}" ] && { git -C "${src}" checkout --quiet "${ref}" || return 1; }
+    echo "  kerf source at $(git -C "${src}" log -1 --format='%h (%cs)')"
+    "${venv}/bin/pip" install --force-reinstall "${src}"
+}
+step_kerf() {
+    mk_load_config
+    local venv="${MK_PREFIX}/venv" ver="${KERF_VERSION_PIN:-}" kdate="" how
+    # shellcheck disable=SC1091
+    [ -f "${MK_STATE}/kernel-source.env" ] && . "${MK_STATE}/kernel-source.env"
+    # The kernel and kerf change together, often the same day, and the PyPI
+    # release trails kerf's repository by weeks (0.5.0 predates the kernel's
+    # 2026-11-24 message-ring change and cannot give a child a console). So:
+    #   pinned track, or a kernel built more than a week ago -> kerf's
+    #       source as of the kernel commit's date
+    #   latest track with a fresh kernel -> kerf's current source
+    #   PyPI -> only when KERF_VERSION_PIN asks for a release, or as a
+    #       last resort when the repository cannot be reached
+    local src_mode=head age=0
+    kdate="${KERNEL_BUILT_DATE:-}"
+    # goes into a shell command line below
+    [[ "${kdate}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || kdate=""
+    if [ -n "${kdate}" ]; then
+        age=$(( ( $(date +%s) - $(date -d "${kdate}" +%s 2>/dev/null || date +%s) ) / 86400 ))
+        { [ "${KERNEL_TRACK}" = pinned ] || [ "${age}" -gt 7 ]; } && src_mode=date
+    fi
+    [ -n "${ver}" ] && src_mode=pypi
+    case "${src_mode}" in
+        date) how="kerf's source as of ${kdate} (the date of the kernel commit you built), so the two match" ;;
+        head) how="kerf's current source from its repository, matching the current kernel (the packaged release lags behind the kernel)"; kdate="" ;;
+        pypi) how="kerf release ${ver} from PyPI, as KERF_VERSION_PIN asks" ;;
+    esac
+    ui_msg "$(T 4 'kerf')" "kerf is the official multikernel tool. PROJ-MK-ULTRA uses it to reserve CPUs/memory, load the child kernel and start it.\n\nInstalling: ${how}.\n\nIt goes into its own Python environment at ${venv} (your system Python is not touched) and is linked as /usr/local/bin/kerf. Takes about a minute; needs internet."
+    if [ "${MK_DRY_RUN:-0}" = 1 ]; then echo "  [dry-run] install kerf (${how})"; return; fi
+    export -f kerf_from_source; export KERF_REPO MK_PREFIX
+    local ok=1
+    ui_run "Step 4 of ${TOTAL}: preparing Python environment" bash -c 'set -e; python3 -m venv "$1"; "$1/bin/pip" install --quiet --upgrade pip' _ "${venv}" \
+        || { ui_msg "$(T 4 'kerf - failed')" "Could not create a Python environment.\nKali: sudo apt install python3-venv python3-pip   Arch: sudo pacman -S python\n\n${FAILHINT}"; exit 1; }
+    if [ "${src_mode}" = pypi ]; then
+        ui_run "Step 4 of ${TOTAL}: installing kerf ${ver} from PyPI" "${venv}/bin/pip" install --force-reinstall "kerf-multikernel==${ver}" && ok=0
+    else
+        ui_run "Step 4 of ${TOTAL}: installing kerf from source${kdate:+ (as of ${kdate})}" bash -c 'kerf_from_source "" "$1"' _ "${kdate}" && ok=0
+        if [ "${ok}" != 0 ]; then
+            mk_warn "kerf's repository could not be used - falling back to the PyPI release, which may be OLDER than this kernel needs"
+            ui_run "Step 4 of ${TOTAL}: installing kerf from PyPI" "${venv}/bin/pip" install --upgrade kerf-multikernel && ok=0
+        fi
+    fi
+    if [ "${ok}" != 0 ] || ! "${venv}/bin/kerf" --help >/dev/null 2>&1; then
+        ui_msg "$(T 4 'kerf - failed')" "kerf could not be installed or does not run (see output above).\n\nCheck internet access. Building from source needs: musl-tools, swig, libfdt-dev, python3-dev (Kali) / musl, swig, dtc (Arch) - step 2 installs these.\n\n${FAILHINT}"
+        exit 1
+    fi
+    # Ensure venv and kerf-src pass mk_tree_trusted (umask 0002 leaves group-writable files)
+    chown -Rh root:root "${venv}" "${MK_PREFIX}/kerf-src" 2>/dev/null || true
+    find "${venv}" "${MK_PREFIX}/kerf-src" ! -type l -exec chmod go-w {} + 2>/dev/null || true
+    ln -sf "${venv}/bin/kerf" /usr/local/bin/kerf
+    mk_manifest dir "${venv}"; mk_manifest dir "${MK_PREFIX}/kerf-src"; mk_manifest file /usr/local/bin/kerf
+    ver=$("${venv}/bin/pip" show kerf-multikernel 2>/dev/null | awk '/^Version/{print $2}')
+    set_conf KERF_VERSION "${ver:-source}"
+    mk_ok "kerf ${ver} installed and working"
+    mark kerf
+}
+
+# ========================================================== 5. resources ===
+valid_cpus() {
+    local l c; l=$(mk_list_expand "$1") || return 1
+    [ -n "${l}" ] || return 1
+    # CPUs this machine has: the ones online now plus the ones recorded in
+    # the CPU map (CPUs already parked in the pool are offline on the host)
+    local on; on=" $(mk_list_expand "${DET_CPU_ONLINE}") $(awk '{print $1}' "${MK_STATE}/cpu-map" 2>/dev/null | tr '\n' ' ') "
+    for c in ${l}; do [[ "${on}" == *" ${c} "* ]] && [ "${c}" != 0 ] || return 1; done
+    [ "$(wc -w <<< "${l}")" -lt "$(tr ' ' '\n' <<< "${on}" | awk 'NF' | sort -u | wc -l)" ]
+}
+step_resources() {
+    mk_detect_load
+    local cpus="${REC_CHILD_CPUS}" mem="${REC_CHILD_MEMORY}" mov="${REC_MOVABLECORE}"
+    local mode opts=()
+    # values already in the config (an earlier run, or --answers) come first,
+    # so that an unattended run uses them
+    if [ -n "${CHILD_CPUS}" ] && [ -n "${CHILD_MEMORY}" ]; then
+        opts+=(keep "Keep the current values (CPUs ${CHILD_CPUS}, ${CHILD_MEMORY}, movablecore=${MOVABLECORE:-none})")
+    fi
+    opts+=(rec "Use the recommendation" custom "Choose my own values")
+    mode=$(ui_menu "$(T 5 'CPU and memory split')" "The child kernel gets its own CPUs and memory; the host cannot use them while the child runs (they return when it stops).\n\nThis machine: ${DET_CPU_COUNT} CPUs (${DET_CPU_MODEL}), about ${DET_MEM_PHYS_GIB} GB RAM.\n\nRecommended:\n  host keeps CPUs  ${REC_HOST_CPUS}   (CPU 0 always stays with the host)\n  child gets CPUs  ${REC_CHILD_CPUS}\n  child memory     ${REC_CHILD_MEMORY}\n  movablecore=     ${REC_MOVABLECORE}  (boot parameter that keeps that much memory\n                   free of pinned pages so a large block can be handed over)\n\nThe smoke test uses only ${REC_SMOKE_CPUS} / ${REC_SMOKE_MEMORY} regardless. You can find the real\nmaximum later with: sudo mkultra pool probe" \
+        "${opts[@]}") || ui_cancelled
+    if [ "${mode}" = keep ]; then
+        cpus="${CHILD_CPUS}"; mem="${CHILD_MEMORY}"; mov="${MOVABLECORE}"
+        if ! valid_cpus "${cpus}" || [ "$(mk_size_gib "${mem}" 2>/dev/null || echo 0)" -lt 1 ]; then
+            ui_msg "$(T 5 'CPU and memory split')" "The stored values are not usable on this machine as it is now (CPUs '${cpus}', memory '${mem}').\nOnline CPUs: ${DET_CPU_ONLINE}. Choose again."
+            mode=custom; cpus="${REC_CHILD_CPUS}"; mem="${REC_CHILD_MEMORY}"
+        fi
+    fi
+    if [ "${mode}" = custom ]; then
+        while :; do
+            cpus=$(ui_input "$(T 5 'Child CPUs')" "Logical CPUs for the child, as a list like 4-15 or 2,3,6-7.\nCPU 0 must stay with the host, and the host needs at least one CPU.\nOnline CPUs: ${DET_CPU_ONLINE}" "${cpus}") || ui_cancelled
+            valid_cpus "${cpus}" && break
+            ui_msg "$(T 5 'Child CPUs')" "'${cpus}' is not valid: use online CPUs only, not CPU 0, and leave at least one CPU for the host."
+        done
+        local max=$(( DET_MEM_TOTAL_MIB / 1024 - 4 ))
+        while :; do
+            mem=$(ui_input "$(T 5 'Child memory')" "Memory for the child, e.g. 16G. The host keeps the rest.\nSensible maximum here: ${max}G (leave the host at least 6-8 GB for a desktop)." "${mem}") || ui_cancelled
+            [ "$(mk_size_gib "${mem}")" -ge 1 ] && [ "$(mk_size_gib "${mem}")" -le "${max}" ] && break
+            ui_msg "$(T 5 'Child memory')" "'${mem}' is out of range (1G - ${max}G)."
+        done
+        local auto=$(( $(mk_size_gib "${mem}") * 13 / 10 + 4 ))
+        mov=$(ui_menu "$(T 5 'Memory reservation')" "movablecore= is added to the PROJ-MK-ULTRA boot entries. It keeps a region free of 'pinned' memory so a large contiguous block can be handed to the child after the desktop has started.\n\nUnder ~8 GB it is usually not needed; for big children it is the difference between working and 'cannot allocate memory'." \
+            auto "movablecore=${auto}G (child + slack - recommended)" none "No reservation (small children only)" custom "Enter my own value") || ui_cancelled
+        case "${mov}" in
+            auto) mov="${auto}G" ;;
+            none) mov="" ;;
+            custom) while :; do
+                        mov=$(ui_input "$(T 5 'movablecore')" "Value for movablecore= (e.g. 40G):" "${REC_MOVABLECORE}") || ui_cancelled
+                        [ "$(mk_size_gib "${mov}" 2>/dev/null || echo 0)" -ge 1 ] && break
+                        ui_msg "$(T 5 'movablecore')" "'${mov}' is not a size like 40G."
+                    done ;;
+        esac
+    fi
+    set_conf CHILD_CPUS "${cpus}"; set_conf CHILD_MEMORY "${mem}"; set_conf MOVABLECORE "${mov}"
+    mark resources
+}
+
+# ============================================================ 6. devices ===
+annot() {
+    local h="$1" t=""
+    [[ "${h}" == *keyboard* ]] && t+=" [YOUR KEYBOARD]"
+    [[ "${h}" == *boot-display* ]] && t+=" [BOOT DISPLAY]"
+    [[ "${h}" == *default-network* ]] && t+=" [HOST NETWORK]"
+    echo "${t}"
+}
+pci_line() { grep -h "^$1|" <<< "${DET_GPUS}"$'\n'"${DET_NICS}"$'\n'"${DET_USB_CONTROLLERS}"$'\n'"${DET_STORAGE_CONTROLLERS}" | head -1; }
+step_devices() {
+    mk_detect_load
+    local items=() bdf drv grp holds name kind cur=" ${CHILD_DEVICES} " skipped=""
+    while IFS= read -r kind; do
+        local var="DET_${kind}"
+        while IFS='|' read -r bdf drv grp holds name; do
+            [ -n "${bdf}" ] || continue
+            if [[ "${holds}" == *host-root-disk* ]]; then skipped+="  ${bdf} ${name:0:40} (holds the host's own disk)\n"; continue; fi
+            local on=off; [[ "${cur}" == *" ${bdf} "* ]] && on=on
+            items+=("${bdf}" "${kind%S}: ${name:0:46} (${drv})$(annot "${holds}")" "${on}")
+        done <<< "${!var}"
+    done <<< $'GPUS\nNICS\nUSB_CONTROLLERS\nSTORAGE_CONTROLLERS'
+    local sel=""
+    if [ "${#items[@]}" -gt 0 ]; then
+        sel=$(ui_checklist "$(T 6 'Devices for the child (optional)')" "Hand whole PCI devices to the child. RECOMMENDED FOR THE FIRST TEST: select nothing - the child runs headless and the smoke test never uses devices anyway. You can add devices later by running the installer again.\n\nWhile the child runs, the host cannot use a handed-over device. Space toggles, Enter confirms.${skipped:+\n\nNot offered (the host needs them):\n${skipped}}" "${items[@]}") || ui_cancelled
+    fi
+    # Devices in the same IOMMU group must move together (e.g. a GPU and
+    # its HDMI audio function). Add the group peers, but never bridges.
+    local s peers p added=""
+    for s in ${sel}; do
+        for p in $(mk_iommu_peers "${s}"); do
+            [ "$(cut -c1-6 "/sys/bus/pci/devices/${p}/class" 2>/dev/null)" = 0x0604 ] && continue
+            [[ " ${sel} ${added} " == *" ${p} "* ]] && continue
+            added+="${p} "
+        done
+    done
+    if [ -n "${added}" ]; then
+        ui_msg "$(T 6 'Devices that must go together')" "These devices share an IOMMU group with your selection and are added automatically (for example a graphics card's HDMI/DP audio function):\n\n  ${added}\n\nThe IOMMU can only isolate a whole group."
+        sel="${sel} ${added}"
+    fi
+    # AMD/NVIDIA GPU notes
+    local amdgpu="" nvgpu=""
+    for s in ${sel}; do
+        case "$(pci_line "${s}" | cut -d'|' -f2)" in amdgpu|radeon) amdgpu+="${s} " ;; nouveau|nvidia) nvgpu+="${s} " ;; esac
+    done
+    if [ -n "${sel}" ] && [ "${DET_IOMMU_ACTIVE}" != yes ]; then
+        ui_msg "$(T 6 'IOMMU required for devices')" "The IOMMU is not active on the kernel you are running now.\n\nA device handed to the child without an IOMMU could read and write ALL of the host's memory, so the launch will REFUSE to hand over devices until the IOMMU is active.\n\nYour selection is saved. After rebooting into a PROJ-MK-ULTRA entry check:  sudo mkultra detect  ->  IOMMU active=yes. If it says no, enable VT-d (Intel) / IOMMU or AMD-Vi (AMD) in the firmware setup."
+    fi
+    [ -n "${amdgpu}" ] && ui_msg "$(T 6 'AMD graphics card')" "You selected an AMD GPU (${amdgpu}).\n\n- The child gets the amdgpu driver and firmware copied from this host.\n- Many AMD GPUs cannot be fully reset after use. When the child stops, the card may NOT come back to the host until the next reboot. That is expected, not damage.\n- If this is your only GPU, the screen goes dark while the child runs: use SSH from another computer, or the child's own display output."
+    [ -n "${nvgpu}" ] && ui_msg "$(T 6 'NVIDIA graphics card')" "You selected an NVIDIA GPU (${nvgpu}). The host should drive its display with nouveau only (no proprietary module on the host - it would taint the host kernel and trigger the watcher).\n\nIn the child, NVIDIA's own module is unsigned and will NOT load with the default child hardening (module.sig_enforce). README.md, 'Host taint policy', explains the two ways to use it."
+    # one way into the host must remain (network for SSH, or keyboard+screen)
+    local lock
+    if lock="$(mk_devices_lockout "${sel}")"; then
+        local nets="" keepsel=""
+        for s in ${sel}; do
+            if [[ "$(pci_line "${s}" | cut -d'|' -f4)" == *default-network* ]]; then nets+="${s} "; else keepsel+="${s} "; fi
+        done
+        ui_msg "$(T 6 'The host would be unreachable')" "With this selection ${lock}.\n\nWhile the child runs you could not reach the host at all - the only way back would be the power button.\n\nThe host's network adapter (${nets% }) is therefore NOT handed over, so that SSH keeps working. (To give the child the network instead, run this step again and leave the keyboard's USB controller and the boot display unselected.)"
+        sel="${keepsel% }"
+    fi
+    local risky=""
+    for s in ${sel}; do
+        holds=$(pci_line "${s}" | cut -d'|' -f4)
+        [ -n "$(annot "${holds}")" ] && risky+="  ${s}$(annot "${holds}")\n"
+    done
+    if [ -n "${risky}" ]; then
+        local how="SSH on this host is NOT running - enable it first (see step 1) or you may lock yourself out."
+        [ "${DET_SSHD_ACTIVE}" = yes ] && how="SSH on this host is running - make sure you can log in from another computer before launching."
+        ui_typed_confirm "$(T 6 'You will lose host access')" "While the child runs, the HOST loses:\n${risky}\n${how}\n\nTo get everything back: sudo mkultra stop --all --release (over SSH), or reboot and pick a normal entry." HEADLESS \
+            || { mk_warn "device selection cancelled - none selected"; sel=""; }
+    fi
+    # entries that are not PCI addresses (put there by hand, e.g. a /dev
+    # path) are not shown in the list above: keep them. The child disk itself
+    # is never stored here - the launch adds its controller automatically.
+    local keep=""
+    for s in ${CHILD_DEVICES}; do
+        mk_is_pci "${s}" || { [ "${s}" = "${CHILD_DISK:-}" ] || keep+="${s} "; }
+    done
+    set_conf CHILD_DEVICES "$(echo ${sel} ${keep})"
+    mark devices
+}
+
+# =============================================================== 7. disk ===
+step_disk() {
+    mk_detect_all; mk_detect_load
+    local items=() name size tran rm ro host mkp byid model
+    while IFS='|' read -r name size tran rm ro host mkp byid model; do
+        [ -n "${name}" ] && [ "${host}" = no ] && [ "${ro}" = 0 ] || continue
+        # a disk that can only leave the host together with the host's own disk
+        case " ${REC_CHILD_DISK_TIED:-} " in *" ${name} "*) continue ;; esac
+        items+=("${name}" "${size} ${tran} ${model:0:28}$([ "${rm}" = 1 ] && echo ' [removable]')$([ "${mkp}" -gt 0 ] && echo ' [has mkultra partitions]')")
+    done <<< "${DET_DISKS}"
+    if [ -n "${REC_CHILD_DISK_TIED:-}" ]; then
+        local vmdhint="Moving the disk to a different controller or slot is the way to separate them."
+        grep -q '|vmd|' <<< "${DET_STORAGE_CONTROLLERS:-}" && vmdhint="On this machine the cause is Intel VMD: both drives sit behind one VMD controller. Turning VMD off in the firmware setup (often under Advanced / Chipset / Storage, 'VMD controller' or 'RST') usually gives each drive its own controller. Linux does not need VMD. After changing it, boot normally and run this installer again - it re-scans."
+        ui_msg "$(T 7 'A disk that cannot be used yet')" "Not offered as a child disk:  ${REC_CHILD_DISK_TIED}\n\nA child gets a disk by taking over the disk's whole controller. This disk shares its controller path or IOMMU group with the disk the host runs from, so handing it over would take the host's disk too.\n\n${vmdhint}\n\nUntil then the child can run from memory, or from a USB/Thunderbolt disk on a controller you hand over."
+    fi
+    # The safe choices come first: the first entry is what Enter (and an
+    # unattended run) selects, and it must never be "erase a disk".
+    local head=()
+    if [ "${CHILD_ROOT_MODE:-}" = disk ] && [ -n "${CHILD_DISK:-}" ] && [ -e "${CHILD_DISK}" ] && [ -n "${CHILD_ROOT_DEVICE:-}" ]; then
+        head+=("keep" "Keep the current child disk ($(basename "$(readlink -f "${CHILD_DISK}")"), no changes)")
+    fi
+    head+=("none" "No child disk: tiny initramfs-only child (choose this for the first test)")
+    head+=("ram" "No child disk: a full child OS held in memory (second test stage - no device is handed over)")
+    items=("${head[@]}" "${items[@]+"${items[@]}"}")
+    local pick
+    pick=$(ui_menu "$(T 7 'Child disk')" "The child runs its own Linux from its own disk. That disk is ERASED.\n\nUse a spare SSD/NVMe, or a USB/SD drive for testing. Disks this host is using (root, /boot, anything mounted, swap) are never listed.\n\nFor a first test 'none' is fine: the smoke test does not use a disk, and you can add one later by running the installer again (menu: Change settings)." "${items[@]}") || ui_cancelled
+    # unattended with a disk named in the answers file (and not yet set up):
+    # use it - the wipe still needs MK_CONFIRM_TOKEN=WIPE-<name>
+    if [ "${UNATTENDED}" = 1 ] && [ "${pick}" = none ] && [ "${CHILD_ROOT_MODE:-}" = disk ] && [ -n "${CHILD_DISK:-}" ] && [ -b "${CHILD_DISK}" ]; then
+        pick="$(basename "$(readlink -f "${CHILD_DISK}")")"
+        grep -q "^${pick}|" <<< "${DET_DISKS}" && [ "$(grep "^${pick}|" <<< "${DET_DISKS}" | cut -d'|' -f6)" = no ] || mk_die "CHILD_DISK from the answers file (${CHILD_DISK}) is in use by this host or is not a whole disk"
+    fi
+    if [ "${pick}" = keep ]; then CHILDOS_SKIP=1; mark disk; mark childos; return; fi
+    [ "${UNATTENDED}" = 1 ] && [ "${pick}" = none ] && [ "${CHILD_ROOT_MODE:-}" = ram ] && pick=ram
+    if [ "${pick}" = ram ]; then
+        local memg; memg="$(mk_size_gib "${CHILD_MEMORY:-0}" 2>/dev/null || echo 0)"
+        ui_msg "$(T 7 'Child OS in memory')" "The child's whole operating system is packed into one image and unpacked into the child's own memory when it starts.\n\n- no disk is touched and no device leaves the host\n- everything written inside the child is gone when it stops\n- the image may use at most half of the child's memory: a minimal Kali/Debian or Arch system needs the child to have about 4 GB or more (configured now: ${memg} GB)\n\nThe next step builds the image (needs internet, 5-15 minutes)."
+        set_conf CHILD_ROOT_MODE ram; mark disk; return
+    fi
+    if [ "${pick}" = none ]; then
+        set_conf CHILD_ROOT_MODE initramfs; set_conf CHILD_DISK ""; CHILDOS_SKIP=1; mark disk; mark childos; return
+    fi
+    local fs rsz host_fs="${DET_ROOT_FSTYPE}"
+    local alt; alt=$([ "${host_fs}" = ext4 ] && echo btrfs || echo ext4)
+    fs=$(ui_menu "$(T 7 'Child filesystem')" "Filesystem for the child's root and data partitions.\n\nThis host uses ${host_fs}. Choosing a DIFFERENT one ('leapfrog') means a filesystem exploit crafted inside the child does not also parse on the host." \
+        "${alt}" "${alt} - different from the host (recommended)" "${host_fs}" "${host_fs} - same as the host") || ui_cancelled
+    while :; do
+        rsz=$(ui_input "$(T 7 'Child root size')" "Size of the child's system partition (at least 8G; 20G is comfortable). The rest of the disk becomes /data (the agent's work area)." "${CHILD_ROOT_SIZE}") || ui_cancelled
+        [ "$(mk_size_gib "${rsz}" 2>/dev/null || echo 0)" -ge 8 ] && break
+        ui_msg "$(T 7 'Child root size')" "'${rsz}' is not a size of 8G or more (write it like 20G)."
+        [ "${UNATTENDED}" = 1 ] && mk_die "CHILD_ROOT_SIZE '${rsz}' is not valid"
+    done
+    set_conf CHILD_ROOT_FS "${fs}"; set_conf CHILD_DATA_FS "${fs}"; set_conf CHILD_ROOT_SIZE "${rsz}"
+    local byid_path; byid_path=$(mk_byid "/dev/${pick}")
+    set_conf CHILD_DISK "${byid_path}"
+    case "${fs}" in btrfs) mk_have mkfs.btrfs || step_packages ;; xfs) mk_have mkfs.xfs || step_packages ;; esac
+    # The child must own the PCI controller its disk sits on. Refuse disks
+    # behind non-PCI buses (e.g. ACPI/platform SD readers) before wiping them,
+    # and warn when that controller carries something the host needs.
+    local dpci dholds
+    dpci=$(mk_pci_of_dev "${pick}" 2>/dev/null || true)
+    if [ -z "${dpci}" ]; then
+        ui_msg "$(T 7 'Disk cannot be handed to the child')" "/dev/${pick} is not attached to a PCI controller (for example, an internal ACPI/platform SD card reader).\n\nMultikernel Linux hands storage to a child by PCI address only, so this disk cannot be used as a child disk. Nothing was erased.\n\nUse a USB stick/SSD, a PCIe SD card reader, or an NVMe/SATA drive on its own PCI controller, or choose 'ram' (in-memory child OS)."
+        exit 0
+    fi
+    dholds=$(pci_line "${dpci}" | cut -d'|' -f4)
+    if [ -n "$(annot "${dholds}")" ]; then
+        local how="SSH on this host is NOT running - enable it first (step 1 tip)."
+        [ "${DET_SSHD_ACTIVE}" = yes ] && how="SSH on this host is running."
+        ui_typed_confirm "$(T 7 'Disk shares a controller')" "/dev/${pick} is attached to controller ${dpci}, which also carries:$(annot "${dholds}")
+
+When the child takes its disk it takes that whole controller, so the host loses those while the child runs.
+
+Better: Cancel, plug the disk into a different port (often the other side of the case, or a USB-C port is a different controller), and run the installer again.
+
+${how}" HEADLESS \
+            || { mk_warn "disk step cancelled - try another port"; exit 0; }
+    fi
+    local layout; layout=$(lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT "/dev/${pick}" 2>&1)
+    ui_typed_confirm "$(T 7 "ERASE /dev/${pick}")" "Everything on /dev/${pick} will be destroyed:\n${byid_path}\n\n${layout}\n\nNew layout: 512M boot | ${rsz} root (${fs}) | rest /data (${fs})" "WIPE-${pick}" \
+        || { mk_warn "disk step cancelled - nothing was erased"; exit 0; }
+    MK_CONFIRM_TOKEN="WIPE-${pick}" ui_run "Step 7 of ${TOTAL}: partitioning /dev/${pick}" bash "${SRC_ROOT}/pre-install/partition-disk.sh" --disk "${byid_path}" $([ "${MK_DRY_RUN:-0}" = 1 ] && echo --dry-run) \
+        || { ui_msg "$(T 7 'Partitioning failed')" "See the output above.\n\nCommon causes: the disk is mounted by the desktop (unmount it in your file manager), or it is write-protected.\n\n${FAILHINT}"; exit 1; }
+    mk_load_config
+    # (the disk's controller is handed over automatically at launch -
+    # mk_child_devices - so it is not added to CHILD_DEVICES)
+    set_conf CHILD_ROOT_MODE disk
+    ui_init
+    mark disk
+}
+
+# ============================================================ 8. childos ===
+CHILDOS_SKIP=0
+step_childos() {
+    [ "${MK_DRY_RUN:-0}" = 1 ] || mk_load_config
+    mk_detect_load
+    # nothing to install on: the disk step chose "keep" or "none"
+    [ "${CHILDOS_SKIP}" = 1 ] && return 0
+    case "${CHILD_ROOT_MODE:-disk}" in disk|ram) ;; *) mark childos; return 0 ;; esac
+    local d avail=() ramarg=()
+    [ "${CHILD_ROOT_MODE}" = ram ] && ramarg=(--ram)
+    if mk_have debootstrap; then
+        case "${DET_DISTRO_ID}" in
+            kali)   avail+=(debian "Kali Linux rolling (same as this host - recommended)") ;;
+            ubuntu) avail+=(debian "Ubuntu ${DET_DISTRO_CODENAME} (same as this host)") ;;
+            *)      avail+=(debian "Debian (debootstrap)") ;;
+        esac
+    fi
+    mk_have pacstrap && avail+=(arch "Arch Linux (pacstrap)$([ "${DET_DISTRO_FAMILY}" = arch ] && echo ' - same as this host, recommended')")
+    mk_have dnf && avail+=(fedora "Fedora (dnf)")
+    if [ "${#avail[@]}" = 0 ]; then
+        ui_msg "$(T 8 'Child OS')" "No bootstrap tool found (debootstrap / pacstrap / dnf). Step 2 installs the one for your distribution (Kali/Debian: debootstrap, Arch: arch-install-scripts); install it, then run the installer again."
+        [ "${MK_DRY_RUN:-0}" = 1 ] && { mk_info "[dry-run] continuing as if one were installed"; avail=(debian "Debian (debootstrap)"); } || exit 1
+    fi
+    d=$(ui_menu "$(T 8 'Child operating system')" "A minimal Linux is installed onto the child disk (needs internet; 5-15 minutes). The child runs the same multikernel kernel as the host; its drivers and firmware are copied over.\n\nThe child gets NO network by default (no network card unless you handed one over, all network services masked, firewall dropping everything).\n\nNVIDIA: if an NVIDIA graphics card is among the child's devices and the child is Arch, NVIDIA's open driver is compiled for the multikernel kernel and installed into the child only (adds 5-15 minutes). The host never loads it." "${avail[@]}") || ui_cancelled
+    local pw="" pwf pwarg=()
+    if [ "${UNATTENDED}" = 1 ]; then
+        mk_warn "unattended: no child password is set - console login stays disabled until: sudo mkultra child-passwd"
+        pwarg=(--no-password)
+    else
+        pw=$(ui_password "$(T 8 'Child login password')" "Password for 'root' and for the user 'agent' on the child.\nYou type it at the child's console (sudo mkultra console). It is stored only as a hash on the child disk.") || ui_cancelled
+    fi
+    pwf=$(mktemp); chmod 600 "${pwf}"
+    if [ -n "${pw}" ]; then printf '%s' "${pw}" > "${pwf}"; pwarg=(--password-file "${pwf}"); fi
+    unset pw
+    ui_run "Step 8 of ${TOTAL}: installing the child OS (${d})" bash "${SRC_ROOT}/pre-install/install-child-kernel.sh" --distro "${d}" ${ramarg[@]+"${ramarg[@]}"} "${pwarg[@]}" $([ "${MK_DRY_RUN:-0}" = 1 ] && echo --dry-run) \
+        || { rm -f "${pwf}"; ui_msg "$(T 8 'Child OS install failed')" "See the output above.\n\nCommon causes: no internet, mirror problems (Kali: http.kali.org reachable?), missing debootstrap/arch-install-scripts.\n\n${FAILHINT}"; exit 1; }
+    rm -f "${pwf}"
+    ui_init
+    mark childos
+}
+
+# =========================================================== 9. security ===
+step_security() {
+    local v
+    v=$(ui_checklist "$(T 9 'Protection on the host')" "What runs on the host to watch over the child. Defaults are right for testing.\n\n- Watcher: checks the host kernel stays untainted, the boot files are unchanged, and the child is healthy (every few seconds, tiny CPU cost).\n- Daily audit: a report in the journal (journalctl -u mkultra-audit).\n- Auto-stop: if the watcher sees a violation, stop the child and return its resources (never restarts it by itself).\n- Module signing: advanced; leave off for now." \
+        WATCHER_ENABLE "Resident watcher" on \
+        AUDIT_TIMER_ENABLE "Daily security audit (report only)" on \
+        AUTO_DESTROY_ON_DETECTION "Stop the child when the watcher sees a violation" on \
+        MODULE_SIGNING_ENFORCE "Enforce module signatures (advanced)" off) || ui_cancelled
+    local k
+    for k in WATCHER_ENABLE AUDIT_TIMER_ENABLE AUTO_DESTROY_ON_DETECTION; do
+        if grep -qw "${k}" <<< "${v}"; then set_conf "${k}" true; else set_conf "${k}" false; fi
+    done
+    if grep -qw MODULE_SIGNING_ENFORCE <<< "${v}"; then
+        # Enabling module.sig_enforce=1 on a kernel with unsigned modules can
+        # prevent host boot (GPU/storage drivers refused). Only enable directly
+        # if the target kernel was built with CONFIG_MODULE_SIG_ALL=y.
+        if [ -n "${HOST_KERNEL_VERSION:-}" ] && mk_kconfig_has "${HOST_KERNEL_VERSION}" CONFIG_MODULE_SIG_ALL=y; then
+            set_conf MODULE_SIGNING_ENFORCE true
+        else
+            ui_msg "$(T 9 'Module signing enforcement')" "HOST_KERNEL_VERSION (${HOST_KERNEL_VERSION:-unset}) does not have CONFIG_MODULE_SIG_ALL=y, so enabling module.sig_enforce=1 now could block unsigned host drivers at boot.\n\nMODULE_SIGNING_ENFORCE is kept off for now. After install, run:\n  sudo bash ${MK_PREFIX}/prevention/enforce-module-signing.sh\nto generate/enroll a signing key and verify all modules are signed first."
+            set_conf MODULE_SIGNING_ENFORCE false
+        fi
+    else
+        set_conf MODULE_SIGNING_ENFORCE false
+    fi
+    local pfirst=(hardened "Hardened: child locked down, watcher stops it on a violation (normal use)" test "Test: no lockdown, watcher only reports (first boots of a new setup)")
+    [ "${CHILD_LOCKDOWN}" = none ] && pfirst=(test "Test: no lockdown, watcher only reports (first boots of a new setup)" hardened "Hardened: child locked down, watcher stops it on a violation (normal use)")
+    v=$(ui_menu "$(T 9 'Protection profile')" "Two things make the first boot of a new setup harder to diagnose: the child's kernel lockdown (a module that fails its signature check stops the boot) and the watcher stopping the child automatically.\n\nThe TEST profile switches both off so you can first see whether the child boots at all. Nothing of value runs in the child yet, so little is lost. Switch at any time with:\n  sudo mkultra profile hardened   /   sudo mkultra profile test" "${pfirst[@]}") || ui_cancelled
+    if [ "${v}" = test ]; then set_conf CHILD_LOCKDOWN none; set_conf AUTO_DESTROY_ON_DETECTION false
+    elif [ "${CHILD_LOCKDOWN}" = none ]; then set_conf CHILD_LOCKDOWN integrity; fi   # (automatic stop: as ticked above)
+    v=$(ui_menu "$(T 9 'Default boot entry')" "Which entry the boot menu starts when you don't choose.\n\nFor testing keep your current default: you pick PROJ-MK-ULTRA by hand, and if anything goes wrong the next normal boot is your usual system." \
+        unchanged "Keep my current default (recommended for testing)" \
+        agent "PROJ-MK-ULTRA - isolated agent (child starts at every boot)" \
+        host "PROJ-MK-ULTRA - host only") || ui_cancelled
+    set_conf BOOT_DEFAULT_ENTRY "${v}"
+    mark security
+}
+
+# ========================================================== 10. finalize ===
+install_tree() {
+    if [ "$(readlink -f "${SRC_ROOT}")" != "$(readlink -f "${MK_PREFIX}")" ]; then
+        mk_info "installing files to ${MK_PREFIX}"
+        mk_run mkdir -p "${MK_PREFIX}"
+        if mk_have rsync; then mk_run rsync -a --delete --exclude .git --exclude venv --exclude kerf-src "${SRC_ROOT}/" "${MK_PREFIX}/"
+        else mk_run cp -a "${SRC_ROOT}/." "${MK_PREFIX}/"; mk_run rm -rf "${MK_PREFIX}/.git"; fi
+        # The checkout belongs to an ordinary user; a copy that kept that
+        # ownership would let that user (or anything running as them) edit
+        # scripts that systemd and package hooks run as root. Include venv
+        # and kerf-src so mk_tree_trusted never rejects group-writable pip/git files.
+        if [ "${MK_DRY_RUN:-0}" != 1 ]; then
+            find "${MK_PREFIX}" -exec chown -h root:root {} +
+            find "${MK_PREFIX}" ! -type l -exec chmod go-w {} +
+        fi
+        [ "${MK_DRY_RUN:-0}" = 1 ] || mk_manifest dir "${MK_PREFIX}"
+    fi
+    [ "${MK_DRY_RUN:-0}" = 1 ] && return 0
+    # Explicit modes: the copy above keeps whatever the source directory had
+    # (a download folder is often private, a copied tree may have lost its
+    # execute bits). Everyone may read and run the code; only root may change it.
+    chmod 0755 "${MK_PREFIX}"
+    find "${MK_PREFIX}" -path "${MK_PREFIX}/venv" -prune -o -path "${MK_PREFIX}/kerf-src" -prune -o -type d -exec chmod 0755 {} +
+    find "${MK_PREFIX}" -path "${MK_PREFIX}/venv" -prune -o -path "${MK_PREFIX}/kerf-src" -prune -o -type f -exec chmod u+rw,go+r,go-w {} +
+    chmod 0755 "${MK_PREFIX}/install" "${MK_PREFIX}/bin/mkultra" "${MK_PREFIX}"/*/*.sh "${MK_PREFIX}"/*.sh "${MK_PREFIX}/tests/fake-kerf" 2>/dev/null || true
+    install_command
+}
+# The 'mkultra' command: a two-line launcher (not a symlink into the
+# install directory, which fails to resolve when sudo or a shell cannot
+# look inside that directory), placed where sudo looks.
+install_command() {
+    local dirs=(/usr/local/bin) d sp
+    sp="$(cat /etc/sudoers /etc/sudoers.d/* 2>/dev/null | sed -n 's/^[[:space:]]*Defaults[[:space:]].*secure_path[[:space:]]*=[[:space:]]*"\{0,1\}\([^"]*\)"\{0,1\}.*/\1/p' | tail -1)"
+    # sudo is restricted to a path that leaves /usr/local/bin out: add /usr/bin
+    if [ -n "${sp}" ]; then case ":${sp}:" in *:/usr/local/bin:*) ;; *) dirs+=(/usr/bin) ;; esac; fi
+    for d in "${dirs[@]}"; do
+        [ -d "${d}" ] || mkdir -p "${d}"
+        rm -f "${d}/mkultra"                       # an older install left a symlink here
+        printf '#!/bin/sh\n# PROJ-MK-ULTRA command launcher (installed by the installer)\nexec "%s/bin/mkultra" "$@"\n' "${MK_PREFIX}" > "${d}/mkultra"
+        chmod 0755 "${d}/mkultra"; chown root:root "${d}/mkultra" 2>/dev/null || true
+        mk_manifest file "${d}/mkultra"
+    done
+    # prove it: the command must resolve and run the way a user will call it
+    if env -i PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" mkultra version >/dev/null 2>&1; then mk_ok "command installed: mkultra (${dirs[*]})"
+    else mk_warn "the 'mkultra' command did not run from ${dirs[*]} - use ${MK_PREFIX}/bin/mkultra and send: sudo ${MK_PREFIX}/bin/mkultra report"; fi
+}
+
+install_units() {
+    local u
+    for u in mkultra-launch.service mkultra-pool.service mkultra-watch.service mkultra-audit.service mkultra-audit.timer; do
+        sed "s|@PREFIX@|${MK_PREFIX}|g" "${SRC_ROOT}/systemd/${u}" | mk_write_file "/etc/systemd/system/${u}" 0644
+        [ "${MK_DRY_RUN:-0}" = 1 ] || mk_manifest unit "${u}"
+    done
+    mk_run systemctl daemon-reload
+    mk_run systemctl enable mkultra-launch.service mkultra-pool.service
+    if [ "${WATCHER_ENABLE}" = true ]; then mk_run systemctl enable mkultra-watch.service; else mk_run systemctl disable mkultra-watch.service 2>/dev/null; fi
+    if [ "${AUDIT_TIMER_ENABLE}" = true ]; then mk_run systemctl enable mkultra-audit.timer; else mk_run systemctl disable mkultra-audit.timer 2>/dev/null; fi
+    [ "${MK_DRY_RUN:-0}" = 1 ] || for u in mk-baseline suspicious-watch suspicious-updates; do systemctl disable --now "${u}.service" 2>/dev/null || true; done
+}
+step_finalize() {
+    mk_load_config
+    mk_step "Step 10 of ${TOTAL}: installing PROJ-MK-ULTRA files and services"
+    install_tree
+    install_units
+    mk_boot_hooks_install
+    mk_run "${SRC_ROOT}/detection/monitor-boot-integrity.sh" --baseline --reason install >/dev/null 2>&1 || true
+    mk_ok "installed to ${MK_PREFIX}; command: mkultra; config: ${MK_CONF}"
+    mark finalize
+}
+
+# ======================================================== 11. boot menu ===
+step_bootentries() {
+    mk_load_config; mk_detect_all; mk_detect_load
+    if [ -z "${HOST_KERNEL_VERSION}" ]; then
+        [ "${MK_DRY_RUN:-0}" = 1 ] && { mk_info "[dry-run] boot entries would be written once the kernel is built"; return 0; }
+        mk_die "HOST_KERNEL_VERSION unset - the kernel step (3) is not complete; run: sudo bash ./install --reset"
+    fi
+    BOOT_CMDLINE_BASE="${BOOT_CMDLINE_BASE:-${DET_CMDLINE_BASE}}"
+    set_conf BOOT_CMDLINE_BASE "${BOOT_CMDLINE_BASE}"
+    local prev; prev=$(mktemp)
+    { echo "Two entries are added to your boot menu. The kernel options are your CURRENT ones"
+      echo "(so your disk/encryption setup keeps working) plus the PROJ-MK-ULTRA options."
+      echo; mk_boot_preview; } > "${prev}"
+    ui_text "$(T 11 'Boot menu entries (preview)')" "${prev}"; rm -f "${prev}"
+    if [ "${DET_BOOTLOADER}" != systemd-boot ] && [ "${DET_BOOTLOADER}" != grub ]; then
+        ui_msg "$(T 11 'Boot entries - by hand')" "No supported bootloader was recognised, so the entries cannot be written for you.\n\nAdd two entries to your bootloader that boot the kernel and initramfs shown in the preview with the two option lines shown there (the preview is also saved in ${MK_STATE}/boot-preview.txt)."
+        mk_boot_preview > "${MK_STATE}/boot-preview.txt" 2>&1
+        mark bootentries; return
+    fi
+    ui_yesno "$(T 11 'Boot menu')" "Write these two boot entries now?\n\nYour existing entries are not changed." y || { mk_warn "boot entries not written - later: sudo mkultra boot-entries refresh"; mark bootentries; return; }
+    if [ "${DET_BOOT_MENU}" = hidden ]; then
+        if ui_yesno "$(T 11 'Your boot menu is hidden')" "This machine currently boots straight into the default entry without showing a menu (${DET_BOOTLOADER} timeout 0 / hidden), so you could not pick PROJ-MK-ULTRA.\n\nShow the menu for 5 seconds at every boot? (The old setting is backed up and restored by 'mkultra uninstall'.)\n\nIf you say No: hold Space (systemd-boot) or Shift/Esc (GRUB) while the machine starts to get the menu." y; then
+            mk_boot_menu_show 5
+        fi
+    fi
+    mk_boot_entries_write || { [ "${MK_DRY_RUN:-0}" = 1 ] && { mk_info "[dry-run] (the real run writes the entries once the kernel image exists)"; return 0; }
+        ui_msg "$(T 11 'Boot entries failed')" "Writing the boot entries failed (see output). You can add them by hand with the lines from the preview, or fix and run: sudo mkultra boot-entries refresh"; exit 1; }
+    if [ "${DET_BOOTLOADER}" = grub ]; then
+        ui_msg "$(T 11 'Note for GRUB')" "GRUB will also list a plain entry for the new kernel (named after its version, ending in -mkultra) because its own scripts pick up every kernel in /boot. That one has no PROJ-MK-ULTRA options - always pick the entries whose names start with 'PROJ-MK-ULTRA'."
+    fi
+    # the entries just written are part of the boot chain the watcher guards:
+    # record them, or it reports its own installer's work as drift every minute
+    [ "${MK_DRY_RUN:-0}" = 1 ] || "${MK_PREFIX}/detection/monitor-boot-integrity.sh" --baseline --reason boot-entries >/dev/null 2>&1 || true
+    mark bootentries
+}
+
+# ======================================================= 12. smoke test ===
+step_smoke() {
+    mk_detect_all; mk_detect_load
+    if [ "${DET_RUNNING_IS_MK}" != yes ]; then
+        local key="the menu appears automatically"
+        [ "${DET_BOOT_MENU}" = hidden ] && key="hold Space (systemd-boot) or Shift/Esc (GRUB) during start-up to get the menu"
+        ui_msg "$(T 12 'Reboot now')" "Installation part A is complete.\n\nDo this now:\n\n 1. Reboot:  sudo reboot\n 2. In the boot menu (${key}) choose:\n        PROJ-MK-ULTRA - host only\n 3. Log in as usual, open a terminal, and run:\n        cd ${SRC_ROOT} && sudo bash ./install\n    It resumes here and runs the smoke test: a tiny child kernel with\n    ${REC_SMOKE_CPUS:-2} CPUs and ${REC_SMOKE_MEMORY:-2G}, no devices.\n\nIf the machine does not boot the new entry, just reboot and pick your normal entry - nothing else is affected - then run:  sudo mkultra report"
+        exit 0
+    fi
+    ui_yesno "$(T 12 'Smoke test')" "You are running the multikernel kernel ($(uname -r)).\n\nThe smoke test now:\n  1. reserves ${REC_SMOKE_CPUS} CPUs and ${REC_SMOKE_MEMORY} (kerf init)\n  2. creates a test instance (kerf create)\n  3. loads the kernel + a tiny busybox initramfs (kerf load)\n  4. starts it (kerf start) and checks it is running\n  5. stops it and gives everything back\n\nNo devices are handed over; the host is not affected. Takes under a minute.\n\nRun it now?" y || { mark smoke; return; }
+    # kerf must be at least as new as the kernel: an older one creates a child
+    # that has no console (see step 4). Bring it up to date before testing.
+    if ! mk_kerf_requests_ring && { [ ! -f "${KERNEL_SRC:-/nonexistent}/Documentation/multikernel/overlays.rst" ] || grep -q 'ipi-buffer' "${KERNEL_SRC}/Documentation/multikernel/overlays.rst"; }; then
+        mk_warn "the installed kerf is older than this kernel - updating it first"
+        step_kerf
+    fi
+    if mk_dmesg_has "${MK_RE_POOL_LEAK}" || [ -f "${MK_RUN}/pool-degraded" ]; then
+        ui_msg "$(T 12 'Reboot first')" "An earlier test child did not stop cleanly, and the kernel keeps part of the reserved memory back until the host restarts.\n\nDo this now:\n\n 1. Reboot:  sudo reboot\n 2. Choose:  PROJ-MK-ULTRA - host only\n 3. Run:     sudo bash ./install\n\nThe smoke test then runs with the fixes already in place."
+        exit 0
+    fi
+    if ui_run "Step 12 of ${TOTAL}: smoke test" "${MK_PREFIX}/bin/mkultra" smoke-test; then
+        mark smoke
+    else
+        ui_msg "$(T 12 'Smoke test failed')" "The child kernel did not start (the reason is in the output above). Nothing was handed over; the host is unaffected.\n\nPlease run:\n    sudo mkultra report\nand bring back the .tar.gz file it prints (under /root/).\n\nThings you can try first (docs/TESTING-GUIDE.md, 'If the smoke test fails'):\n  - 'cannot allocate memory':  sudo mkultra pool probe\n  - 'kernel image was rejected as unsigned':  turn Secure Boot off\n\nThen run  sudo bash ./install  again to retry."
+        exit 1
+    fi
+}
+
+step_done() {
+    mk_load_config
+    local next
+    local byhand="Start the child BY HAND first (you are on the 'host only' entry now):\n       sudo mkultra doctor            (checks everything, says what is missing)\n       sudo mkultra launch --console  (boot messages scroll by; Ctrl+] then . leaves, the child keeps running)\n       sudo mkultra stop --all\n   Only when that works: sudo reboot and choose  PROJ-MK-ULTRA - isolated agent  (the child then starts by itself during boot)."
+    case "${CHILD_ROOT_MODE}" in
+        disk) next="The child has its own disk.\n\n ${byhand}\n\n   Log in at the console as agent / your child password." ;;
+        ram)  next="The child's OS is held in memory (no disk, no devices).\n\n ${byhand}\n\n   Log in at the console as agent / your child password.\n   Next stage - a child with its own disk: sudo bash ./install , 'Change settings', pick the disk at step 7." ;;
+        *)    next="You chose the tiny initramfs-only child (a busybox shell, no OS).\n\n ${byhand}\n\n   Next stage - a full OS without a disk: sudo bash ./install , 'Change settings', step 7: 'a full child OS held in memory'." ;;
+    esac
+    ui_msg "PROJ-MK-ULTRA ready" "Installation complete - the smoke test passed on this machine.\n\n${next}\n\nEveryday commands:\n  sudo mkultra status | launch | console | stop --all --release\n  sudo mkultra report       (diagnostics bundle)\n  sudo mkultra uninstall    (removes everything it installed)\n\nConfig: ${MK_CONF}\nGuide:  ${MK_PREFIX}/docs/TESTING-GUIDE.md"
+    mark done
+}
+
+# ================================================================== main ===
+# A newer copy of this folder must not leave the installed one behind: the
+# smoke test, the services and the 'mkultra' command all run from
+# ${MK_PREFIX}. Once it has been installed, every installer run refreshes it.
+if done_step finalize && [ "${MK_DRY_RUN:-0}" != 1 ] && [ "$(readlink -f "${SRC_ROOT}")" != "$(readlink -f "${MK_PREFIX}")" ]; then
+    mk_load_config
+    # a saved device list may predate a safety rule: re-scan, then take out
+    # anything that carries a host disk
+    mk_detect_all >/dev/null 2>&1 || true; mk_detect_load
+    if [ -n "${CHILD_DEVICES:-}" ]; then
+        _clean="$(mk_devices_sanitize "${CHILD_DEVICES}")"
+        if [ "${_clean}" != "${CHILD_DEVICES}" ]; then set_conf CHILD_DEVICES "${_clean}"; CHILD_DEVICES="${_clean}"; mk_ok "child devices are now: ${_clean:-none}"; fi
+    fi
+    install_tree && mk_ok "installed copy in ${MK_PREFIX} refreshed from ${SRC_ROOT}"
+    install_units >/dev/null 2>&1 || true
+    systemctl try-restart mkultra-watch.service 2>/dev/null || true
+fi
+
+if [ -z "${MK_INSTALL_ONLY:-}" ] && done_step done; then
+    act=$(ui_menu "PROJ-MK-ULTRA is installed" "What would you like to do?" \
+        status "Show status" reconfigure "Change settings (walk the screens again)" \
+        bootentries "Rewrite boot entries" smoke "Run the smoke test again" quit "Exit") || exit 0
+    case "${act}" in
+        status) "${SRC_ROOT}/bin/mkultra" status; exit 0 ;;
+        reconfigure) sed -i '/^\(resources\|devices\|disk\|childos\|security\|finalize\|bootentries\|done\)=done$/d' "${STATE_FILE}" ;;
+        bootentries) step_bootentries; exit 0 ;;
+        smoke) step_smoke; exit 0 ;;
+        *) exit 0 ;;
+    esac
+fi
+
+STEPS="${MK_INSTALL_ONLY:-welcome packages kernel kerf resources devices disk childos security finalize bootentries smoke}"
+for s in ${STEPS}; do
+    # MK_INSTALL_ONLY names steps to run again even when already done
+    if [ "${s}" = welcome ] || [ -n "${MK_INSTALL_ONLY:-}" ] || ! done_step "${s}"; then "step_${s}"; fi
+done
+[ -n "${MK_INSTALL_ONLY:-}" ] && exit 0
+step_done

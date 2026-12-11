@@ -1,0 +1,11 @@
+[Unit]
+Description=PROJ-MK-ULTRA scheduled security audit (report only)
+ConditionPathExists=/etc/mkultra/mkultra.conf
+
+[Service]
+Type=oneshot
+ExecStart=@PREFIX@/scripts/security-audit.sh --quiet
+# problems are the point of the report: do not mark the unit failed for them
+SuccessExitStatus=1
+Nice=10
+IOSchedulingClass=idle

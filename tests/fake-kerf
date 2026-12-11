@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# fake kerf: records calls, emulates instances under $MK_SYSFS
+echo "kerf $*" >> "${FAKE_KERF_LOG}"
+cmd="$1"; shift
+name=""; for a in "$@"; do case "${a}" in --*) ;; *) [ -z "${name}" ] && name="${a}" ;; esac; done
+I="${MK_SYSFS}/instances"
+case "${cmd}" in
+    init)   [ "${FAKE_FAIL:-}" = init ] && { echo "Error: Cannot allocate memory" >&2; exit 1; }; exit 0 ;;
+    create) mkdir -p "${I}/${name}"; echo ready > "${I}/${name}/status"; echo 1 > "${I}/${name}/id" ;;
+    load)   [ "${FAKE_FAIL:-}" = load ] && { echo "kexec_file_load: Invalid argument" >&2; exit 1; }; echo loaded > "${I}/${name}/status" ;;
+    start)  [ "${FAKE_FAIL:-}" = start ] && { echo failed > "${I}/${name}/status"; exit 0; }; echo active > "${I}/${name}/status"
+            # a child that really boots prints on its console
+            [ -n "${FAKE_CHILD_BOOTS:-}" ] && { mkdir -p "${MK_LOG_DIR}"; echo "MKULTRA-SMOKE-OK" >> "${MK_LOG_DIR}/console-${name}.log"; }; exit 0 ;;
+    kill)   echo loaded > "${I}/${name}/status" ;;
+    unload) echo ready > "${I}/${name}/status" ;;
+    delete) rm -rf "${I:?}/${name}" ;;
+    show)   ls "${I}" ;;
+    --version) echo "kerf 0.0-fake" ;;
+    --help) echo "Commands: init create load start kill unload delete console show" ;;
+esac

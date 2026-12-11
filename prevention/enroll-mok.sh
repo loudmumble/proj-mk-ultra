@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # enroll-mok.sh - Put the module-signing key into a trust chain the kernel honors
-# SUSPICIOUS Framework: Prevention Layer support tool
+#
+# Scope: this is about MODULE signatures only. It does not sign the kernel
+# image: on a Secure Boot machine the multikernel kernel itself must also be
+# signed (sbctl / sbsign) before the firmware will boot it, and this project
+# does not automate that - the tested path is Secure Boot off.
 #
 # A generated signing key signs nothing the kernel will ACCEPT until the key
 # is trusted. Two trust paths exist:
@@ -25,9 +29,9 @@ set -euo pipefail
 
 GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; BLUE='\033[0;34m'; NC='\033[0m'; BOLD='\033[1m'
 
-KEYS_DIR="/etc/secureboot/keys"
-KEY_PEM="${KEYS_DIR}/signing_key.pem"
-KEY_DER="${KEYS_DIR}/signing_key.der"
+KEYS_DIR="/etc/mkultra/keys"
+KEY_PEM="${KEYS_DIR}/signing_cert.pem"
+KEY_DER="${KEYS_DIR}/signing_cert.der"
 
 say() { echo -e "  $1 $2"; }
 
@@ -75,8 +79,8 @@ do_import() {
 do_check() {
     say "${BLUE}" "Secure Boot state: $(sb_state)"
     if [ "$(sb_state)" = "enabled" ]; then
-        say "${BLUE}" "MOK listing (look for: SUSPICIOUS Framework Module Signing Key):"
-        mokutil --list-enrolled 2>/dev/null | grep -i "SUSPICIOUS" > /dev/null \
+        say "${BLUE}" "MOK listing (looking for: PROJ-MK-ULTRA module signing):"
+        mokutil --list-enrolled 2>/dev/null | grep -i "PROJ-MK-ULTRA" > /dev/null \
             && say "${GREEN}" "  ✓ Signing key IS enrolled in MOK" \
             || say "${YELLOW}" "  ✗ Key NOT yet enrolled - run: $0 import && reboot"
     fi

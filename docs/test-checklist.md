@@ -1,5 +1,8 @@
 # PROJ-MK-ULTRA Test Checklist
 
+> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build (`etc/reference-build.conf`); on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
+
+
 ## Pre-Test Requirements
 
 ### Host System Prerequisites (CRITICAL - Must Complete Before Any Testing)
@@ -63,7 +66,7 @@ sudo grub-mkconfig -o /boot/grub/grub.cfg
 ### Disk Identification (IMPORTANT)
 - [ ] Identify host disk (DO NOT FORMAT): `lsblk` - root partition shows where / is mounted
 - [ ] Identify child disk (WILL BE FORMATTED): secondary disk, typically /dev/sdb
-- [ ] Set TARGET_DISK in config if needed: `TARGET_DISK="sdb"` in etc/proj-mk-ultra.conf
+- [ ] Set TARGET_DISK in config if needed: `TARGET_DISK="sdb"` in /etc/mkultra/mkultra.conf
 - [ ] Verify disk has no critical data (WILL BE DESTROYED)
 
 ### Software Verification
@@ -84,7 +87,7 @@ sudo grub-mkconfig -o /boot/grub/grub.cfg
 - [ ] All scripts in update/ are executable
 - [ ] All scripts in scripts/ are executable
 - [ ] All scripts in useful-scripts/ are executable
-- [ ] etc/proj-mk-ultra.conf exists
+- [ ] /etc/mkultra/mkultra.conf exists
 
 ---
 
@@ -105,7 +108,7 @@ sudo grub-mkconfig -o /boot/grub/grub.cfg
 ## Test Phase 2: Host System Detection (Requires multikernel)
 
 ### Run Setup Wizard Phase 1
-- [ ] Execute: `sudo ./2_setup.sh`
+- [ ] Execute: `sudo ./install`
 - [ ] System detection completes without errors
 - [ ] Architecture detected as x86_64
 - [ ] CPU cores detected correctly
@@ -175,9 +178,9 @@ sudo grub-mkconfig -o /boot/grub/grub.cfg
 ## Test Phase 5: Detection Layer (Requires running child)
 
 ### Resident Watcher (continuous enforcement)
-- [ ] Install (path-rewrite to THIS repo clone, wherever it lives): `sudo sed "s|/opt/proj-mk-ultra|$(cd detection/.. && pwd)|" detection/suspicious-watch.service | sudo tee /etc/systemd/system/suspicious-watch.service && sudo systemctl daemon-reload && sudo systemctl enable --now suspicious-watch`
+- [ ] Install (path-rewrite to THIS repo clone, wherever it lives): `sudo sed "s|/opt/proj-mk-ultra|$(cd detection/.. && pwd)|" detection/mkultra-watch.service | sudo tee /etc/systemd/system/mkultra-watch.service && sudo systemctl daemon-reload && sudo systemctl enable --now suspicious-watch`
 - [ ] Watcher running: `systemctl status suspicious-watch` (active, PID present)
-- [ ] Watcher log live: `tail -f /var/lib/proj-mk-ultra/watch/watch.log`
+- [ ] Watcher log live: `tail -f /var/lib/mkultra/watch/watch.log`
 - [ ] End-to-end: load an unsigned module inside the child → watcher logs RESPONSE TRIGGERED → auto-destroy flow runs → host taint stays 0
 - [ ] Automated FSV run: `sudo ./scripts/first-spawn-validate.sh --pre-spawn` → spawn → re-run without flag → report shows PASS (paste back on FAIL/REVIEW)
 
@@ -284,7 +287,7 @@ sudo grub-mkconfig -o /boot/grub/grub.cfg
 - [ ] Real-time monitoring works
 
 ### Boot Selector
-- [ ] Run: `sudo ./scripts/suspicious-boot.sh`
+- [ ] Run: `sudo mkultra launch`
 - [ ] Boot menu displayed
 - [ ] Options selectable
 - [ ] Boot actions work
@@ -329,20 +332,20 @@ sudo grub-mkconfig -o /boot/grub/grub.cfg
 - [ ] Host booted with child memory reserved: `movablecore=116G` (child + 36G scan slack) in the multikernel entry options line
 - [ ] Both initramfs images validated BEFORE the reboot: `mkinitcpio -P` + `mkinitcpio -g <FULL initrd path>`
 - [ ] Verify: `grep -A8 'zone.*Movable' /proc/zoneinfo | grep present` shows ~116GB
-- [ ] Verify the machine's pool ceiling: `sudo ./scripts/probe-pool-ceiling.sh` (first SUCCESS = ceiling; set `CHILD_MEMORY_SIZE` to it)
+- [ ] Verify the machine's pool ceiling: `sudo mkultra pool probe` (first SUCCESS = ceiling; set `CHILD_MEMORY_SIZE` to it)
 - [ ] Verify: `free -g` shows host at ~45GB available after the baseline
 - [ ] VM RAM allocation (if running) is well under the host's ~45GB post-baseline share (reference: 8GB VM verified; virt-manager memory changes require VM shutdown)
 
 ### Config Prerequisite
-- [ ] Config generated or reviewed: `sudo useful-scripts/generate-config.sh` (dry-run shows detected RAM/CPU/disk/GPU/USB/NIC + the movablecore line) — or set the five hardware keys manually from `etc/proj-mk-ultra.conf.example` suggested defaults
+- [ ] Config generated or reviewed: `sudo mkultra detect` (dry-run shows detected RAM/CPU/disk/GPU/USB/NIC + the movablecore line) — or set the five hardware keys manually from `/etc/mkultra/mkultra.conf.example` suggested defaults
 - [ ] Loud-missing-parameter check: scripts abort with the exact key name, conf path, and suggested default when a required key is empty
 
 ### Multikernel Spawn Prerequisite
 - [ ] Multikernel sysfs mounted: `mount -t multikernel none /sys/fs/multikernel`
-- [ ] Config has real device paths: `grep -E "TARGET_DISK|CHILD_ROOT_DEVICE" etc/proj-mk-ultra.conf` (populated by partition-disk.sh)
+- [ ] Config has real device paths: `grep -E "TARGET_DISK|CHILD_ROOT_DEVICE" /etc/mkultra/mkultra.conf` (populated by partition-disk.sh)
 - [ ] Host repo copy is the LATEST state (re-transferred after the last changes — a stale copy runs older preflights/docs)
 - [ ] SD card inserted and enumerated as configured: `lsblk` shows TARGET_DISK (`sdb`)
-- [ ] Spawn preflight passes: `sudo ./scripts/spawn-child-instance.sh --dry-run-check` aborts cleanly only if reservation missing
+- [ ] Spawn preflight passes: `sudo mkultra launch --dry-run-check` aborts cleanly only if reservation missing
 
 ### SD Card Setup
 - [ ] Run: `sudo ./scripts/sd-card-2_setup.sh`
@@ -355,12 +358,12 @@ sudo grub-mkconfig -o /boot/grub/grub.cfg
 - [ ] Run setup wizard with SD card as target
 - [ ] Installation completes successfully
 - [ ] Child rootfs self-contained (kernel + initramfs in child /boot)
-- [ ] Spawn path delivers child: `sudo ./scripts/launch-cycle.sh child-fsv` (boundary → spawn → boot → FSV; or suspicious-boot option 1 for spawn + `boot-instance.sh` for the boot)
+- [ ] Spawn path delivers child: `sudo mkultra launch child-fsv` (boundary → spawn → boot → FSV; or suspicious-boot option 1 for spawn + `boot-instance.sh` for the boot)
 - [ ] Device tree written with CHILD_CPU_MASK/CHILD_MEMORY_SIZE/PASSTHROUGH_PCI_DEVICES values
 - [ ] Instance reaches status=running; host console reclaims USB on child exit
 
 ### Host Preservation
-- [ ] Run: `sudo ./scripts/complete-uninstall.sh`
+- [ ] Run: `sudo mkultra uninstall`
 - [ ] All proj-mk-ultra files removed from host
 - [ ] Systemd services removed
 - [ ] Bootloader restored
@@ -372,7 +375,7 @@ sudo grub-mkconfig -o /boot/grub/grub.cfg
 
 ### Spawn Child Instance
 - [ ] From within child kernel
-- [ ] Run: `sudo ./scripts/spawn-child-instance.sh test-instance`
+- [ ] Run: `sudo mkultra launch test-instance`
 - [ ] New instance spawned
 - [ ] Instance runs in isolated memory
 - [ ] Shared /data partition accessible

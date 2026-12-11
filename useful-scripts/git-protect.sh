@@ -1,423 +1,120 @@
 #!/usr/bin/env bash
-# git-protect.sh - Safe Git Clone Wrapper
-# SUSPICIOUS Framework: Inbound Protection
+# git-protect.sh - fetch a git repository and look at it BEFORE any of its files are written
 #
-# Protects against malicious git repositories by:
-# - Cloning without checkout first (bare clone)
-# - Scanning before any files touch disk
-# - Blocking dangerous hooks and configs
-# - Neutralizing auto-execution vectors
+# What cloning can and cannot do to you: a clone never transfers hooks or
+# git config, so those are not the risk. The risks are in the CONTENT -
+# symbolic links pointing outside the checkout, submodules fetched from
+# other places, files that tools run automatically when you open the
+# directory, and (after checkout) anything you then execute.
 #
-# Usage: ./git-protect.sh [options] <repo-url> [destination]
+# Steps:
+#   1. bare clone into a temporary directory (objects only, nothing checked
+#      out, no terminal prompts, no "ext::" transports, no clone templates)
+#   2. inspect the tree of the default branch straight from the object store:
+#        HIGH    symlinks whose target is absolute or climbs out with ..
+#        HIGH    submodules with non-https URLs or paths that climb out
+#        HIGH    entries named .git inside the tree, embedded bare repositories
+#        NOTE    submodules (not fetched), files that tools auto-run
+#                (.envrc, .vscode/tasks.json, .devcontainer, git filter attributes)
+#   3. stop on any HIGH finding unless --force
+#   4. check out into DEST with hooks disabled, symlinks written as plain
+#      files (core.symlinks=false) and submodules NOT fetched
 #
-# Based on research from:
-# - git-protect (https://github.com/moldabekov/git-protect)
-# - coldclone (https://github.com/devdacian/coldclone)
-# - securegit
+# It does not judge what the code does when you run it: read it, and see
+# git-remediate.sh / structural-analyzer.sh for pattern scans.
+#
+# Usage: git-protect.sh [--force] [--dry-run] [--strip-history] <repo-url> [dest]
+#   --dry-run        stop after the inspection (nothing is written to dest)
+#   --strip-history  deliver the files with a fresh, empty git history
+set -uo pipefail
+FORCE=0; DRY=0; STRIP=0; URL=""; DEST=""
+usage() { sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; }
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --force|-f) FORCE=1 ;; --dry-run) DRY=1 ;; --strip-history) STRIP=1 ;;
+        --help|-h) usage; exit 0 ;;
+        -*) echo "unknown option: $1" >&2; usage; exit 2 ;;
+        *) if [ -z "${URL}" ]; then URL="$1"; elif [ -z "${DEST}" ]; then DEST="$1"; else echo "too many arguments" >&2; exit 2; fi ;;
+    esac
+    shift
+done
+[ -n "${URL}" ] || { usage; exit 2; }
+command -v git >/dev/null || { echo "git is not installed" >&2; exit 2; }
+case "${URL}" in ext::*|-*) echo "refusing transport/option-like URL: ${URL}" >&2; exit 2 ;; esac
+[ -n "${DEST}" ] || { DEST="$(basename "${URL%/}")"; DEST="${DEST%.git}"; }
+[ -n "${DEST}" ] && [ "${DEST}" != . ] && [ "${DEST}" != .. ] || { echo "cannot derive a destination from the URL - give one" >&2; exit 2; }
+if [ -e "${DEST}" ] && [ -n "$(ls -A "${DEST}" 2>/dev/null)" ]; then echo "destination ${DEST} exists and is not empty" >&2; exit 2; fi
 
-set -euo pipefail
+TMP="$(mktemp -d)" || exit 2
+trap 'rm -rf "${TMP}"' EXIT
+BARE="${TMP}/repo.git"
+high=0; notes=0
+hi()   { high=$((high + 1));  echo "  ! [HIGH] $*"; }
+note() { notes=$((notes + 1)); echo "  . [NOTE] $*"; }
+# every git call: no prompts, no ext:: transport, no hooks, no user templates
+g() { GIT_TERMINAL_PROMPT=0 git -c protocol.ext.allow=never -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
 
-# Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-MAGENTA='\033[0;35m'
-NC='\033[0m'
-BOLD='\033[1m'
+echo "== 1. bare clone (nothing checked out): ${URL}"
+g clone --quiet --bare --template= -- "${URL}" "${BARE}" || { echo "clone failed" >&2; exit 2; }
+if ! g -C "${BARE}" rev-parse --verify --quiet HEAD >/dev/null; then echo "the repository has no commits on its default branch - nothing to check out" >&2; exit 2; fi
 
-# Configuration
-TEMP_DIR=""
-CLONE_DIR=""
-DRY_RUN=false
-FORCE=false
-VERBOSE=false
+echo "== 2. inspecting the tree of $(g -C "${BARE}" symbolic-ref --short HEAD 2>/dev/null || echo HEAD)"
+while IFS= read -r -d '' rec; do
+    meta="${rec%%$'\t'*}"; path="${rec#*$'\t'}"
+    mode="${meta%% *}"; rest="${meta#* }"; type="${rest%% *}"; obj="${rest#* }"
+    lower="$(tr 'A-Z' 'a-z' <<< "/${path}/")"
+    case "${lower}" in */.git/*) hi "tree entry inside a .git directory: ${path}" ;; esac
+    case "${mode}" in
+        120000)
+            target="$(g -C "${BARE}" cat-file blob "${obj}" 2>/dev/null | head -c 4096 | tr -d '\000')"
+            case "${target}" in
+                /*) hi "symlink to an absolute path: ${path} -> ${target}" ;;
+                ..|../*|*/../*|*/..) hi "symlink that climbs out of its directory: ${path} -> ${target}" ;;
+            esac ;;
+        160000) note "submodule (will NOT be fetched): ${path}" ;;
+    esac
+    case "${path}" in
+        .envrc|*/.envrc) note "direnv file, runs when you cd in with direnv: ${path}" ;;
+        .vscode/tasks.json|*/.vscode/tasks.json)
+            g -C "${BARE}" cat-file blob "${obj}" 2>/dev/null | grep -q 'folderOpen' && note "VS Code task that runs when the folder is opened: ${path}" ;;
+        .devcontainer/*|*/.devcontainer/*) note "dev container definition (can run commands when opened): ${path}" ;;
+        .gitattributes|*/.gitattributes)
+            g -C "${BARE}" cat-file blob "${obj}" 2>/dev/null | grep -qE '(^|[[:space:]])(filter|diff|merge)=' && note "git attributes name filter/diff/merge drivers (inactive unless your git config defines them): ${path}" ;;
+        HEAD|*/HEAD)
+            dir="${path%HEAD}"
+            if g -C "${BARE}" cat-file -e "HEAD:${dir}objects" 2>/dev/null && g -C "${BARE}" cat-file -e "HEAD:${dir}refs" 2>/dev/null; then hi "embedded bare git repository: ${dir:-/}"; fi ;;
+        .gitmodules)
+            while read -r key val; do
+                case "${key}" in
+                    *.url) case "${val}" in https://*) ;; *) hi "submodule URL is not https: ${val}" ;; esac ;;
+                    *.path) case "/${val}/" in */../*|//*) hi "submodule path leaves the repository: ${val}" ;; esac ;;
+                    *.update) case "${val}" in '!'*) hi "submodule update runs a command: ${val}" ;; esac ;;
+                esac
+            done < <(g -C "${BARE}" cat-file blob "${obj}" 2>/dev/null | git config --file /dev/stdin --get-regexp '^submodule\.' 2>/dev/null || true) ;;
+    esac
+done < <(g -C "${BARE}" ls-tree -r -z --full-tree HEAD)
+echo "   ${high} high, ${notes} notes"
 
-# Logging
-log_event() {
-    local event="$1"
-    local level="${2:-INFO}"
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [${level}] $event" >> /var/log/git-protect.log 2>/dev/null || true
-}
+if [ "${high}" -gt 0 ] && [ "${FORCE}" = 0 ]; then
+    echo "== stopped: ${high} HIGH finding(s). Nothing was written to ${DEST}. Use --force to check out anyway." >&2
+    exit 1
+fi
+if [ "${DRY}" = 1 ]; then echo "== dry run: inspection only, nothing written to ${DEST}"; exit 0; fi
 
-# Function to display banner
-show_banner() {
-    echo -e "${CYAN}${BOLD}"
-    cat << 'EOF'
-╔══════════════════════════════════════════════════════════════════════╗
-║                                                                      ║
-║     ███████╗██╗   ██╗███╗   ██╗████████╗██╗  ██╗███████╗           ║
-║     ██╔════╝██║   ██║████╗  ██║╚══██╔══╝██║  ██║██╔════╝           ║
-║     ███████╗██║   ██║██╔██╗ ██║   ██║   ███████║█████╗             ║
-║     ╚════██║██║   ██║██║╚██╗██║   ██║   ██╔══██║██╔══╝             ║
-║     ███████║╚██████╔╝██║ ╚████║   ██║   ██║  ██║███████╗           ║
-║     ╚══════╝ ╚═════╝ ╚═╝  ╚═══╝   ╚═╝   ╚═╝  ╚═╝╚══════╝           ║
-║                                                                      ║
-║         G I T   P R O T E C T                                       ║
-║                                                                      ║
-║         Safe Repository Acquisition                                 ║
-║                                                                      ║
-╚══════════════════════════════════════════════════════════════════════╝
-EOF
-    echo -e "${NC}"
-}
-
-# Function to display section header
-show_header() {
-    local title="$1"
-    echo -e "\n${MAGENTA}${BOLD}══════════════════════════════════════════════════════════════${NC}"
-    echo -e "${MAGENTA}${BOLD}  ${title}${NC}"
-    echo -e "${MAGENTA}${BOLD}══════════════════════════════════════════════════════════════${NC}\n"
-}
-
-# Function to display step
-show_step() {
-    local step="$1"
-    local message="$2"
-    echo -e "  ${BLUE}[${step}]${NC} ${message}"
-}
-
-# Function to display success
-show_success() {
-    local message="$1"
-    echo -e "  ${GREEN}✓${NC} ${message}"
-}
-
-# Function to display warning
-show_warning() {
-    local message="$1"
-    echo -e "  ${YELLOW}⚠${NC} ${message}"
-}
-
-# Function to display error
-show_error() {
-    local message="$1"
-    echo -e "  ${RED}✗${NC} ${message}"
-}
-
-# Function to cleanup on exit
-cleanup() {
-    if [ -n "${TEMP_DIR}" ] && [ -d "${TEMP_DIR}" ]; then
-        rm -rf "${TEMP_DIR}"
-        log_event "Cleaned up temporary directory: ${TEMP_DIR}"
-    fi
-}
-
-trap cleanup EXIT
-
-# Function to create temporary directory
-create_temp_dir() {
-    TEMP_DIR=$(mktemp -d /tmp/git-protect-XXXXXX)
-    log_event "Created temporary directory: ${TEMP_DIR}"
-}
-
-# Function to perform bare clone
-bare_clone() {
-    local repo_url="$1"
-    local bare_dir="${TEMP_DIR}/bare"
-    
-    show_step "1" "Performing bare clone (no checkout)..."
-    
-    if [ "${DRY_RUN}" = true ]; then
-        show_warning "[DRY-RUN] Would clone: ${repo_url}"
-        return 0
-    fi
-    
-    # Clone with no checkout - this prevents hooks from running
-    if git clone --bare --no-checkout "${repo_url}" "${bare_dir}" 2>/dev/null; then
-        show_success "Bare clone completed"
-        log_event "Bare clone successful: ${repo_url}"
-        echo "${bare_dir}"
-        return 0
-    else
-        show_error "Bare clone failed"
-        log_event "Bare clone failed: ${repo_url}" "ERROR"
-        return 1
-    fi
-}
-
-# Function to scan bare repository
-scan_bare_repo() {
-    local bare_dir="$1"
-    
-    show_step "2" "Scanning bare repository..."
-    
-    local issues=0
-    
-    # Check for dangerous hooks
-    echo -e "\n  ${BOLD}Checking hooks...${NC}"
-    if [ -d "${bare_dir}/hooks" ]; then
-        for hook in "${bare_dir}/hooks"/*; do
-            if [ -f "${hook}" ] && [[ ! "${hook}" =~ \.sample$ ]]; then
-                show_warning "Custom hook found: $(basename "${hook}")"
-                issues=$((issues + 1))
-            fi
-        done
-    fi
-    
-    # Check for dangerous config
-    echo -e "\n  ${BOLD}Checking config...${NC}"
-    local config_file="${bare_dir}/config"
-    if [ -f "${config_file}" ]; then
-        local dangerous_keys=("hooksPath" "fsmonitor" "insteadOf" "proxy")
-        for key in "${dangerous_keys[@]}"; do
-            if grep -q "${key}" "${config_file}" 2>/dev/null; then
-                show_warning "Dangerous config key: ${key}"
-                issues=$((issues + 1))
-            fi
-        done
-    fi
-    
-    # Check for embedded .git directories
-    echo -e "\n  ${BOLD}Checking for embedded repositories...${NC}"
-    if find "${bare_dir}/objects" -name ".git" -type d 2>/dev/null | grep -- . > /dev/null; then
-        show_warning "Embedded .git directory detected"
-        issues=$((issues + 1))
-    fi
-    
-    echo
-    return $([ "${issues}" -eq 0 ] && echo 0 || echo 1)
-}
-
-# Function to sanitize config
-sanitize_config() {
-    local bare_dir="$1"
-    local config_file="${bare_dir}/config"
-    
-    show_step "3" "Sanitizing repository config..."
-    
-    if [ ! -f "${config_file}" ]; then
-        show_warning "No config file found"
-        return 0
-    fi
-    
-    if [ "${DRY_RUN}" = true ]; then
-        show_warning "[DRY-RUN] Would sanitize config"
-        return 0
-    fi
-    
-    # Create backup
-    cp "${config_file}" "${config_file}.bak"
-    
-    # Remove dangerous directives
-    local dangerous_keys=("hooksPath" "fsmonitor" "insteadOf" "proxy" "http.proxy" "https.proxy")
-    for key in "${dangerous_keys[@]}"; do
-        if grep -q "${key}" "${config_file}" 2>/dev/null; then
-            sed -i "/${key}/d" "${config_file}"
-            show_success "Removed: ${key}"
-        fi
-    done
-    
-    log_event "Config sanitized"
-    return 0
-}
-
-# Function to perform safe checkout
-safe_checkout() {
-    local bare_dir="$1"
-    local dest_dir="$2"
-    
-    show_step "4" "Performing safe checkout..."
-    
-    if [ "${DRY_RUN}" = true ]; then
-        show_warning "[DRY-RUN] Would checkout to: ${dest_dir}"
-        return 0
-    fi
-    
-    # Create destination directory
-    mkdir -p "${dest_dir}"
-    
-    # Initialize new repo
-    git init "${dest_dir}" >/dev/null 2>&1
-    
-    # Add bare as remote
-    git -C "${dest_dir}" remote add origin "${bare_dir}" >/dev/null 2>&1
-    
-    # Fetch and checkout
-    git -C "${dest_dir}" fetch origin >/dev/null 2>&1
-    git -C "${dest_dir}" checkout FETCH_HEAD >/dev/null 2>&1
-    
-    # Disable hooks in the new repo
-    git -C "${dest_dir}" config core.hooksPath /dev/null >/dev/null 2>&1
-    git -C "${dest_dir}" config core.fsmonitor false >/dev/null 2>&1
-    
-    show_success "Safe checkout completed"
-    log_event "Safe checkout to: ${dest_dir}"
-    
-    return 0
-}
-
-# Function to remove .git and reinitialize
-reinitialize_repo() {
-    local dest_dir="$1"
-    
-    show_step "5" "Reinitializing repository..."
-    
-    if [ "${DRY_RUN}" = true ]; then
-        show_warning "[DRY-RUN] Would reinitialize repo"
-        return 0
-    fi
-    
-    # Remove original .git
-    rm -rf "${dest_dir}/.git"
-    
-    # Reinitialize with security settings
-    git init "${dest_dir}" >/dev/null 2>&1
-    
-    # Apply security hardening
-    git -C "${dest_dir}" config core.hooksPath /dev/null >/dev/null 2>&1
-    git -C "${dest_dir}" config core.fsmonitor false >/dev/null 2>&1
-    git -C "${dest_dir}" config safe.bareRepository explicit >/dev/null 2>&1
-    
-    # Add remote (optional, user can add later)
-    # git -C "${dest_dir}" remote add origin "${repo_url}"
-    
-    show_success "Repository reinitialized with security hardening"
-    log_event "Repository reinitialized: ${dest_dir}"
-    
-    return 0
-}
-
-# Function to display usage
-show_usage() {
-    echo -e "${BOLD}Usage:${NC}"
-    echo "  $0 [options] <repo-url> [destination]"
-    echo
-    echo -e "${BOLD}Options:${NC}"
-    echo "  --dry-run       Show what would be done (default)"
-    echo "  --force         Skip scan warnings and proceed"
-    echo "  --verbose       Show detailed output"
-    echo "  --help          Show this help"
-    echo
-    echo -e "${BOLD}Examples:${NC}"
-    echo "  $0 https://github.com/user/repo              # Safe clone to ./repo"
-    echo "  $0 https://github.com/user/repo ./my-project # Safe clone to ./my-project"
-    echo "  $0 --force https://github.com/user/repo      # Force clone (skip warnings)"
-    echo
-    echo -e "${BOLD}Security Features:${NC}"
-    echo "  ✓ Bare clone (no hooks execute)"
-    echo "  ✓ Config sanitization"
-    echo "  ✓ Safe checkout (hooks disabled)"
-    echo "  ✓ Repository reinitialization"
-    echo "  ✓ Security hardening applied"
-    echo
-}
-
-# Main execution
-main() {
-    local repo_url=""
-    local dest_dir=""
-    
-    # Parse arguments
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --dry-run)
-                DRY_RUN=true
-                shift
-                ;;
-            --force|-f)
-                FORCE=true
-                shift
-                ;;
-            --verbose|-v)
-                VERBOSE=true
-                shift
-                ;;
-            --help|-h)
-                show_usage
-                exit 0
-                ;;
-            -*)
-                echo -e "${RED}Unknown option: $1${NC}"
-                show_usage
-                exit 1
-                ;;
-            *)
-                if [ -z "${repo_url}" ]; then
-                    repo_url="$1"
-                elif [ -z "${dest_dir}" ]; then
-                    dest_dir="$1"
-                fi
-                shift
-                ;;
-        esac
-    done
-    
-    # Check for repo URL
-    if [ -z "${repo_url}" ]; then
-        echo -e "${RED}${BOLD}[ERROR] Repository URL required${NC}"
-        show_usage
-        exit 1
-    fi
-    
-    # Extract destination from URL if not provided
-    if [ -z "${dest_dir}" ]; then
-        dest_dir=$(basename "${repo_url}" .git)
-    fi
-    
-    show_banner
-    
-    echo -e "${BOLD}Repository:${NC} ${repo_url}"
-    echo -e "${BOLD}Destination:${NC} ${dest_dir}"
-    echo -e "${BOLD}Mode:${NC} $([ "${DRY_RUN}" = true ] && echo "DRY-RUN" || echo "LIVE")"
-    echo
-    
-    # Create temporary directory
-    create_temp_dir
-    
-    # Step 1: Bare clone
-    local bare_dir=$(bare_clone "${repo_url}")
-    if [ $? -ne 0 ]; then
-        show_error "Failed to clone repository"
-        exit 1
-    fi
-    
-    # Step 2: Scan bare repo
-    if ! scan_bare_repo "${bare_dir}"; then
-        if [ "${FORCE}" = false ]; then
-            show_error "Repository contains security issues"
-            echo -e "${YELLOW}Use --force to proceed anyway${NC}"
-            exit 1
-        else
-            show_warning "Proceeding despite security issues (--force)"
-        fi
-    fi
-    
-    # Step 3: Sanitize config
-    sanitize_config "${bare_dir}"
-    
-    # Step 4: Safe checkout
-    safe_checkout "${bare_dir}" "${dest_dir}"
-    
-    # Step 5: Reinitialize
-    reinitialize_repo "${dest_dir}"
-    
-    # Final summary
-    show_header "Clone Complete"
-    
-    echo -e "${GREEN}${BOLD}✓ Repository acquired safely${NC}"
-    echo
-    echo -e "${BOLD}Location:${NC} ${dest_dir}"
-    echo
-    echo -e "${BOLD}Security Status:${NC}"
-    echo "  ✓ Hooks disabled"
-    echo "  ✓ fsmonitor disabled"
-    echo "  ✓ Config sanitized"
-    echo "  ✓ Repository reinitialized"
-    echo
-    echo -e "${BOLD}Next Steps:${NC}"
-    echo "  1. Review the repository contents"
-    echo "  2. Run git-remediate.sh for deeper scan:"
-    echo "     sudo git-remediate.sh ${dest_dir}"
-    echo "  3. Add remote when ready:"
-    echo "     cd ${dest_dir} && git remote add origin ${repo_url}"
-    echo
-    
-    log_event "Safe clone completed: ${repo_url} -> ${dest_dir}"
-    
-    return 0
-}
-
-# Run main function
-main "$@"
+echo "== 3. checkout into ${DEST} (hooks off, symlinks as plain files, no submodules)"
+g clone --quiet --template= --no-recurse-submodules -c core.symlinks=false -- "${BARE}" "${DEST}" || { echo "checkout failed" >&2; exit 2; }
+if [ "${STRIP}" = 1 ]; then
+    rm -rf "${DEST}/.git"
+    g init --quiet --template= "${DEST}" || exit 2
+else
+    g -C "${DEST}" remote set-url origin "${URL}"
+fi
+for kv in core.hooksPath=/dev/null core.fsmonitor=false core.symlinks=false safe.bareRepository=explicit submodule.recurse=false; do
+    git -C "${DEST}" config "${kv%%=*}" "${kv#*=}"
+done
+echo "== done: ${DEST}"
+echo "   hooks are disabled for this checkout (git config core.hooksPath); symlinks are plain"
+echo "   text files holding their target. Next: read the code; optional pattern scans:"
+echo "     useful-scripts/git-remediate.sh ${DEST}     useful-scripts/structural-analyzer.sh ${DEST}"
+[ "${high}" -gt 0 ] && exit 1
+exit 0

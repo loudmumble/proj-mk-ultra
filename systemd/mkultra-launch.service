@@ -1,0 +1,27 @@
+[Unit]
+Description=PROJ-MK-ULTRA: launch the isolated agent kernel (selected in the boot menu)
+Documentation=file://@PREFIX@/README.md
+# Only when the "PROJ-MK-ULTRA - isolated agent" boot entry was chosen
+ConditionKernelCommandLine=mkultra.autolaunch
+ConditionPathExists=/etc/mkultra/mkultra.conf
+# Early: claim the pool before the desktop pins pages in ZONE_MOVABLE and
+# before a display manager grabs a GPU that is being handed to the child.
+DefaultDependencies=no
+# /var/lib and /var/log hold the CPU map, the state and the logs
+RequiresMountsFor=/var/lib/mkultra /var/log/mkultra @PREFIX@
+After=local-fs.target systemd-modules-load.service systemd-udev-trigger.service
+Wants=systemd-udev-trigger.service
+Before=display-manager.service multi-user.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=@PREFIX@/bin/mkultra autolaunch
+# no --release at shutdown: see mkultra-pool.service
+ExecStop=@PREFIX@/bin/mkultra stop --all --quiet
+TimeoutStartSec=300
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

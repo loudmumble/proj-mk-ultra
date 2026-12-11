@@ -1,244 +1,115 @@
 #!/usr/bin/env bash
-# btrfs-snapshot.sh - Btrfs snapshot management for child rootfs
-# SUSPICIOUS Framework: Advanced Security Feature
+# btrfs-snapshot.sh - snapshots of the child's root filesystem (btrfs children only)
+#
+#   create [NAME]      read-only snapshot of the child's current root
+#   list               snapshots and which subvolume is the current root
+#   rollback NAME      make a snapshot the child's root for its next launch
+#   cleanup [KEEP]     delete all but the newest KEEP snapshots (default: BTRFS_SNAPSHOT_KEEP)
+#
+# How it fits the PROJ-MK-ULTRA layout: the child mounts its root partition
+# without naming a subvolume, i.e. it gets the filesystem's DEFAULT
+# subvolume. Snapshots live in /mkultra-snapshots at the top of the
+# filesystem. A rollback makes a writable copy of the chosen snapshot
+# (mkultra-root-<time>) and sets that as the default subvolume; the root
+# that was in use stays on the disk untouched until you delete it.
+# After a rollback run update/sync-child-kernel.sh: the restored root holds
+# the kernel modules of the time the snapshot was taken.
+#
+# Refuses while any child instance exists. Needs BTRFS_SNAPSHOT_ENABLE=true
+# and a btrfs child root. NOTE: written against the btrfs-progs command set
+# but not yet exercised on a real child disk - try 'create' and 'list' first.
+set -uo pipefail
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+. "${SCRIPT_DIR}/../lib/common.sh"
+. "${SCRIPT_DIR}/../lib/backend.sh"
+mk_load_config
 
-set -euo pipefail
+cmd="${1:-help}"
+case "${cmd}" in help|-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+mk_require_root
+[ "${BTRFS_SNAPSHOT_ENABLE:-false}" = true ] || { mk_info "snapshots are disabled (BTRFS_SNAPSHOT_ENABLE=false in ${MK_CONF})"; exit 0; }
+mk_have btrfs || mk_die "btrfs-progs is not installed"
+DEV="${CHILD_ROOT_DEVICE:-}"
+[ "${CHILD_ROOT_MODE:-disk}" = disk ] && [ -b "${DEV}" ] || mk_die "no child root disk configured or present"
+[ "${CHILD_ROOT_FS:-}" = btrfs ] || mk_die "the child root is ${CHILD_ROOT_FS:-unknown}, not btrfs - snapshots are not available"
+if mountpoint -q "${MK_SYSFS}" 2>/dev/null && [ -n "$(mk_instances)" ]; then mk_die "a child instance exists - stop it first: sudo mkultra stop --all --release"; fi
+mk_dev_mounted "${DEV}" && mk_die "${DEV} is mounted - unmount it first"
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m'
-BOLD='\033[1m'
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONFIG_FILE="${SCRIPT_DIR}/../etc/proj-mk-ultra.conf"
-
-if [ -f "${CONFIG_FILE}" ]; then
-    source "${CONFIG_FILE}"
-fi
-
-# Uses config: child-root-device (btrfs partition to snapshot)
-CHILD_ROOT="${CHILD_ROOT_DEVICE:-/dev/sdb2}"
-SNAPSHOT_DIR="/snapshots"
-
-# Gate: snapshots are the Wave-3 advanced feature - no-op unless enabled
-if [ "${BTRFS_SNAPSHOT_ENABLE:-false}" != "true" ]; then
-    show_status "INFO" "Btrfs snapshots disabled by config (BTRFS_SNAPSHOT_ENABLE=false)"
-    exit 0
-fi
-LOG_FILE="/var/log/proj-mk-ultra/btrfs-snapshot.log"
-
-# Requires: btrfs-progs (pacman -S btrfs-progs)
-show_status() {
-    local status="$1"
-    local message="$2"
-    case "${status}" in
-        OK)    echo -e "  ${GREEN}✓${NC} ${message}" ;;
-        WARN)  echo -e "  ${YELLOW}⚠${NC} ${message}" ;;
-        ERROR) echo -e "  ${RED}✗${NC} ${message}" ;;
-        INFO)  echo -e "  ${BLUE}→${NC} ${message}" ;;
-    esac
+MNT="$(mktemp -d /run/mkultra-snap.XXXXXX)" || mk_die "mktemp failed"
+cleanup() { sync; if mountpoint -q "${MNT}"; then umount "${MNT}" || mk_err "could not unmount ${MNT} - do not launch the child until it is unmounted"; fi; rmdir "${MNT}" 2>/dev/null || true; }
+trap cleanup EXIT
+# top of the filesystem (subvolid=5), whatever the default subvolume is
+mk_child_mount "${DEV}" btrfs "${MNT}" "noexec,subvolid=5" || mk_die "cannot mount the child root filesystem"
+SN="${MNT}/mkultra-snapshots"
+name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && [ "$1" != . ] && [ "$1" != .. ]; }
+snapdir() { # the child controls this filesystem: never follow a link it planted
+    [ -L "${SN}" ] && mk_die "${SN#"${MNT}"} is a symbolic link on the child disk - refusing"
+    [ -e "${SN}" ] && [ ! -d "${SN}" ] && mk_die "${SN#"${MNT}"} exists on the child disk and is not a directory"
+    return 0
+}
+is_subvol() { [ -d "$1" ] && [ ! -L "$1" ] && btrfs subvolume show "$1" >/dev/null 2>&1; }
+# current root = the default subvolume: prints its directory under MNT
+current_root() {
+    local d id path
+    d="$(btrfs subvolume get-default "${MNT}")" || return 1
+    id="$(awk '{print $2}' <<< "${d}")"
+    if [ "${id}" = 5 ]; then echo "${MNT}"; return 0; fi
+    path="$(sed -n 's/^.* path //p' <<< "${d}")"
+    [ -n "${path}" ] || return 1
+    case "/${path}/" in */../*) return 1 ;; esac
+    echo "${MNT}/${path}"
 }
 
-log_event() {
-    mkdir -p "$(dirname "${LOG_FILE}")"
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "${LOG_FILE}"
-}
-
-# Verify btrfs-progs is installed before any snapshot operations
-check_btrfs() {
-    if ! command -v btrfs &> /dev/null; then
-        show_status "ERROR" "btrfs-progs not installed"
-        show_status "INFO" "Install with: pacman -S btrfs-progs"
-        return 1
-    fi
-    show_status "OK" "btrfs-progs found"
-}
-
-# Verify device is actually formatted as btrfs (prevents accidental ext4 snapshot)
-check_btrfs_device() {
-    local device="$1"
-    
-    if ! blkid -s TYPE -o value "${device}" 2>/dev/null | grep -- "btrfs" > /dev/null; then
-        show_status "ERROR" "Device ${device} is not btrfs"
-        return 1
-    fi
-    show_status "OK" "Device ${device} is btrfs"
-}
-
-# Snapshot the child root subvolume — CoW copy preserves current state
-create_snapshot() {
-    local snapshot_name="${1:-child-$(date +%Y%m%d-%H%M%S)}"
-    local source_subvol="${2:-@}"
-    
-    echo -e "\n${BOLD}Creating btrfs snapshot...${NC}"
-    
-    show_status "INFO" "Source: ${CHILD_ROOT} (${source_subvol})"
-    show_status "INFO" "Snapshot: ${snapshot_name}"
-    
-    mkdir -p "${SNAPSHOT_DIR}"
-    
-    local mount_point
-    mount_point=$(mktemp -d)
-    mount -t btrfs "${CHILD_ROOT}" "${mount_point}"
-    
-    if [ -d "${mount_point}/${source_subvol}" ]; then
-        btrfs subvolume snapshot "${mount_point}/${source_subvol}" "${mount_point}/@snapshots/${snapshot_name}"
-        show_status "OK" "Snapshot created: ${snapshot_name}"
-        log_event "Snapshot created: ${snapshot_name}"
-    else
-        show_status "WARN" "Subvolume ${source_subvol} not found, creating from root"
-        btrfs subvolume snapshot "${mount_point}" "${mount_point}/@snapshots/${snapshot_name}"
-        show_status "OK" "Snapshot created from root: ${snapshot_name}"
-        log_event "Snapshot created from root: ${snapshot_name}"
-    fi
-    
-    umount "${mount_point}"
-    rmdir "${mount_point}"
-}
-
-# Restore child root to a previous snapshot — destructive, requires confirmation
-rollback_snapshot() {
-    # Rollback rewrites the child root subvolume: a running child holds the
-    # old subvolume busy and nested subvolumes are NOT restored by snapshot
-    # semantics. Require the child stopped; document the nested limitation.
-    if [ -d "${MULTIKERNEL_SYSFS:-/sys/fs/multikernel}/instances" ] && \
-       ls -1 "${MULTIKERNEL_SYSFS:-/sys/fs/multikernel}/instances" 2>/dev/null | grep -- . > /dev/null; then
-        show_status "ERROR" "Child instances exist - stop them before rollback (avoid busy subvolume + lost nested subvols)"
-        exit 1
-    fi
-    local snapshot_name="$1"
-    
-    echo -e "\n${BOLD}Rolling back to snapshot: ${snapshot_name}${NC}"
-    
-    echo -e "${YELLOW}${BOLD}WARNING: This will overwrite current child rootfs${NC}"
-    echo -e "${BOLD}Type 'YES' to continue: ${NC}"
-    read -r confirmation
-    
-    if [ "${confirmation}" != "YES" ]; then
-        show_status "ERROR" "Operation cancelled"
-        return 1
-    fi
-    
-    local mount_point
-    mount_point=$(mktemp -d)
-    mount -t btrfs "${CHILD_ROOT}" "${mount_point}"
-    
-    if [ -d "${mount_point}/@snapshots/${snapshot_name}" ]; then
-        local current_subvol
-        current_subvol=$(btrfs subvolume list "${mount_point}" | grep "@ " | awk '{print $NF}')
-        
-        if [ -n "${current_subvol}" ]; then
-            btrfs subvolume delete "${mount_point}/${current_subvol}"
-        fi
-        
-        btrfs subvolume snapshot "${mount_point}/@snapshots/${snapshot_name}" "${mount_point}/@"
-        show_status "OK" "Rolled back to: ${snapshot_name}"
-        log_event "Rolled back to: ${snapshot_name}"
-    else
-        show_status "ERROR" "Snapshot not found: ${snapshot_name}"
-        umount "${mount_point}"
-        rmdir "${mount_point}"
-        return 1
-    fi
-    
-    umount "${mount_point}"
-    rmdir "${mount_point}"
-}
-
-list_snapshots() {
-    echo -e "\n${BOLD}Available snapshots:${NC}"
-    
-    local mount_point
-    mount_point=$(mktemp -d)
-    mount -t btrfs "${CHILD_ROOT}" "${mount_point}"
-    
-    if [ -d "${mount_point}/@snapshots" ]; then
-        btrfs subvolume list "${mount_point}/@snapshots" 2>/dev/null | awk '{print "  " $NF}'
-    else
-        show_status "INFO" "No snapshots found"
-    fi
-    
-    umount "${mount_point}"
-    rmdir "${mount_point}"
-}
-
-cleanup_old_snapshots() {
-    local keep_count="${1:-5}"
-    
-    echo -e "\n${BOLD}Cleaning up old snapshots (keeping ${keep_count})...${NC}"
-    
-    local mount_point
-    mount_point=$(mktemp -d)
-    mount -t btrfs "${CHILD_ROOT}" "${mount_point}"
-    
-    if [ -d "${mount_point}/@snapshots" ]; then
-        local snapshots
-        snapshots=$(btrfs subvolume list "${mount_point}/@snapshots" 2>/dev/null | awk '{print $NF}' | sort -r)
-        
-        local count=0
-        while IFS= read -r snapshot; do
-            count=$((count + 1))
-            if [ "${count}" -gt "${keep_count}" ]; then
-                btrfs subvolume delete "${mount_point}/@snapshots/${snapshot}"
-                show_status "OK" "Deleted: ${snapshot}"
-                log_event "Deleted old snapshot: ${snapshot}"
-            fi
-        done <<< "${snapshots}"
-        
-        show_status "OK" "Cleanup complete"
-    fi
-    
-    umount "${mount_point}"
-    rmdir "${mount_point}"
-}
-
-show_summary() {
-    echo -e "\n${BOLD}══════════════════════════════════════════════════════════════${NC}"
-    echo -e "${BOLD}  BTRFS SNAPSHOT MANAGEMENT${NC}"
-    echo -e "${BOLD}══════════════════════════════════════════════════════════════${NC}\n"
-    
-    echo -e "  Device: ${CHILD_ROOT}"
-    echo -e "  Snapshot directory: ${SNAPSHOT_DIR}"
-    echo -e "  Log file: ${LOG_FILE}"
-    echo
-    
-    echo -e "${BOLD}Usage:${NC}"
-    echo -e "  $0 create [name]     - Create snapshot"
-    echo -e "  $0 rollback [name]   - Rollback to snapshot"
-    echo -e "  $0 list              - List snapshots"
-    echo -e "  $0 cleanup [count]   - Cleanup old snapshots"
-    echo
-}
-
-main() {
-    echo -e "${BOLD}PROJ-MK-ULTRA Btrfs Snapshot Manager${NC}"
-    
-    check_btrfs
-    check_btrfs_device "${CHILD_ROOT}"
-    
-    case "${1:-}" in
-        create)
-            create_snapshot "${2:-}"
-            ;;
-        rollback)
-            if [ -z "${2:-}" ]; then
-                echo "Usage: $0 rollback <snapshot-name>"
-                exit 1
-            fi
-            rollback_snapshot "$2"
-            ;;
-        list)
-            list_snapshots
-            ;;
-        cleanup)
-            cleanup_old_snapshots "${2:-5}"
-            ;;
-        *)
-            show_summary
-            ;;
-    esac
-}
-
-main "$@"
+case "${cmd}" in
+    create)
+        name="${2:-child-$(date +%Y%m%d-%H%M%S)}"
+        name_ok "${name}" || mk_die "snapshot names: letters, digits, . _ - (max 64)"
+        snapdir; [ -d "${SN}" ] || mkdir "${SN}" || mk_die "cannot create the snapshot directory"
+        [ -e "${SN}/${name}" ] || [ -L "${SN}/${name}" ] && mk_die "a snapshot named ${name} already exists"
+        src="$(current_root)" || mk_die "cannot determine the child's current root subvolume"
+        is_subvol "${src}" || mk_die "the child's current root (${src#"${MNT}"}) is not a subvolume"
+        btrfs subvolume snapshot -r "${src}" "${SN}/${name}" >/dev/null || mk_die "snapshot failed"
+        mk_log INFO "btrfs snapshot created: ${name}"
+        mk_ok "snapshot ${name} created (of ${src#"${MNT}"}/)" ;;
+    list)
+        cur="$(current_root)" || cur=""
+        mk_info "current root subvolume: ${cur#"${MNT}"}/"
+        snapdir
+        n=0
+        for s in "${SN}"/*; do
+            is_subvol "${s}" || continue
+            n=$((n + 1))
+            echo "  $(basename "${s}")   $(btrfs subvolume show "${s}" 2>/dev/null | sed -n 's/^[[:space:]]*Creation time:[[:space:]]*//p')"
+        done
+        [ "${n}" = 0 ] && mk_info "no snapshots"
+        old="$(for r in "${MNT}"/mkultra-root-*; do is_subvol "${r}" && [ "${r}" != "${cur}" ] && basename "${r}"; done | tr '\n' ' ')"
+        [ -n "${old}" ] && mk_info "earlier roots still on the disk (not in use): ${old}"
+        exit 0 ;;
+    rollback)
+        name="${2:-}"; name_ok "${name}" || mk_die "usage: $0 rollback NAME   (see: $0 list)"
+        snapdir; is_subvol "${SN}/${name}" || mk_die "no snapshot named ${name}"
+        new="mkultra-root-$(date +%Y%m%d-%H%M%S)"
+        [ -e "${MNT}/${new}" ] || [ -L "${MNT}/${new}" ] && mk_die "${new} already exists - try again in a second"
+        mk_confirm_typed ROLLBACK "The child will start from snapshot '${name}' at its next launch. Its current root stays on the disk but is no longer used." || mk_die "cancelled - nothing was changed"
+        btrfs subvolume snapshot "${SN}/${name}" "${MNT}/${new}" >/dev/null || mk_die "could not create the new root from the snapshot"
+        id="$(btrfs subvolume show "${MNT}/${new}" | sed -n 's/^[[:space:]]*Subvolume ID:[[:space:]]*//p')"
+        [[ "${id}" =~ ^[0-9]+$ ]] || { btrfs subvolume delete "${MNT}/${new}" >/dev/null 2>&1; mk_die "could not read the new subvolume's id - nothing was changed"; }
+        btrfs subvolume set-default "${id}" "${MNT}" || { btrfs subvolume delete "${MNT}/${new}" >/dev/null 2>&1; mk_die "could not make it the default subvolume - nothing was changed"; }
+        mk_log WARN "btrfs rollback: child root is now ${new} (from snapshot ${name})"
+        mk_ok "the child's root is now ${new}, a copy of snapshot ${name}"
+        mk_info "next: sudo ${MK_ROOT}/update/sync-child-kernel.sh   (gives it the current kernel modules), then sudo mkultra launch" ;;
+    cleanup)
+        keep="${2:-${BTRFS_SNAPSHOT_KEEP:-5}}"; [[ "${keep}" =~ ^[0-9]+$ ]] || mk_die "usage: $0 cleanup [KEEP]"
+        snapdir
+        i=0
+        while IFS='|' read -r _ s; do
+            [ -n "${s}" ] || continue
+            i=$((i + 1)); [ "${i}" -le "${keep}" ] && continue
+            if btrfs subvolume delete "${SN}/${s}" >/dev/null; then mk_ok "deleted ${s}"; mk_log INFO "btrfs snapshot deleted: ${s}"; else mk_warn "could not delete ${s}"; fi
+        done < <(for d in "${SN}"/*; do
+                     is_subvol "${d}" || continue
+                     echo "$(btrfs subvolume show "${d}" 2>/dev/null | sed -n 's/^[[:space:]]*Creation time:[[:space:]]*//p')|$(basename "${d}")"
+                 done | LC_ALL=C sort -r)
+        mk_ok "kept the newest ${keep} snapshot(s)" ;;
+    *) mk_die "unknown command '${cmd}' (create | list | rollback NAME | cleanup [KEEP])" ;;
+esac

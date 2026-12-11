@@ -1,249 +1,107 @@
 #!/usr/bin/env bash
-# complete-uninstall.sh - Complete uninstall of PROJ-MK-ULTRA
-# SUSPICIOUS Framework: Host Pristine Preservation
+# complete-uninstall.sh - remove PROJ-MK-ULTRA (mkultra uninstall)
+#
+# Reverses what the installer recorded in /var/lib/mkultra/install.manifest:
+# stops the child and returns its resources, disables units, removes boot
+# entries and hooks, restores backed-up files, removes installed files.
+#
+# NOT removed unless asked: the multikernel kernel in /boot + its modules,
+# the kernel source tree, and the child disk.
+# The child disk is only ever wiped by explicit choice, and only the disk
+# recorded as CHILD_DISK - never "every other disk" (v1 offered all disks,
+# and on NVMe/LUKS hosts mis-detected the root disk).
+#
+# Usage: sudo scripts/complete-uninstall.sh [--keep-config] [--dry-run]
 
-set -euo pipefail
-
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m'
-BOLD='\033[1m'
-
+set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOG_FILE="/var/log/proj-mk-ultra/uninstall-$(date +%Y%m%d_%H%M%S).log"
+. "${SCRIPT_DIR}/../lib/common.sh"
+. "${SCRIPT_DIR}/../lib/detect.sh"
+. "${SCRIPT_DIR}/../lib/backend.sh"
+. "${SCRIPT_DIR}/../lib/bootloader.sh"
+KEEP_CONF=0
+for a in "$@"; do case "${a}" in --keep-config) KEEP_CONF=1 ;; --dry-run) MK_DRY_RUN=1 ;; esac; done
+mk_require_root
+mk_load_config
 
-# CLEANUP: On failure, log error and point user to log file
-cleanup_on_error() {
-    local exit_code=$?
-    if [ ${exit_code} -ne 0 ]; then
-        echo -e "\n${RED}${BOLD}[ERROR] Uninstall failed with exit code ${exit_code}${NC}"
-        echo -e "${YELLOW}Check ${LOG_FILE} for details${NC}"
-    fi
-    exit ${exit_code}
-}
+mk_step "Uninstall PROJ-MK-ULTRA"
+mk_confirm_typed UNINSTALL "This removes PROJ-MK-ULTRA services, boot entries and files." || { mk_info "cancelled"; exit 0; }
 
-trap cleanup_on_error EXIT
+mk_step "Stop child"
+if grep -qw multikernel /proc/filesystems 2>/dev/null; then
+    if [ "${MK_DRY_RUN:-0}" = 1 ]; then echo "  [dry-run] stop every instance and release the pool"
+    else mk_stop_all release || mk_warn "stop reported problems"; fi
+fi
 
-show_status() {
-    local status="$1"
-    local message="$2"
-    case "${status}" in
-        OK)    echo -e "  ${GREEN}✓${NC} ${message}" ;;
-        WARN)  echo -e "  ${YELLOW}⚠${NC} ${message}" ;;
-        ERROR) echo -e "  ${RED}✗${NC} ${message}" ;;
-        INFO)  echo -e "  ${BLUE}→${NC} ${message}" ;;
-    esac
-}
+mk_step "Services"
+for u in mkultra-launch.service mkultra-pool.service mkultra-watch.service mkultra-audit.timer mkultra-audit.service mkultra-update.timer mkultra-update.service \
+         mk-baseline.service suspicious-watch.service suspicious-updates.timer suspicious-updates.service; do
+    if [ "${MK_DRY_RUN:-0}" = 1 ]; then echo "  [dry-run] systemctl disable --now ${u}"
+    else systemctl disable --now "${u}" >/dev/null 2>&1 || true; fi
+    [ -f "/etc/systemd/system/${u}" ] && mk_run rm -f "/etc/systemd/system/${u}"
+done
+mk_run systemctl daemon-reload
 
-log_event() {
-    mkdir -p "$(dirname "${LOG_FILE}")"
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "${LOG_FILE}"
-}
+mk_step "Boot entries"
+mk_detect_all >/dev/null 2>&1; mk_detect_load
+mk_boot_entries_remove
 
-check_root() {
-    if [ "$EUID" -ne 0 ]; then
-        echo -e "${RED}${BOLD}[ERROR] This script must be run as root${NC}"
-        exit 1
-    fi
-}
-
-# SECURITY: Requires explicit 'UNINSTALL' typed to prevent accidental execution
-confirm_uninstall() {
-    echo -e "\n${YELLOW}${BOLD}WARNING: This will completely remove PROJ-MK-ULTRA from your system${NC}"
-    echo -e "${BOLD}Type 'UNINSTALL' to continue: ${NC}"
-    read -r confirmation
-    
-    if [ "${confirmation}" != "UNINSTALL" ]; then
-        echo -e "${YELLOW}Uninstall cancelled.${NC}"
-        exit 0
-    fi
-}
-
-# Disable and remove systemd services installed by setup.sh
-remove_systemd_services() {
-    echo -e "\n${BOLD}Removing systemd services...${NC}"
-    
-    local services=(
-        "proj-mk-ultra-monitor"
-        "proj-mk-ultra-boot"
-        "mk-baseline"
-        "suspicious-watch"
-        "suspicious-updates"
-    )
-    
-    for service in "${services[@]}"; do
-        if systemctl is-active "${service}" 2>/dev/null; then
-            systemctl stop "${service}" 2>/dev/null || true
-            show_status "OK" "Stopped: ${service}"
-        fi
-        
-        if systemctl is-enabled "${service}" 2>/dev/null; then
-            systemctl disable "${service}" 2>/dev/null || true
-            show_status "OK" "Disabled: ${service}"
-        fi
-        
-        if [ -f "/etc/systemd/system/${service}.service" ]; then
-            rm -f "/etc/systemd/system/${service}.service"
-            show_status "OK" "Removed: ${service}.service"
-        fi
+mk_step "Files recorded at install"
+if [ -f "${MK_MANIFEST}" ]; then
+    tac "${MK_MANIFEST}" | while read -r kind path extra; do
+        case "${path}" in /*) ;; *) continue ;; esac
+        case "${kind}" in
+            backup) [ -e "${extra}" ] && mk_run cp -a "${extra}" "${path}" && mk_ok "restored ${path}" ;;
+            file|bootentry)
+                case "${path}" in /boot/vmlinuz-*|/boot/initramfs-*|/boot/initrd.img-*|/boot/System.map-*|/boot/config-*) continue ;; esac
+                [ -e "${path}" ] && mk_run rm -f "${path}" ;;
+            dir)
+                # only ever remove directories of our own
+                case "${path}" in "${MK_PREFIX}"|"${MK_PREFIX}"/*) ;; *) continue ;; esac
+                [ "${MK_PREFIX}" != "/" ] && [ -n "${MK_PREFIX}" ] || continue
+                [ -d "${path}" ] && mk_run rm -rf "${path}" ;;
+            unit) ;;
+        esac
     done
-    
-    if [ -f "/etc/systemd/system/suspicious-updates.timer" ]; then
-        systemctl disable --now suspicious-updates.timer 2>/dev/null || true
-        rm -f "/etc/systemd/system/suspicious-updates.timer"
-        show_status "OK" "Removed: suspicious-updates.timer"
-    fi
-    
-    systemctl daemon-reload 2>/dev/null || true
-    show_status "OK" "Systemd daemon reloaded"
-}
+else
+    mk_warn "no install manifest - removing known locations only"
+fi
+for f in /etc/pacman.d/hooks/95-mkultra.hook /etc/kernel/postinst.d/zz-mkultra /etc/apt/apt.conf.d/99mkultra \
+         /etc/kernel/install.d/95-mkultra.install /etc/initramfs/post-update.d/zz-mkultra /usr/local/bin/mkultra \
+         /usr/bin/mkultra /usr/local/bin/kerf \
+         /etc/modprobe.d/suspicious-signing.conf /etc/systemd/nspawn/local_agent.nspawn; do
+    [ -e "${f}" ] && mk_run rm -f "${f}"
+done
+mk_run rm -f /run/motd.d/mkultra /run/motd.d/mkultra-boot
+# files restored above (/etc/default/grub, loader.conf) only take effect in
+# the generated GRUB configuration after it is rebuilt
+if [ "${DET_BOOTLOADER:-}" = grub ]; then _grub_regen >/dev/null 2>&1 || mk_warn "run update-grub / grub-mkconfig to finish restoring your GRUB settings"; fi
 
-# Remove /etc, /var/lib, /var/log, /var/backups directories
-remove_config_files() {
-    echo -e "\n${BOLD}Removing configuration files...${NC}"
-    
-    local config_dirs=(
-        "/etc/proj-mk-ultra"
-        "/var/lib/proj-mk-ultra"
-        "/var/log/proj-mk-ultra"
-        "/var/backups/proj-mk-ultra"
-    )
-    
-    for dir in "${config_dirs[@]}"; do
-        if [ -d "${dir}" ]; then
-            rm -rf "${dir}"
-            show_status "OK" "Removed: ${dir}"
-        fi
-    done
-}
+mk_step "Multikernel kernel"
+if [ -n "${HOST_KERNEL_VERSION:-}" ] && [ -d "/lib/modules/${HOST_KERNEL_VERSION}" ]; then
+    if mk_confirm "Also remove the multikernel kernel ${HOST_KERNEL_VERSION} from /boot and /lib/modules?" n; then
+        [ "$(uname -r)" = "${HOST_KERNEL_VERSION}" ] && mk_warn "that kernel is RUNNING - removing its files is safe only if another entry boots"
+        mk_run rm -f "/boot/vmlinuz-${HOST_KERNEL_VERSION}" "/boot/System.map-${HOST_KERNEL_VERSION}" "/boot/config-${HOST_KERNEL_VERSION}" \
+              "/boot/initramfs-${HOST_KERNEL_VERSION}.img" "/boot/initrd.img-${HOST_KERNEL_VERSION}"
+        case "${HOST_KERNEL_VERSION}" in */*|.|..|"") mk_err "odd kernel version '${HOST_KERNEL_VERSION}' - not removing modules" ;; *) mk_run rm -rf "/lib/modules/${HOST_KERNEL_VERSION}" ;; esac
+        [ "${DET_BOOTLOADER:-}" = grub ] && { _grub_regen >/dev/null 2>&1 || true; }
+    else mk_info "kept (remove later by hand if wanted)"; fi
+fi
 
-remove_nspawn_config() {
-    echo -e "\n${BOLD}Removing nspawn configuration...${NC}"
-    
-    local nspawn_files=(
-        "/etc/systemd/nspawn/local_agent.nspawn"
-    )
-    
-    for file in "${nspawn_files[@]}"; do
-        if [ -f "${file}" ]; then
-            rm -f "${file}"
-            show_status "OK" "Removed: ${file}"
-        fi
-    done
-}
+mk_step "Child disk"
+if [ -n "${CHILD_DISK:-}" ] && [ -b "${CHILD_DISK}" ]; then
+    name=$(basename "$(readlink -f "${CHILD_DISK}")")
+    if grep -qw "${name}" <<< "$(mk_host_disks)" || mk_disk_in_use "/dev/${name}"; then
+        mk_err "CHILD_DISK (/dev/${name}) is in use by this host (mounted or root disk) - not touching it"
+    elif mk_confirm "Erase the partition table of the child disk ${CHILD_DISK} (/dev/${name})?" n \
+         && mk_confirm_typed "WIPE-${name}" "All data on /dev/${name} will be lost."; then
+        mk_run wipefs -a "/dev/${name}" && mk_ok "child disk wiped"
+    else mk_info "child disk kept"; fi
+fi
 
-remove_multikernel_config() {
-    echo -e "\n${BOLD}Removing multikernel configuration...${NC}"
-    
-    if [ -d /sys/fs/multikernel ]; then
-        show_status "WARN" "Multikernel filesystem is mounted"
-        show_status "INFO" "This will be unmounted on reboot"
-    fi
-    
-    show_status "OK" "Multikernel configuration cleaned"
-}
-
-# Restore bootloader — detects systemd-boot vs GRUB and cleans entries
-restore_bootloader() {
-    echo -e "\n${BOLD}Restoring bootloader...${NC}"
-    
-    if [ -d /boot/loader/entries ] && command -v bootctl &>/dev/null; then
-        for entry in /boot/loader/entries/*multikernel*; do
-            if [ -f "${entry}" ]; then
-                rm -f "${entry}"
-                show_status "OK" "Removed: $(basename ${entry})"
-            fi
-        done
-        bootctl update 2>/dev/null || true
-        show_status "OK" "systemd-boot cleaned"
-    elif command -v grub-mkconfig &> /dev/null; then
-        grub-mkconfig -o /boot/grub/grub.cfg 2>/dev/null || true
-        show_status "OK" "GRUB configuration restored"
-    else
-        show_status "WARN" "Bootloader restoration skipped"
-        show_status "INFO" "You may need to manually update bootloader"
-    fi
-}
-
-# SECURITY: Wipes first 100MB of child disk to prevent forensic recovery
-remove_child_disk() {
-    echo -e "\n${BOLD}Checking child disk...${NC}"
-    
-    echo -ne "${BOLD}Do you want to wipe the child disk? (y/n): ${NC}"
-    read -r wipe_choice
-    
-    case "${wipe_choice}" in
-        y|Y|yes|YES)
-            local root_device
-            root_device=$(df / | awk 'NR==2{print $1}' | sed 's|^/dev/||' | sed 's/[0-9]*$//')
-            
-            lsblk -dno NAME 2>/dev/null | grep -E "^(sd|vd|nvme)" | while read disk; do
-                if [ "${disk}" != "${root_device}" ]; then
-                    echo -e "\n${YELLOW}${BOLD}WARNING: This will DESTROY ALL DATA on /dev/${disk}${NC}"
-                    echo -e "${BOLD}Type 'YES' to continue: ${NC}"
-                    read -r confirm
-                    
-                    if [ "${confirm}" = "YES" ]; then
-                        dd if=/dev/zero of="/dev/${disk}" bs=1M count=100 2>/dev/null || true
-                        show_status "OK" "Wiped first 100MB of /dev/${disk}"
-                    fi
-                fi
-            done
-            ;;
-        *)
-            show_status "INFO" "Child disk not wiped"
-            ;;
-    esac
-}
-
-show_summary() {
-    echo -e "\n${BOLD}══════════════════════════════════════════════════════════════${NC}"
-    echo -e "${BOLD}  UNINSTALL COMPLETE${NC}"
-    echo -e "${BOLD}══════════════════════════════════════════════════════════════${NC}\n"
-    
-    echo -e "  Log file: ${LOG_FILE}"
-    echo
-    
-    echo -e "${BOLD}Actions taken:${NC}"
-    echo -e "  ${GREEN}✓ Systemd services removed${NC}"
-    echo -e "  ${GREEN}✓ Configuration files removed${NC}"
-    echo -e "  ${GREEN}✓ Nspawn configuration removed${NC}"
-    echo -e "  ${GREEN}✓ Bootloader restored${NC}"
-    echo
-    
-    echo -e "${BOLD}Next Steps:${NC}"
-    echo -e "  1. Reboot your system"
-    echo -e "  2. Verify host is pristine"
-    echo -e "  3. If testing on SD card, remove it now"
-    echo
-    
-    echo -e "${BOLD}Host Status:${NC}"
-    echo -e "  ${GREEN}✓ Host kernel unchanged${NC}"
-    echo -e "  ${GREEN}✓ Host data untouched${NC}"
-    echo -e "  ${GREEN}✓ System restored to pre-installation state${NC}"
-    echo
-}
-
-main() {
-    echo -e "${BOLD}PROJ-MK-ULTRA Complete Uninstall${NC}"
-    
-    check_root
-    confirm_uninstall
-    
-    log_event "Uninstall started"
-    
-    remove_systemd_services
-    remove_config_files
-    remove_nspawn_config
-    remove_multikernel_config
-    restore_bootloader
-    remove_child_disk
-    
-    log_event "Uninstall completed"
-    
-    show_summary
-}
-
-main "$@"
+mk_step "State"
+if [ "${KEEP_CONF}" = 1 ]; then mk_info "keeping ${MK_ETC} and ${MK_STATE}"
+else
+    for d in "${MK_STATE}" "${MK_LOG_DIR}" "${MK_RUN}" "${MK_ETC}"; do mk_rm_own_dir "${d}" || true; done
+fi
+mk_ok "PROJ-MK-ULTRA removed. Reboot into one of your normal entries."

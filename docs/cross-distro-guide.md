@@ -1,5 +1,8 @@
 # Cross-Distro Guide
 
+> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build (`etc/reference-build.conf`); on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
+
+
 ## Overview
 
 PROJ-MK-ULTRA supports running different Linux distributions as child kernel instances, all using the same multikernel kernel.

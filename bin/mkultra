@@ -1,0 +1,646 @@
+#!/usr/bin/env bash
+# mkultra - PROJ-MK-ULTRA control command
+#
+#   mkultra detect [--quiet]         scan this machine and print the report (root: also saves it)
+#   mkultra doctor                   check every assumption this tool makes about the kernel,
+#                                    kerf and this machine; says what to do next
+#   mkultra status                   pool, instances, boot entries, last autolaunch
+#   mkultra smoke-test               prove the child boot path (small, no devices)
+#   mkultra update-kerf              reinstall kerf to match the installed kernel (no rebuild)
+#       [--earlyprintk] [--cmdline "opts"]   debugging aids for a child that never reports
+#   mkultra launch [agent|smoke] [--console] [--no-devices | --devices "PCI ..."]
+#                                    --no-devices / --devices apply to this launch only
+#   mkultra stop [NAME|--all] [--release]
+#   mkultra console [NAME] [--log]   attach to the child console (--log: follow the captured log)
+#   mkultra pool apply [--with-devices]|release|probe [startG] [stepG]
+#   mkultra boot-entries refresh|preview|remove
+#   mkultra autolaunch --reset       clear the failed-autolaunch counter
+#   mkultra audit                    run the detection checks once
+#   mkultra rebaseline               accept current /boot as the integrity baseline
+#   mkultra report                   bundle diagnostics into one file to bring back
+#   mkultra config show|get KEY|set KEY VALUE|edit|path
+#   mkultra profile [test|hardened]  test: child without lockdown, watcher only reports
+#                                    hardened: lockdown + automatic stop (the default)
+#   mkultra child-passwd             set the child's root/agent password
+#   mkultra uninstall
+#   mkultra version
+#
+# Global flags: --dry-run  --verbose  --conf FILE
+# (autolaunch and post-update are run by systemd and the package-manager hooks)
+
+set -uo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+LIB="$(cd "$(dirname "${SELF}")/../lib" && pwd)"
+# shellcheck source=../lib/common.sh
+. "${LIB}/common.sh"
+. "${LIB}/detect.sh"
+. "${LIB}/backend.sh"
+. "${LIB}/bootloader.sh"
+
+ARGS=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --dry-run) MK_DRY_RUN=1 ;;
+        --verbose|-v) MK_VERBOSE=1 ;;
+        --conf) [ $# -ge 2 ] || { echo "--conf needs a file" >&2; exit 1; }
+                MKULTRA_CONF="$2"; MK_CONF="$2"; shift ;;
+        *) ARGS+=("$1") ;;
+    esac
+    shift
+done
+set -- "${ARGS[@]+"${ARGS[@]}"}"
+
+cmd="${1:-help}"; shift || true
+
+need_conf() {
+    [ -f "${MK_CONF}" ] || mk_die "not installed yet (${MK_CONF} missing) - run: sudo ./install"
+}
+
+# ---------------------------------------------------------------- status ---
+cmd_status() {
+    mk_load_config; mk_detect_load
+    mk_step "PROJ-MK-ULTRA status"
+    echo "  config          ${MK_CONF} $([ -f "${MK_CONF}" ] || echo '(missing)')"
+    echo "  running kernel  $(uname -r)  multikernel=$( [ -d "${MK_SYSFS}" ] && echo yes || echo no)"
+    echo "  boot selection  $(grep -oE 'mkultra\.autolaunch=[^ ]+' /proc/cmdline || echo 'host (no autolaunch)')"
+    echo "  child plan      CPUs ${CHILD_CPUS:-?}  memory ${CHILD_MEMORY:-?}  devices $(mk_child_devices | grep . || echo none)  root ${CHILD_ROOT_MODE}"
+    echo "  IOMMU           $( [ -n "$(ls /sys/kernel/iommu_groups 2>/dev/null)" ] && echo active || echo 'NOT active (devices cannot be handed over)')"
+    if mountpoint -q "${MK_SYSFS}" 2>/dev/null; then
+        echo "  pool            $(mk_pool_current || echo 'not applied by mkultra this boot')"
+        local n
+        for n in $(mk_instances); do echo "  instance        ${n}: $(mk_instance_status "${n}") (id $(mk_instance_id "${n}"))"; done
+        [ -z "$(mk_instances)" ] && echo "  instances       none"
+        if mk_kerf_bin >/dev/null; then echo; echo "  kerf show:"; "$(mk_kerf_bin)" show 2>&1 | sed 's/^/    /'; fi
+    else
+        echo "  multikernel fs  not mounted"
+    fi
+    [ -f "${MK_RUN}/autolaunch.status" ] && echo "  autolaunch      $(cat "${MK_RUN}/autolaunch.status")"
+    [ -f "${MK_STATE}/autolaunch.failures" ] && echo "  failures        $(cat "${MK_STATE}/autolaunch.failures") consecutive (limit ${AUTOLAUNCH_MAX_FAILURES})"
+    echo "  watcher         $(systemctl is-active mkultra-watch.service 2>/dev/null || echo n/a)"
+}
+
+# ---------------------------------------------------------- autolaunch ---
+# Run by mkultra-launch.service when the "isolated agent" entry was chosen.
+# Safety net: any failure stops the instance, returns the pool and devices,
+# tells you on console + SSH login, and makes the NEXT boot host-only once.
+notify() {
+    local msg="PROJ-MK-ULTRA: $*"
+    mk_log WARN "${msg}"
+    echo "${msg}" > /dev/console 2>/dev/null || true
+    mkdir -p /run/motd.d 2>/dev/null && echo "${msg}" > /run/motd.d/mkultra 2>/dev/null
+    mk_have wall && wall "${msg}" 2>/dev/null || true
+}
+
+cmd_autolaunch() {
+    mk_require_root; need_conf; mk_tree_trusted || return 1; mk_load_config
+    local profile fails_file="${MK_STATE}/autolaunch.failures" fails=0 max="${AUTOLAUNCH_MAX_FAILURES}" tmo="${AUTOLAUNCH_TIMEOUT}"
+    profile=$(grep -oE 'mkultra\.autolaunch=[^ ]+' /proc/cmdline | cut -d= -f2 || true)
+    profile="${profile:-${1:-agent}}"
+    case "${profile}" in agent|smoke) ;; *) mk_warn "unknown mkultra.autolaunch value '${profile}' - using agent"; profile=agent ;; esac
+    [[ "${max}" =~ ^[0-9]+$ ]] || max=2
+    [[ "${tmo}" =~ ^[0-9]+$ ]] || tmo=120
+    mkdir -p "${MK_RUN}" "${MK_STATE}"
+    [ -f "${fails_file}" ] && fails=$(cat "${fails_file}" 2>/dev/null)
+    [[ "${fails}" =~ ^[0-9]+$ ]] || fails=0
+    if [ "${fails}" -ge "${max}" ]; then
+        echo "skipped: ${fails} consecutive failures" > "${MK_RUN}/autolaunch.status"
+        notify "autolaunch skipped after ${fails} failed attempts. Fix, then: sudo mkultra autolaunch --reset && sudo mkultra launch"
+        return 0
+    fi
+    echo "launching (${profile})" > "${MK_RUN}/autolaunch.status"
+    # this runs early in boot: let udev finish creating /dev/disk/by-id
+    # links (and /dev/mktty) before the child's devices are looked up
+    mk_have udevadm && udevadm settle --timeout=30 2>/dev/null || true
+    if MK_DEVICE_WAIT=20 timeout "${tmo}" "${SELF}" launch "${profile}"; then
+        rm -f "${fails_file}"
+        echo "ok: ${profile} running since $(date '+%F %T')" > "${MK_RUN}/autolaunch.status"
+        [ "${WATCHER_ENABLE}" = true ] && systemctl start mkultra-watch.service 2>/dev/null || true
+        return 0
+    fi
+    echo $(( fails + 1 )) > "${fails_file}"
+    echo "FAILED at $(date '+%F %T') - see journalctl -u mkultra-launch" > "${MK_RUN}/autolaunch.status"
+    mk_stop_all release >/dev/null 2>&1 || true
+    mk_boot_oneshot_host
+    notify "isolated agent failed to start (attempt $(( fails + 1 ))/${max}). Host is up; devices returned. Details: sudo mkultra status; journalctl -u mkultra-launch"
+    return 1
+}
+
+# ------------------------------------------------------------ smoke test ---
+cmd_smoke() {
+    mk_require_root; mk_load_config
+    # Debugging a child that never reports:
+    #   --earlyprintk     the child also prints its earliest boot messages to
+    #                     the first serial port (COM1, 115200) - readable on a
+    #                     VM's serial console or over a real serial cable
+    #   --cmdline "..."   extra kernel options for this one run
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --earlyprintk) SMOKE_CMDLINE_EXTRA="${SMOKE_CMDLINE_EXTRA} earlyprintk=serial,ttyS0,115200,keep ignore_loglevel" ;;
+            --cmdline) [ $# -ge 2 ] || mk_die "--cmdline needs a value"; SMOKE_CMDLINE_EXTRA="${SMOKE_CMDLINE_EXTRA} $2"; shift ;;
+            -h|--help) echo "usage: mkultra smoke-test [--earlyprintk] [--cmdline \"extra kernel options\"]"; return 0 ;;
+            *) mk_die "unknown option '$1' (mkultra smoke-test --help)" ;;
+        esac
+        shift
+    done
+    [[ "${SMOKE_CMDLINE_EXTRA}" =~ ^[A-Za-z0-9\ _=,.:/@%+~-]*$ ]] || mk_die "unsupported characters in the extra kernel options"
+    mk_detect_all; mk_detect_load
+    [ "${DET_RUNNING_IS_MK}" = yes ] || mk_die "not running a multikernel kernel - reboot and pick 'PROJ-MK-ULTRA - host only' first"
+    mk_kerf_bin >/dev/null || mk_die "kerf missing - run sudo ./install"
+    mk_mount_sysfs
+    # the test must not disturb a running agent, and must leave an early
+    # boot reservation (mkultra-pool.service) exactly as it found it
+    local other; other="$(mk_instances | grep -vx mkultra-smoke | tr '\n' ' ')"
+    [ -z "${other% }" ] || mk_die "an instance is running (${other% }) - stop it before the smoke test: sudo mkultra stop --all"
+    local report="${MK_STATE}/smoke-$(date +%Y%m%d-%H%M%S).log" ok=1 had_pool=0 verdict="${MK_RUN}/smoke.result"
+    [ -f "${MK_POOL_ENV}" ] && had_pool=1
+    mkdir -p "${MK_STATE}" "${MK_RUN}"; rm -f "${verdict}"
+    {
+        mk_step "Smoke test: a tiny child kernel, ${SMOKE_MEMORY:-${REC_SMOKE_MEMORY:-2G}}, no devices"
+        if MK_VERBOSE=1 MK_ALIVE_WAIT=0 mk_launch smoke; then
+            # Passed = the child's own init printed its marker on the console.
+            # The status "active" alone is NOT proof: the host sets it when it
+            # issues the start, whether or not the child kernel comes up.
+            local st i clog="${MK_LOG_DIR}/console-mkultra-smoke.log" seen=0 w="${SMOKE_WAIT:-30}"
+            mk_info "waiting up to ${w}s for the child to report on its console"
+            for (( i=0; i<w; i++ )); do
+                tail -c 65536 "${clog}" 2>/dev/null | grep -aq MKULTRA-SMOKE-OK && { seen=1; break; }
+                sleep 1
+            done
+            st=$(mk_instance_status mkultra-smoke)
+            if [ "${seen}" = 1 ]; then
+                mk_ok "the child booted and its init printed MKULTRA-SMOKE-OK (status: ${st})"
+                echo pass > "${verdict}"
+            elif [ ! -c /dev/mktty ]; then
+                mk_err "cannot tell whether the child booted: /dev/mktty (the child console) does not exist on this kernel (status: ${st})"
+            elif [ "$(mk_console_bytes mkultra-smoke)" -gt 0 ]; then
+                mk_err "the child kernel started printing but its init never ran (status: ${st}). Last console lines:"
+                tail -c 4096 "${clog}" | cat -v | tail -n 15 | sed 's/^/      /'
+            else
+                mk_err "the child printed NOTHING on its console in ${w}s (status: ${st}): its kernel most likely never came up."
+                mk_kerf_requests_ring || mk_err "LIKELY CAUSE: the installed kerf is older than this kernel and did not ask for the host-child message channel. Fix: sudo mkultra update-kerf"
+                mk_err "kerf accepted the start, but that only means the host issued it. Host kernel messages:"
+                dmesg 2>/dev/null | tail -n 25 | sed 's/^/      /'
+            fi
+        fi
+        mk_step "Cleaning up"
+        MK_STOP_WAIT=10 mk_instance_stop mkultra-smoke || true
+        if [ "${had_pool}" = 1 ]; then mk_info "the pool reserved earlier this boot is kept"
+        else mk_pool_release || true; fi
+    } 2>&1 | tee "${report}"
+    [ "$(cat "${verdict}" 2>/dev/null)" = pass ] && ok=0
+    rm -f "${verdict}"
+    echo
+    if [ "${ok}" = 0 ]; then
+        mk_ok "SMOKE TEST PASSED - the child kernel boots on this machine. Log: ${report}"
+        mk_config_set SMOKE_TEST_PASSED "$(date -Iseconds)" 2>/dev/null || true
+        [ "${had_pool}" = 1 ] || mk_info "from the next 'host only' boot on, the full pool (CPUs ${CHILD_CPUS:-?}, ${CHILD_MEMORY:-?}) is reserved early during start-up"
+    else
+        mk_err "SMOKE TEST FAILED. Log: ${report}"
+        # a pass recorded earlier (possibly by the old, too lenient test) no longer counts
+        [ -f "${MK_CONF}" ] && [ -n "$(mk_config_get SMOKE_TEST_PASSED 2>/dev/null)" ] && mk_config_set SMOKE_TEST_PASSED "" 2>/dev/null
+        mk_info "Bring back: sudo mkultra report   (creates one file with everything needed)"
+        return 1
+    fi
+}
+
+# ------------------------------------------------------------ pool probe ---
+cmd_pool() {
+    mk_require_root; mk_load_config; mk_detect_load
+    case "${1:-}" in
+        apply)   # --with-devices also hands devices over now; the early boot
+                 # reservation (mkultra-pool.service) takes CPUs+memory only,
+                 # so a host-only boot keeps its GPU/USB until a launch.
+                 [ -n "${CHILD_CPUS}" ] && [ -n "${CHILD_MEMORY}" ] || mk_die "CHILD_CPUS / CHILD_MEMORY are not set in ${MK_CONF} - run: sudo bash ./install"
+                 # --boot (mkultra-pool.service): the large reservation takes
+                 # most of the machine's CPUs and memory away from the host at
+                 # every host-only boot. Until a child has actually booted on
+                 # this machine that is all cost and no use - the smoke test
+                 # reserves its own small pool.
+                 if [ "${2:-}" = --boot ]; then
+                     if [ -z "$(mk_config_get SMOKE_TEST_PASSED 2>/dev/null)" ]; then
+                         mk_info "no early pool reservation: the smoke test has not passed on this machine yet (run: sudo mkultra smoke-test)"
+                         return 0
+                     fi
+                     shift
+                 fi
+                 if [ "${2:-}" = --with-devices ]; then
+                     local devs; devs="$(mk_devices_resolve "$(mk_child_devices)")" || return 1
+                     mk_pool_apply "${CHILD_CPUS}" "${CHILD_MEMORY}" "${devs}"
+                 else mk_pool_apply "${CHILD_CPUS}" "${CHILD_MEMORY}" ""; fi ;;
+        release) mk_pool_release ;;
+        probe)
+            [ -z "$(mk_instances 2>/dev/null)" ] || mk_die "stop instances first"
+            local start step gb ceiling="" pcpus="${CHILD_CPUS:-${REC_CHILD_CPUS:-}}"
+            [ -n "${pcpus}" ] || mk_die "no child CPUs configured or recommended - run: sudo mkultra detect"
+            start=$(( ${DET_ZONE_MOVABLE_MIB:-0} / 1024 - 2 ))
+            [ "${start}" -lt 4 ] && start=$(( ${DET_MEM_TOTAL_MIB:-8192} / 1024 / 2 ))
+            start="${2:-${start}}"; step="${3:-2}"
+            [[ "${start}" =~ ^[0-9]+$ ]] && [[ "${step}" =~ ^[1-9][0-9]*$ ]] || mk_die "usage: mkultra pool probe [startG] [stepG]  (whole numbers)"
+            mk_step "Probing largest pool, ${start}G down in ${step}G steps (CPUs ${pcpus})"
+            if [ -f "${MK_POOL_ENV}" ]; then
+                mk_warn "this releases the pool reserved at boot; reboot (or 'sudo mkultra pool apply') to get it back"
+                mk_pool_release || mk_die "could not release the current pool"
+            fi
+            gb="${start}"
+            while [ "${gb}" -ge 2 ]; do
+                printf '  %4dG ... ' "${gb}"
+                # in a subshell: a fatal error inside one attempt must not end the probe
+                if ( mk_pool_apply "${pcpus}" "${gb}G" "" ) >/dev/null 2>&1; then
+                    echo "ok"; ceiling="${gb}"; mk_pool_release >/dev/null 2>&1; break
+                fi
+                echo "no"; gb=$(( gb - step ))
+            done
+            [ -n "${ceiling}" ] || mk_die "no pool size worked down to 2G - see ${MK_KERF_LOG}"
+            mk_ok "largest pool: ${ceiling}G"
+            mk_is_tty && mk_confirm "Set CHILD_MEMORY=${ceiling}G in ${MK_CONF}?" y && mk_config_set CHILD_MEMORY "${ceiling}G"
+            ;;
+        *) echo "usage: mkultra pool apply|release|probe [startG] [stepG]"; return 1 ;;
+    esac
+}
+
+# ----------------------------------------------------------- post-update ---
+# Called by pacman/apt/kernel-install hooks after kernel or /boot changes.
+cmd_post_update() {
+    mk_tree_trusted || return 0
+    mk_load_config
+    [ -f "${MK_CONF}" ] || return 0
+    # The apt hook fires after EVERY dpkg run. Nothing in the boot chain
+    # changed -> nothing to refresh and nothing to re-baseline.
+    "${MK_ROOT}/detection/monitor-boot-integrity.sh" --verify --quiet >/dev/null 2>&1 && return 0
+    mk_detect_all >/dev/null 2>&1 || true
+    if [ -n "${HOST_KERNEL_VERSION:-}" ] && [ -f "${MK_BOOT_ENV}" ]; then
+        mk_boot_entries_write >/dev/null 2>&1 && mk_log INFO "boot entries refreshed (${1:-hook})" \
+            || mk_log WARN "boot entry refresh failed (${1:-hook}) - run: sudo mkultra boot-entries refresh"
+    fi
+    "${MK_ROOT}/detection/monitor-boot-integrity.sh" --baseline --reason "${1:-hook}" >/dev/null 2>&1 || true
+    return 0
+}
+
+# ---------------------------------------------------------------- report ---
+cmd_report() {
+    mk_require_root
+    umask 077
+    local ts dir out
+    ts=$(date +%Y%m%d-%H%M%S)
+    local host; host="$(uname -n | tr -c 'A-Za-z0-9._\n-' '_')"
+    dir=$(mktemp -d)/mkultra-report-${host}-${ts}
+    mkdir -p "${dir}"
+    mk_detect_all
+    mk_detect_report > "${dir}/detect-report.txt" 2>&1
+    cp "${MK_STATE}/detect.env" "${MK_STATE}/cpu-map" "${dir}/" 2>/dev/null
+    [ -f "${MK_CONF}" ] && cp "${MK_CONF}" "${dir}/mkultra.conf"
+    [ -f "${MK_BOOT_ENV}" ] && cp "${MK_BOOT_ENV}" "${dir}/"
+    "${SELF}" status > "${dir}/status.txt" 2>&1
+    cat /proc/cmdline > "${dir}/cmdline.txt"
+    dmesg > "${dir}/dmesg.txt" 2>&1
+    journalctl -b --no-pager -u mkultra-pool -u mkultra-launch -u mkultra-watch -u mkultra-audit > "${dir}/journal-mkultra.txt" 2>&1
+    journalctl -b -k --no-pager | grep -iE 'multikernel|kexec|iommu|DMAR|AMD-Vi|pool|mktty' > "${dir}/journal-kernel-mk.txt" 2>&1
+    # earlier boots: a boot that hung or was powered off can only be read from
+    # the journal of a later one
+    local b
+    journalctl --list-boots --no-pager > "${dir}/boots.txt" 2>&1
+    for b in 1 2 3 4; do
+        local jtmp="${dir}/.prev-boot-${b}.tmp"
+        if journalctl -b "-${b}" -k --no-pager > "${jtmp}" 2>/dev/null && [ -s "${jtmp}" ]; then
+            { head -n 3 "${jtmp}"; echo '[...]'; grep -iE 'multikernel|mk_|kexec|pool|mktty|nouveau|hung|blocked for|watchdog|lockup|rcu.*stall|BUG|Oops|panic|Call Trace' "${jtmp}" | tail -n 150; echo '[... last 120 lines]'; tail -n 120 "${jtmp}"; } > "${dir}/prev-boot-${b}-kernel.txt" 2>&1
+        fi
+        rm -f "${jtmp}"
+        journalctl -b "-${b}" --no-pager -u mkultra-pool -u mkultra-launch -u mkultra-watch 2>/dev/null | tail -n 80 > "${dir}/prev-boot-${b}-mkultra.txt" 2>&1
+    done
+    cp -r "${MK_LOG_DIR}" "${dir}/logs" 2>/dev/null
+    cp "${MK_STATE}"/smoke-*.log "${MK_STATE}/install.state" "${dir}/" 2>/dev/null
+    find "${MK_SYSFS}" -maxdepth 3 -type f \( -name status -o -name id \) 2>/dev/null | while read -r f; do echo "${f}: $(cat "${f}" 2>/dev/null)"; done > "${dir}/sysfs.txt"
+    { lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL,MOUNTPOINT; echo; lspci -nnk 2>/dev/null; echo; ls /dev/disk/by-id; } > "${dir}/hardware.txt" 2>&1
+    # where the person who ran sudo can pick it up and attach it
+    local odir=/root owner=""
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != root ]; then
+        owner="${SUDO_USER}"; odir="$(getent passwd "${owner}" | cut -d: -f6)"
+        [ -n "${odir}" ] && [ -d "${odir}" ] || { odir=/root; owner=""; }
+    fi
+    out="${odir}/mkultra-report-${host:-host}-${ts}.tar.gz"
+    tar -C "$(dirname "${dir}")" -czf "${out}" "$(basename "${dir}")"
+    chmod 0600 "${out}"; [ -z "${owner}" ] || chown "${owner}:" "${out}" 2>/dev/null || true
+    rm -rf "$(dirname "${dir}")"
+    mk_ok "report: ${out}${owner:+ (owned by ${owner}, so it can be attached without sudo)}"
+    mk_info "copy this one file back for review. It holds no passwords, but it does hold the hostname, disk serials, this boot's kernel log and everything the child printed on its console."
+}
+
+# --------------------------------------------------------------- console ---
+cmd_console() {
+    mk_require_root
+    local mode=attach name=""
+    local a
+    for a in "$@"; do case "${a}" in --log) mode=log ;; *) name="${a}" ;; esac; done
+    name="${name:-$(cat "${MK_RUN}/active-instance" 2>/dev/null)}"
+    [ -n "${name}" ] || mk_die "no active instance (start one: sudo mkultra launch)"
+    mk_name_ok "${name}" || mk_die "invalid instance name '${name}'"
+    local log="${MK_LOG_DIR}/console-${name}.log"
+    if [ "${mode}" = log ] || ! mk_is_tty; then
+        [ -f "${log}" ] || mk_die "no console log yet (${log})"
+        mk_info "following ${log} (Ctrl+C leaves; the child keeps running)"
+        # cat -v: the child controls these bytes; never send its escape
+        # sequences to root's terminal raw
+        tail -n 200 -f "${log}" | cat -v
+        return 0
+    fi
+    # Interactive: the background capture and an attached console would
+    # compete for the same output, so pause the capture while attached.
+    [ -f "${log}" ] && { echo "--- last lines captured so far ---"; tail -n 25 "${log}" | cat -v; echo "---"; }
+    systemctl stop "mkultra-console-${name}.service" 2>/dev/null || true
+    mk_info "attaching to ${name}. Press Enter for a login prompt. Detach: Ctrl+] then ."
+    local k; k="$(mk_kerf_bin)" || mk_die "kerf is not installed"
+    mk_mount_sysfs
+    "${k}" console "${name}"
+    [ "$(mk_instance_status "${name}")" = active ] && mk_console_capture "${name}" >/dev/null
+    return 0
+}
+
+# --------------------------------------------------------------- profile ---
+cmd_profile() {
+    mk_load_config
+    case "${1:-show}" in
+        test)
+            mk_require_root; need_conf
+            mk_config_set CHILD_LOCKDOWN none; mk_config_set AUTO_DESTROY_ON_DETECTION false
+            mk_warn "TEST profile: the child boots without lockdown/module-signature enforcement, and the watcher only reports."
+            mk_info "Use it to find out whether the child boots at all; switch back with: sudo mkultra profile hardened" ;;
+        hardened)
+            mk_require_root; need_conf
+            mk_config_set CHILD_LOCKDOWN integrity; mk_config_set AUTO_DESTROY_ON_DETECTION true
+            mk_ok "HARDENED profile: child lockdown=integrity + enforced module signatures; the watcher stops the child on a violation" ;;
+        show)
+            if [ "${CHILD_LOCKDOWN}" = none ] || [ "${AUTO_DESTROY_ON_DETECTION}" != true ]; then
+                echo "test/relaxed  (CHILD_LOCKDOWN=${CHILD_LOCKDOWN}, AUTO_DESTROY_ON_DETECTION=${AUTO_DESTROY_ON_DETECTION})"
+            else echo "hardened  (CHILD_LOCKDOWN=${CHILD_LOCKDOWN}, AUTO_DESTROY_ON_DETECTION=${AUTO_DESTROY_ON_DETECTION})"; fi
+            return 0 ;;
+        *) echo "usage: mkultra profile [test|hardened]"; return 1 ;;
+    esac
+    mk_info "applies to the next launch"
+    systemctl is-active --quiet mkultra-watch.service 2>/dev/null && systemctl restart mkultra-watch.service 2>/dev/null
+    return 0
+}
+
+# ---------------------------------------------------------------- doctor ---
+# Read-only (it only mounts the multikernel filesystem if that is not
+# mounted yet). Everything mkultra relies on is checked here in one place,
+# so that a wrong assumption shows up before a launch does something odd.
+cmd_doctor() {
+    mk_require_root; mk_load_config
+    mk_detect_all >/dev/null 2>&1 || true; mk_detect_load
+    local nok=0 nwarn=0 nfail=0 next=""
+    d_ok()   { nok=$((nok + 1)); mk_ok "$*"; }
+    d_warn() { nwarn=$((nwarn + 1)); mk_warn "$*"; }
+    d_fail() { nfail=$((nfail + 1)); mk_err "$1"; [ -n "${next}" ] || next="${2:-}"; }
+    # d_fail "message" "what to do"  - the first failure's advice is the next step
+    local kv="${HOST_KERNEL_VERSION:-}" onmk=no
+
+    mk_step "Installation"
+    if [ -f "${MK_CONF}" ]; then d_ok "config ${MK_CONF}"; else d_fail "no config (${MK_CONF})" "run the installer: sudo bash ./install"; fi
+    [ "${DET_ARCH:-x86_64}" = x86_64 ] && d_ok "x86-64" || d_fail "architecture ${DET_ARCH} is not supported" "use a 64-bit Intel/AMD machine"
+    if [ "${DET_SECUREBOOT:-unknown}" = enabled ]; then d_fail "Secure Boot is ON - the self-built kernel will not boot / load" "turn Secure Boot off in the firmware setup"
+    else d_ok "Secure Boot: ${DET_SECUREBOOT:-unknown}"; fi
+    if [ -n "${kv}" ] && mk_kernel_image "${kv}" >/dev/null 2>&1 && [ -d "/lib/modules/${kv}" ]; then d_ok "multikernel kernel ${kv} installed ($(mk_kernel_image "${kv}"))"
+    else d_fail "multikernel kernel not installed (HOST_KERNEL_VERSION='${kv}')" "build it: sudo bash ./install  (step 3)"; fi
+    if [ -n "${kv}" ]; then
+        local o
+        for o in CONFIG_MULTIKERNEL=y CONFIG_KEXEC_FILE=y CONFIG_MKTTY=y; do
+            mk_kconfig_has "${kv}" "${o}" && d_ok "kernel config ${o}" || d_fail "kernel config lacks ${o%%=*}" "rebuild the kernel (installer step 3, 'Build')"
+        done
+        for o in CONFIG_SECURITY_LOCKDOWN_LSM=y CONFIG_MODULE_SIG_ALL=y; do
+            mk_kconfig_has "${kv}" "${o}" && d_ok "kernel config ${o}" || d_warn "kernel config lacks ${o%%=*}: the child cannot be hardened with this kernel"
+        done
+    fi
+    local k=""; k="$(mk_kerf_bin 2>/dev/null)" || true
+    if [ -n "${k}" ]; then
+        d_ok "kerf: ${k} ($("${k}" --version 2>/dev/null | head -1 || echo 'version unknown'))"
+        local help miss="" c; help="$("${k}" --help 2>&1 || true)"
+        for c in init create load start kill unload delete console; do grep -qw -- "${c}" <<< "${help}" || miss+="${c} "; done
+        if mk_kerf_requests_ring; then d_ok "kerf asks the kernel for the host-child message channel (console, clean stop)"
+        elif [ -f "${KERNEL_SRC:-/nonexistent}/Documentation/multikernel/overlays.rst" ] && ! grep -q 'ipi-buffer' "${KERNEL_SRC}/Documentation/multikernel/overlays.rst"; then d_ok "kerf predates the message-channel request, and so does this kernel"
+        else d_fail "kerf is older than this kernel: it never asks for the host-child message channel, so a child has no console and cannot be stopped cleanly" "sudo mkultra update-kerf"; fi
+        [ -z "${miss}" ] && d_ok "kerf offers every subcommand mkultra uses" || d_fail "this kerf lacks: ${miss}" "install a matching kerf: sudo bash ./install --reset (step 4), or ${MK_PREFIX}/venv/bin/pip install --upgrade kerf-multikernel"
+    else d_fail "kerf is not installed" "sudo bash ./install  (step 4)"; fi
+    if [ -f "${MK_BOOT_ENV}" ]; then d_ok "boot entries written (${DET_BOOTLOADER:-?})"; else d_fail "boot entries not written" "sudo mkultra boot-entries refresh"; fi
+    if [ "${MK_ROOT}" = "${MK_PREFIX}" ] || [ -d "${MK_PREFIX}/bin" ]; then
+        local cpath; cpath="$(env -i PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" sh -c 'command -v mkultra' 2>/dev/null || true)"
+        if [ -n "${cpath}" ] && [ -x "${cpath}" ] && env -i PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" mkultra version >/dev/null 2>&1; then
+            if [ $(( 8#$(stat -c %a "${MK_PREFIX}") & 8#005 )) -eq 5 ]; then d_ok "command 'mkultra' installed (${cpath})"
+            else d_warn "${MK_PREFIX} is not readable by ordinary users (mode $(stat -c %a "${MK_PREFIX}")): 'mkultra' only works with sudo. Fix: sudo chmod 755 ${MK_PREFIX}"; fi
+        else d_fail "the 'mkultra' command is not installed properly (${cpath:-not found in the standard path})" "sudo bash ./install  ->  'Change settings' (reinstalls the files and the command)"; fi
+    fi
+    mk_find_busybox >/dev/null 2>&1 && d_ok "busybox present (smoke test / child initramfs)" || d_fail "busybox missing" "install busybox-static (Kali/Debian) or busybox (Arch)"
+
+    mk_step "Running kernel"
+    if [ "${DET_RUNNING_IS_MK:-no}" = yes ] && grep -qw multikernel /proc/filesystems 2>/dev/null; then
+        onmk=yes; d_ok "running the multikernel kernel ($(uname -r))"
+        [ -z "${kv}" ] || [ "$(uname -r)" = "${kv}" ] || d_warn "running $(uname -r), but the boot entries and the child use ${kv}"
+    else
+        d_warn "not running the multikernel kernel ($(uname -r)) - the live checks below are skipped"
+        [ -n "${next}" ] || next="reboot and choose 'PROJ-MK-ULTRA - host only', then run: sudo mkultra doctor"
+    fi
+    if [ "${onmk}" = yes ]; then
+        if mountpoint -q "${MK_SYSFS}" 2>/dev/null || mount -t multikernel none "${MK_SYSFS}" 2>/dev/null; then d_ok "multikernel filesystem at ${MK_SYSFS}"
+        else d_fail "cannot mount the multikernel filesystem at ${MK_SYSFS}" "send: sudo mkultra report"; fi
+        [ -d "${MK_SYSFS}/instances" ] && d_ok "instances directory present (kerf's layout)" || d_fail "${MK_SYSFS}/instances is missing - this kernel's control interface differs from what mkultra expects" "send: sudo mkultra report"
+        if [ -c /dev/mktty ]; then d_ok "/dev/mktty present (child console)"
+        else d_warn "/dev/mktty is missing: the child can run but its console cannot be captured or attached (check: dmesg | grep -i mktty)"; fi
+        if [ -d "/sys/bus/pci/drivers/${MK_LEASE_DRIVER}" ]; then d_ok "device lease driver ${MK_LEASE_DRIVER} registered"
+        elif [ -n "$(mk_child_devices)" ]; then d_warn "driver ${MK_LEASE_DRIVER} is not registered: device handover may work differently on this kernel version"
+        else mk_info "device lease driver ${MK_LEASE_DRIVER} not registered (irrelevant without devices)"; fi
+        local want="${MOVABLECORE:-}" have; have="$(grep -oE '(^| )movablecore=[^ ]+' /proc/cmdline | sed 's/.*=//' || true)"
+        if [ "${want}" = "${have}" ]; then d_ok "movablecore=${have:-not used} matches the config"
+        else d_warn "booted with movablecore=${have:-none}, config says ${want:-none} (sudo mkultra boot-entries refresh, reboot)"; fi
+        if [ -n "${CHILD_MEMORY:-}" ] && [ ! -f "${MK_POOL_ENV}" ]; then
+            local zm="${DET_ZONE_MOVABLE_MIB:-0}" cm; cm="$(mk_size_mib "${CHILD_MEMORY}" 2>/dev/null || echo 0)"
+            if [ "${zm}" -ge "${cm}" ]; then d_ok "movable memory ${zm} MiB covers the child's ${CHILD_MEMORY}"
+            elif [ "${cm}" -le 8192 ]; then mk_info "movable zone ${zm} MiB < child ${CHILD_MEMORY}: small pools usually still work; if not: sudo mkultra pool probe"
+            else d_warn "movable zone is ${zm} MiB but the child wants ${CHILD_MEMORY}: the pool will probably fail (set MOVABLECORE, or: sudo mkultra pool probe)"; fi
+        fi
+        [ -f "${MK_POOL_ENV}" ] && mk_info "pool reserved this boot: $(cat "${MK_POOL_ENV}")"
+        local i; for i in $(mk_instances); do mk_info "instance ${i}: $(mk_instance_status "${i}")"; done
+    fi
+
+    mk_step "CPUs"
+    if [ -s "${MK_STATE}/cpu-map" ]; then d_ok "CPU map: $(wc -l < "${MK_STATE}/cpu-map") CPUs recorded"
+    else d_fail "no CPU map (${MK_STATE}/cpu-map)" "sudo mkultra detect   (before any pool is reserved)"; fi
+    if [ -n "${CHILD_CPUS:-}" ]; then
+        local phys; if phys="$(mk_cpus_physical "${CHILD_CPUS}" 2>/dev/null)" && [ -n "${phys}" ]; then
+            d_ok "child CPUs ${CHILD_CPUS} -> ids passed to kerf: ${phys}  (KERF_CPU_IDS=${KERF_CPU_IDS:-apic})"
+            [ "${onmk}" = yes ] && mk_info "compare with what kerf reports after a launch: sudo ${k:-kerf} show"
+        else d_fail "child CPUs '${CHILD_CPUS}' cannot be translated to physical ids" "sudo mkultra detect, or choose CPUs again in the installer (step 5)"; fi
+        case " $(mk_list_expand "${CHILD_CPUS}" 2>/dev/null) " in *" 0 "*) d_fail "CPU 0 is in CHILD_CPUS - it must stay with the host" "choose CPUs again in the installer (step 5)" ;; esac
+    else d_fail "CHILD_CPUS is not set" "sudo bash ./install  (step 5)"; fi
+    local scpus="${SMOKE_CPUS:-${REC_SMOKE_CPUS:-}}"
+    [ -n "${scpus}" ] && mk_info "smoke test: CPUs ${scpus} -> $(mk_cpus_physical "${scpus}" 2>/dev/null || echo '?'), ${SMOKE_MEMORY:-${REC_SMOKE_MEMORY:-2G}}"
+
+    mk_step "Child (${CHILD_ROOT_MODE})"
+    case "${CHILD_ROOT_MODE}" in
+        ram)
+            local img; img="${CHILD_INITRD_PATH:-$(mk_ramroot_path "${kv:-$(uname -r)}")}"
+            if [ -f "${img}" ]; then
+                d_ok "in-memory root image ${img} ($(( $(stat -c %s "${img}") / 1048576 )) MiB packed, ${CHILD_RAMROOT_MIB} MiB unpacked)"
+                local rneed=$(( ${CHILD_RAMROOT_MIB:-0} * 5 / 2 + 512 ))
+                [ "$(mk_size_mib "${CHILD_MEMORY:-0}" 2>/dev/null || echo 0)" -ge "${rneed}" ] && d_ok "child memory ${CHILD_MEMORY} is enough for it" || d_fail "child memory ${CHILD_MEMORY:-unset} is too small for the image" "sudo mkultra config set CHILD_MEMORY $(( (rneed + 1023) / 1024 ))G"
+            else d_fail "no in-memory root image for ${kv} (${img})" "sudo bash ${MK_ROOT}/pre-install/install-child-kernel.sh --ram"; fi ;;
+        disk)
+            if [ -n "${CHILD_ROOT_UUID:-}${CHILD_ROOT_PARTUUID:-}" ]; then d_ok "child root: UUID ${CHILD_ROOT_UUID:-?} (${CHILD_ROOT_FS})"; else d_fail "no child root recorded" "sudo bash ./install  (child disk step)"; fi
+            if [ -e "${CHILD_DISK:-/nonexistent}" ]; then d_ok "child disk present: ${CHILD_DISK}"
+            elif _mk_devmap_get "${CHILD_DISK:-}" >/dev/null 2>&1; then d_ok "child disk is held by the pool"
+            else d_fail "child disk not present: ${CHILD_DISK:-unset}" "plug it in (same port as at install)"; fi
+            [ -f "$(mk_child_initrd_path "${kv:-none}")" ] && d_ok "child initramfs built" || mk_info "child initramfs is built at the first launch" ;;
+        initramfs) d_ok "busybox-only child (no OS, no disk)" ;;
+        *) d_fail "unknown CHILD_ROOT_MODE '${CHILD_ROOT_MODE}'" "use disk, ram or initramfs" ;;
+    esac
+    local devs=""
+    if devs="$(mk_devices_resolve "$(mk_child_devices)" 2>&1)"; then
+        if [ -z "${devs}" ]; then d_ok "no devices are handed to the child"
+        else
+            mk_info "devices for the child: ${devs}"
+            if [ -z "$(ls /sys/kernel/iommu_groups 2>/dev/null)" ]; then d_fail "the IOMMU is not active, so the launch will refuse these devices" "enable VT-d / AMD-Vi in the firmware and boot a PROJ-MK-ULTRA entry"
+            elif mk_device_preflight "${devs}"; then d_ok "device checks passed"
+            else d_fail "a device check failed (see above)" "fix the device selection: sudo bash ./install  ('Change settings', step 6/7)"; fi
+            # an NVIDIA GPU is only useful to the child with NVIDIA's driver in the child image
+            local nd nvgpu=""
+            for nd in ${devs}; do
+                [ "$(cat "/sys/bus/pci/devices/${nd}/vendor" 2>/dev/null)" = 0x10de ] && [[ "$(cat "/sys/bus/pci/devices/${nd}/class" 2>/dev/null)" == 0x03* ]] && nvgpu="${nd}"
+            done
+            if [ -n "${nvgpu}" ] && [ "${CHILD_ROOT_MODE:-}" != initramfs ]; then
+                if [ -n "${CHILD_NVIDIA_BUILT:-}" ]; then d_ok "the child image carries NVIDIA's open driver ${CHILD_NVIDIA_BUILT} for ${nvgpu}"
+                else d_warn "NVIDIA GPU ${nvgpu} goes to the child, but the child image has no NVIDIA driver: it will be visible there, not usable for compute. Rebuild the child system: sudo bash ./install  ('Change settings', step 8)"; fi
+            fi
+        fi
+    else d_fail "devices do not resolve: ${devs}" "check the child disk is plugged in, or re-run the installer's device step"; fi
+
+    mk_step "Protection"
+    if [ "${CHILD_LOCKDOWN}" = none ] || [ "${AUTO_DESTROY_ON_DETECTION}" != true ]; then d_warn "TEST profile (child lockdown: ${CHILD_LOCKDOWN}, automatic stop: ${AUTO_DESTROY_ON_DETECTION}) - fine for bring-up; afterwards: sudo mkultra profile hardened"
+    else d_ok "hardened profile (lockdown=${CHILD_LOCKDOWN}, automatic stop on violation)"; fi
+    local t b; read -r t b <<< "$(. "${MK_ROOT}/scripts/lib-hardware.sh"; assess_host_taint)"
+    case "${t}" in
+        clean|exception) d_ok "host kernel taint: ${t}" ;;
+        violation) d_warn "host kernel is tainted by a foreign module (bits ${b}): with the hardened profile the watcher stops the child at once (sudo mkultra audit shows the module)" ;;
+        *) d_warn "host kernel taint bits ${b} (not a module violation)" ;;
+    esac
+    if [ -f "${MK_RUN}/pool-degraded" ] || mk_dmesg_has "${MK_RE_POOL_LEAK}"; then
+        d_fail "this boot, a child's CPUs did not stop cleanly and the kernel kept its memory out of the pool " "reboot the host (choose 'PROJ-MK-ULTRA - host only') before the next launch (and note: a child that will not stop usually never booted - see its console log)"
+    fi
+    [ -f "${MK_STATE}/autolaunch.failures" ] && d_warn "automatic launch is paused after failures: sudo mkultra autolaunch --reset"
+
+    echo
+    echo "  ${nok} ok, ${nwarn} warning(s), ${nfail} failed"
+    if [ -z "${next}" ]; then
+        if [ "${onmk}" != yes ]; then next="reboot and choose 'PROJ-MK-ULTRA - host only'"
+        elif [ -z "$(mk_config_get SMOKE_TEST_PASSED 2>/dev/null)" ]; then next="sudo mkultra smoke-test"
+        elif [ -z "$(mk_instances)" ]; then next="sudo mkultra launch --console      (Ctrl+] then . leaves the console; the child keeps running)"
+        else next="a child is running: sudo mkultra console | sudo bash ${MK_ROOT}/scripts/first-spawn-validate.sh"; fi
+    fi
+    echo "  Next: ${next}"
+    [ "${nfail}" = 0 ]
+}
+
+# ---------------------------------------------------------------- config ---
+cmd_config() {
+    case "${1:-show}" in
+        path) echo "${MK_CONF}" ;;
+        show) [ -r "${MK_CONF}" ] || mk_die "${MK_CONF} not found - run: sudo bash ./install"; cat "${MK_CONF}" ;;
+        get)  mk_config_get "${2:?key}" ;;
+        set)  mk_require_root; mk_config_set "${2:?key}" "${3-}"; mk_ok "${2}=${3-}"
+              case "$2" in MOVABLECORE|HOST_*|BOOT_*|MODULE_SIGNING_ENFORCE) mk_info "run 'sudo mkultra boot-entries refresh' to apply" ;; esac ;;
+        edit) mk_require_root; "${EDITOR:-vi}" "${MK_CONF}"
+              # the file is sourced as root: make sure it still parses
+              bash -n "${MK_CONF}" 2>/dev/null || mk_warn "${MK_CONF} now has a syntax error - fix it before the next boot (bash -n ${MK_CONF})" ;;
+        *) echo "usage: mkultra config show|get KEY|set KEY VALUE|edit|path"; return 1 ;;
+    esac
+}
+
+cmd_help() { awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "${SELF}"; }
+
+case "${cmd}" in
+    detect)
+        if [ "$(id -u)" -ne 0 ]; then MK_STATE="$(mktemp -d)"; MK_POOL_ENV=/dev/null; trap 'rm -rf "${MK_STATE}"' EXIT; fi
+        mk_detect_all
+        [ "${1:-}" = "--quiet" ] || mk_detect_report ;;
+    status)        cmd_status ;;
+    doctor)        cmd_doctor ;;
+    update-kerf)
+        # reinstall kerf to match the installed kernel (no kernel rebuild, no reboot)
+        mk_require_root; need_conf
+        MK_INSTALL_ONLY=kerf bash "${MK_ROOT}/install" --yes || mk_die "kerf could not be updated - see the messages above"
+        mk_load_config
+        if mk_kerf_requests_ring; then mk_ok "kerf ${KERF_VERSION:-} asks the kernel for the host-child message channel"
+        else mk_warn "this kerf still does not ask for the message channel - is the machine online? (${MK_PREFIX}/kerf-src should be a current checkout of kerf)"; fi
+        mk_info "next: sudo mkultra smoke-test   (reboot first if an earlier child did not stop cleanly: sudo mkultra doctor says so)" ;;
+    profile)       cmd_profile "$@" ;;
+    smoke-test|smoke) cmd_smoke "$@" ;;
+    launch)
+        mk_require_root; need_conf; mk_load_config
+        profile=agent; console=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --console) console=console ;;
+                smoke|agent) profile="$1" ;;
+                # this launch only; the saved device list stays as it is
+                --no-devices) export MK_LAUNCH_DEVICES="" ;;
+                --devices) [ $# -ge 2 ] || mk_die "--devices needs a quoted list of PCI addresses, e.g. --devices \"0000:01:00.0 0000:01:00.1\""
+                           export MK_LAUNCH_DEVICES="$2"; shift ;;
+                *) mk_die "unknown argument '$1' (usage: mkultra launch [agent|smoke] [--console] [--no-devices | --devices \"PCI ...\"])" ;;
+            esac
+            shift
+        done
+        if [ -n "${MK_LAUNCH_DEVICES+x}" ]; then
+            [ "${CHILD_ROOT_MODE:-disk}" = disk ] && [ -n "${CHILD_DISK:-}" ] && mk_info "the child's own disk (${CHILD_DISK}) is still handed over: it boots from it"
+            mk_info "devices for this launch only: ${MK_LAUNCH_DEVICES:-none}  (saved setting: ${CHILD_DEVICES:-none})"
+        fi
+        mk_launch "${profile}" "${console}" || exit 1
+        [ "${profile}" = agent ] && [ "${WATCHER_ENABLE}" = true ] && systemctl start mkultra-watch.service 2>/dev/null
+        exit 0 ;;
+    child-passwd)
+        mk_require_root; need_conf; mk_load_config
+        . "${MK_ROOT}/prevention/child-root.sh"
+        mk_have openssl || mk_die "openssl is needed to hash the password"
+        read -r -s -p "  new password for root and agent: " p1; echo
+        read -r -s -p "  again: " p2; echo
+        [ -n "${p1}" ] && [ "${p1}" = "${p2}" ] || mk_die "empty or mismatched"
+        R=$(mk_child_root_mount rw) || exit 1
+        trap 'mk_child_root_umount "${R}"' EXIT
+        # NOT 'chpasswd -R': that chroots into the child's filesystem and
+        # loads ITS libraries/PAM modules as host root (mk_child_set_password
+        # hashes on the host and edits the shadow file as plain data).
+        printf '%s' "${p1}" | mk_child_set_password "${R}" || { unset p1 p2; mk_die "could not update the child's passwords"; }
+        unset p1 p2
+        mk_ok "child passwords updated" ;;
+    autolaunch)
+        if [ "${1:-}" = "--reset" ]; then mk_require_root; rm -f "${MK_STATE}/autolaunch.failures" /run/motd.d/mkultra; mk_ok "autolaunch failure counter reset"; exit 0; fi
+        cmd_autolaunch "$@" ;;
+    stop)
+        mk_require_root; mk_load_config
+        rel=""; target=""
+        for a in "$@"; do case "${a}" in --release) rel=release ;; --all) target="" ;; --quiet) ;; *) target="${a}" ;; esac; done
+        if [ -n "${target}" ]; then
+            mk_name_ok "${target}" || mk_die "invalid instance name '${target}'"
+            mk_mount_sysfs; rc=0
+            mk_instance_stop "${target}" || rc=1
+            [ "$(cat "${MK_RUN}/active-instance" 2>/dev/null)" = "${target}" ] && rm -f "${MK_RUN}/active-instance"
+            if [ -n "${rel}" ]; then mk_pool_release || rc=1; fi
+            exit "${rc}"
+        else mk_stop_all "${rel}"; fi ;;
+    console)       cmd_console "$@" ;;
+    pool)          cmd_pool "$@" ;;
+    boot-entries)
+        mk_require_root; mk_load_config
+        case "${1:-preview}" in
+            refresh) mk_detect_all; mk_boot_entries_write || exit 1 ;;
+            remove)  mk_boot_entries_remove ;;
+            preview) mk_detect_all; mk_boot_preview ;;
+            *) echo "usage: mkultra boot-entries refresh|preview|remove"; exit 1 ;;
+        esac ;;
+    audit)         mk_require_root; exec "${MK_ROOT}/scripts/security-audit.sh" "$@" ;;
+    rebaseline)    mk_require_root; exec "${MK_ROOT}/detection/monitor-boot-integrity.sh" --baseline --reason manual ;;
+    post-update)   cmd_post_update "$@" ;;
+    report)        cmd_report ;;
+    config)        cmd_config "$@" ;;
+    uninstall)     mk_require_root; exec "${MK_ROOT}/scripts/complete-uninstall.sh" "$@" ;;
+    version|--version) echo "mkultra ${MK_VERSION}" ;;
+    help|-h|--help) cmd_help ;;
+    *) mk_err "unknown command: ${cmd}"; cmd_help; exit 1 ;;
+esac

@@ -1,5 +1,8 @@
 # Build Customization Guide
 
+> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build (`etc/reference-build.conf`); on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
+
+
 ## Hardware Specs and Safe Deviations for PROJ-MK-ULTRA
 
 **Version:** 1.0.0
@@ -83,7 +86,7 @@ Each design choice below explains what was chosen, why it was chosen, how it aff
 
 **How it affects scripts:** `partition-disk.sh` and `install-child-kernel.sh` check `TARGET_DISK` first. If set, they use it. If empty, they fall back to interactive selection, listing all non-root disks and letting the user pick. `auto-destroy.sh` uses `CHILD_DATA_DEVICE` with a fallback to `/dev/sdb3`.
 
-**What you can change:** Set these keys in `etc/proj-mk-ultra.conf` before running scripts to skip interactive prompts. Use `lsblk` to identify your disks. Never set `TARGET_DISK` to your host disk.
+**What you can change:** Set these keys in `/etc/mkultra/mkultra.conf` before running scripts to skip interactive prompts. Use `lsblk` to identify your disks. Never set `TARGET_DISK` to your host disk.
 
 ### 2e. Multikernel Kernel at /opt/multikernel/linux
 
@@ -200,11 +203,11 @@ Every path the project uses, and the reason for that location.
 | `/opt/suspicious/` | SUSPICIOUS Framework scripts and data | FHS 3.0 specifies `/opt/` for add-on application software. Keeps framework files separate from system files. |
 | `/opt/suspicious/forensic/` | Forensic evidence tarballs | `auto-destroy.sh` creates timestamped evidence archives here. Separated from scripts to prevent accidental deletion. |
 | `/opt/suspicious/updates/` | Update staging area | `setup-updates.sh` uses this for downloaded packages and update state. |
-| `/etc/proj-mk-ultra.conf` | Centralized configuration | `/etc/` is the standard location for system-wide configuration. All scripts source this single file. |
+| `//etc/mkultra/mkultra.conf` | Centralized configuration | `/etc/` is the standard location for system-wide configuration. All scripts source this single file. |
 | `/sys/fs/multikernel/` | Multikernel sysfs interface | Kernel-managed virtual filesystem. Created by the multikernel module, not by userspace. Instance directories appear under `instances/`. |
 | `/var/log/proj-mk-ultra/` | Setup and update logs | `2_setup.sh` creates timestamped logs here. Standard `/var/log/` convention. |
 | `/var/log/suspicious-*.log` | Runtime service logs | Individual services (auto-destroy, sync, updates) each write their own log file. Uses `logger` for syslog integration too. |
-| `/var/lib/proj-mk-ultra/` | Setup state files | `2_setup.sh` stores detection results here. `/var/lib/` is the FHS location for persistent application state. |
+| `/var/lib/mkultra/` | Setup state files | `2_setup.sh` stores detection results here. `/var/lib/` is the FHS location for persistent application state. |
 | `/var/backups/proj-mk-ultra/` | Configuration backups | `2_setup.sh` creates this during initialization. Separate from `/var/lib/` to distinguish backups from state. |
 | `/var/backup/multikernel-kernels/` | Kernel image backups | `multi-kernel-update.sh` archives previous kernel images before updates. |
 | `/mnt/child-root/` | Temporary mount point for child root | Used during installation and sync operations. Not a persistent mount. Scripts mount, do work, unmount. |
@@ -214,7 +217,7 @@ Every path the project uses, and the reason for that location.
 
 ## 4. Configurable Deviations (Safe to Change)
 
-Every key in `etc/proj-mk-ultra.conf`, what it controls, and what happens if you get it wrong.
+Every key in `/etc/mkultra/mkultra.conf`, what it controls, and what happens if you get it wrong.
 
 Config keys use `UPPER_SNAKE_CASE` names directly in the file - the config is sourced as bash by every script, so keys MUST be valid bash variable names (no hyphens).
 
@@ -249,7 +252,7 @@ Add to the multikernel entry's `options` line in `/boot/loader/entries/`, reboot
 
 ```bash
 grep -A8 'zone.*Movable' /proc/zoneinfo | grep present    # reservation acknowledged by the zone split
-sudo ./scripts/probe-pool-ceiling.sh   # the pool ceiling is machine-dependent
+sudo mkultra pool probe   # the pool ceiling is machine-dependent
 free -g                   # host sees ~45GB available after the baseline
 ```
 
@@ -605,7 +608,7 @@ Every customization follows the same triad — **key → file → verification**
 
 | You want to change | Edit | Verify after |
 |--------------------|------|--------------|
-| Child RAM reservation | `CHILD_MEMORY_SIZE` in `etc/proj-mk-ultra.conf` + matching `movablecore=` boot param + baseline | `grep -A8 'zone.*Movable' /proc/zoneinfo \| grep present` + `sudo dmesg \| grep 'Multikernel pool: added'` + `free -g` |
+| Child RAM reservation | `CHILD_MEMORY_SIZE` in `/etc/mkultra/mkultra.conf` + matching `movablecore=` boot param + baseline | `grep -A8 'zone.*Movable' /proc/zoneinfo \| grep present` + `sudo dmesg \| grep 'Multikernel pool: added'` + `free -g` |
 | Target disk | `TARGET_DISK` (bare name, e.g. `sdb`) | `lsblk` — device exists, is NOT your root disk |
 | CPUs the child owns | `CHILD_CPU_MASK` (hex; host keeps 0-3 by default) | `nproc` + popcount of mask; DT `cpu-mask` in spawn output |
 | Display handoff | `PASSTHROUGH_PCI_DEVICES` += your GPU slot (`lspci -nn`) | spawn output shows "Released <driver> from <slot>" |

@@ -1,0 +1,18 @@
+[Unit]
+Description=PROJ-MK-ULTRA resident watcher (host taint, boot integrity, instance state)
+After=local-fs.target mkultra-launch.service
+ConditionPathExists=/etc/mkultra/mkultra.conf
+
+[Service]
+Type=simple
+ExecStart=@PREFIX@/detection/resident-watch.sh
+Restart=on-failure
+RestartSec=5
+# Small on purpose - it only polls. The response to a violation is started
+# as its own transient unit (mkultra-response-*), outside these limits.
+CPUQuota=10%
+MemoryMax=256M
+IOWeight=10
+
+[Install]
+WantedBy=multi-user.target

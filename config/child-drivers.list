@@ -1,0 +1,43 @@
+# Options the CHILD needs to reach its own disk, whatever the host uses.
+# build-multikernel.sh enables each one (as a module; NAME=y = built in) ONLY if the base config
+# leaves it off. Needed because '--base running-local' keeps only drivers
+# loaded on the host right now, and the recommended child filesystem is
+# deliberately different from the host's ("leapfrog").
+EXT4_FS
+BTRFS_FS
+XFS_FS
+F2FS_FS
+VFAT_FS
+NLS_CODEPAGE_437
+NLS_ISO8859_1
+NLS_UTF8
+BLK_DEV_SD
+BLK_DEV_NVME
+ATA
+SATA_AHCI
+USB_XHCI_HCD
+USB_XHCI_PCI
+USB_XHCI_PLAT_HCD
+USB_EHCI_HCD
+USB_OHCI_HCD
+USB_UHCI_HCD
+USB_STORAGE
+USB_UAS
+MMC
+MMC_BLOCK
+MMC_SDHCI
+MMC_SDHCI_PCI
+MISC_RTSX_PCI
+MMC_REALTEK_PCI
+MISC_RTSX_USB
+MMC_REALTEK_USB
+CRYPTO_CRC32C
+CRYPTO_XXHASH
+CRYPTO_BLAKE2B
+CRYPTO_SHA256
+NF_TABLES
+# nftables "table inet" (the child's drop-all firewall). These three cannot
+# be modules: NAME=y builds them in.
+NF_TABLES_INET=y
+NF_TABLES_IPV4=y
+NF_TABLES_IPV6=y

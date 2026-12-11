@@ -1,0 +1,925 @@
+#!/usr/bin/env bash
+# lib/backend.sh - multikernel instance lifecycle, driven through kerf
+#
+# Why kerf: the multikernel tree boots a spawn kernel via kexec_file_load
+# into an instance created from the resource pool. The upstream userspace
+# (kerf, https://github.com/multikernel/kerf) does exactly that:
+#     kerf init   --cpus --memory [--devices]   resource pool (host -> pool)
+#     kerf create NAME --cpus --memory           instance from the pool
+#     kerf load   NAME --kernel --initrd --cmdline   kexec_file_load
+#     kerf start  NAME [--console]               boot it
+#     kerf kill [--force] / unload / delete      tear down
+#     kerf init --cpus=none --memory=none        return everything to host
+# The v1 scripts skipped `load` and guessed control-file words instead; that
+# is why no child ever booted. Everything below goes through mk_kerf.
+
+[ -n "${MK_BACKEND_LOADED:-}" ] && return 0
+MK_BACKEND_LOADED=1
+
+MK_KERF_LOG="${MK_LOG_DIR}/kerf.log"
+MK_POOL_ENV="${MK_RUN}/pool.env"
+
+# ------------------------------------------------------------------ kerf ---
+mk_kerf_bin() {
+    local k
+    for k in "${DET_KERF:-}" "$(command -v kerf 2>/dev/null)" /usr/local/bin/kerf /root/.local/bin/kerf "${MK_PREFIX}/venv/bin/kerf"; do
+        [ -n "${k}" ] && [ -x "${k}" ] && { echo "${k}"; return 0; }
+    done
+    return 1
+}
+
+# mk_kerf ARGS... - run kerf, tee output to the kerf log, keep it for errors
+MK_KERF_LAST_OUT=""
+mk_kerf() {
+    local k rc
+    k=$(mk_kerf_bin) || mk_die "kerf is not installed - run 'sudo ./install' (or: pip install kerf-multikernel)"
+    mkdir -p "${MK_LOG_DIR}"
+    echo "[$(date '+%F %T')] kerf $*" >> "${MK_KERF_LOG}"
+    if [ "${MK_DRY_RUN:-0}" = "1" ]; then echo "  [dry-run] kerf $*"; return 0; fi
+    MK_KERF_LAST_OUT=$("${k}" "$@" 2>&1); rc=$?
+    [ -n "${MK_KERF_LAST_OUT}" ] && echo "${MK_KERF_LAST_OUT}" >> "${MK_KERF_LOG}"
+    echo "  rc=${rc}" >> "${MK_KERF_LOG}"
+    [ "${MK_VERBOSE:-0}" = "1" ] && [ -n "${MK_KERF_LAST_OUT}" ] && echo "${MK_KERF_LAST_OUT}" | sed 's/^/    kerf: /'
+    return ${rc}
+}
+
+# Print the last kerf output and recent kernel messages after a failure
+mk_kerf_explain() {
+    mk_err "$1"
+    [ -n "${MK_KERF_LAST_OUT}" ] && echo "${MK_KERF_LAST_OUT}" | tail -15 | sed 's/^/      kerf: /' >&2
+    dmesg 2>/dev/null | grep -iE 'multikernel|kexec|mk_|baseline|pool|overlay' | tail -8 | sed 's/^/      dmesg: /' >&2
+    mk_log ERROR "$1 :: ${MK_KERF_LAST_OUT//$'\n'/ | }"
+}
+
+# ------------------------------------------------------------- sysfs/fs ---
+mk_mount_sysfs() {
+    mountpoint -q "${MK_SYSFS}" 2>/dev/null && return 0
+    mkdir -p "${MK_SYSFS}" 2>/dev/null || true
+    mk_run mount -t multikernel none "${MK_SYSFS}" 2>/dev/null || \
+        mk_die "cannot mount the multikernel filesystem - is this the multikernel kernel? (uname -r: $(uname -r))"
+}
+
+mk_instance_exists() { [ -d "${MK_SYSFS}/instances/$1" ]; }
+# always lower-case, one word (the kernel prints e.g. "active")
+mk_instance_status() {
+    local st
+    st=$(cat "${MK_SYSFS}/instances/$1/status" 2>/dev/null) || { echo absent; return 0; }
+    st="${st,,}"; st="${st%%[[:space:]]*}"
+    echo "${st:-absent}"
+}
+mk_name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ ]]; }
+mk_instance_id() { cat "${MK_SYSFS}/instances/$1/id" 2>/dev/null; }
+mk_instances() { local d; for d in "${MK_SYSFS}"/instances/*; do [ -d "${d}" ] && basename "${d}"; done; }
+
+# --------------------------------------------------------------- CPU ids ---
+# kerf --cpus takes physical CPU ids (x86: APIC ids, see upstream docs).
+# Translate a logical list using the cpu-map captured by the scanner BEFORE
+# any CPU was parked (parked CPUs vanish from /proc/cpuinfo).
+# KERF_CPU_IDS=logical passes logical numbers through unchanged.
+mk_cpus_physical() {
+    local list="$1" out="" c a map="${MK_STATE}/cpu-map"
+    if [ "${KERF_CPU_IDS:-apic}" = "logical" ]; then mk_list_compress "$(mk_list_expand "${list}")"; return 0; fi
+    for c in $(mk_list_expand "${list}") ; do
+        a=""
+        [ -s "${map}" ] && a=$(awk -v c="${c}" '$1==c{print $2; exit}' "${map}")
+        [ -z "${a}" ] && a=$(awk -v c="${c}" '/^processor/{p=$3} /^apicid/{ if (p==c) {print $3; exit} }' /proc/cpuinfo)
+        [ -n "${a}" ] || { mk_err "no physical id known for logical CPU ${c} (run 'mkultra detect' before the pool is applied)"; return 1; }
+        out+="${a} "
+    done
+    mk_list_compress "${out}"
+}
+
+# --------------------------------------------------------------- devices ---
+# CHILD_DEVICES entries: PCI addresses, /dev paths or kernel names
+# (nvme1n1, enp9s0). They are resolved at launch time into PCI addresses.
+# kerf identifies a pool device by PCI address only ("host names such as
+# nvme0n1 are probe-order artifacts"); a disk name means its nearest PCI
+# ancestor - the NVMe controller, or the USB/SATA controller a disk hangs
+# off. Resolving here makes that explicit, stable across sdX renames, and
+# lets the safety checks see exactly what leaves the host.
+#
+# A disk that the pool already holds is gone from the host (its controller
+# is bound to the lease driver, so /dev/disk/by-id/... no longer exists).
+# The path -> PCI mapping is therefore remembered when it resolves, and
+# reused ONLY while that PCI function is still held by the lease driver.
+MK_LEASE_DRIVER="mk_pciback"
+_mk_devmap() { echo "${MK_STATE}/device-pci.map"; }
+_mk_devmap_put() { # path pci
+    local f; f="$(_mk_devmap)"
+    [ "${MK_DRY_RUN:-0}" = 1 ] && return 0
+    mkdir -p "${MK_STATE}" 2>/dev/null || return 0
+    { grep -v "^$1 " "${f}" 2>/dev/null || true; echo "$1 $2"; } > "${f}.tmp" 2>/dev/null && mv -f "${f}.tmp" "${f}" 2>/dev/null || true
+}
+_mk_devmap_get() { # path -> pci, only if the lease driver holds it now
+    local pci drv
+    pci=$(awk -v p="$1" '$1==p{print $2; exit}' "$(_mk_devmap)" 2>/dev/null)
+    mk_is_pci "${pci}" || return 1
+    drv=$(basename "$(readlink -f "/sys/bus/pci/devices/${pci}/driver" 2>/dev/null)" 2>/dev/null)
+    [ "${drv}" = "${MK_LEASE_DRIVER}" ] || return 1
+    echo "${pci}"
+}
+
+# Everything the agent instance gets: CHILD_DEVICES plus, for a disk-rooted
+# child, the controller of its disk (kept out of CHILD_DEVICES so that
+# re-running the installer's device step can never drop it).
+mk_child_devices() {
+    local out="${CHILD_DEVICES:-}"
+    # one launch with a different device set (mkultra launch --no-devices /
+    # --devices "..."): the saved configuration is not changed
+    [ -n "${MK_LAUNCH_DEVICES+x}" ] && out="${MK_LAUNCH_DEVICES}"
+    if [ "${CHILD_ROOT_MODE:-disk}" = disk ] && [ -n "${CHILD_DISK:-}" ]; then
+        case " ${out} " in *" ${CHILD_DISK} "*) ;; *) out+=" ${CHILD_DISK}" ;; esac
+    fi
+    echo "${out# }"
+}
+
+mk_devices_resolve() {
+    local d n pk pci out="" i
+    for d in $1; do
+        case "${d}" in
+            /dev/*) # at boot the by-id links can lag behind this service
+                    for (( i=0; i<${MK_DEVICE_WAIT:-0}; i++ )); do [ -e "${d}" ] && break; sleep 1; done
+                    if [ ! -e "${d}" ]; then
+                        if pci="$(_mk_devmap_get "${d}")"; then out+="${pci} "; continue; fi
+                        mk_err "configured device ${d} is not present (is the child disk plugged in?)"; return 1
+                    fi
+                    n="$(basename "$(readlink -f "${d}")")"
+                    # a partition or disk -> its whole-disk name -> PCI function
+                    pk="$(lsblk -dno PKNAME "/dev/${n}" 2>/dev/null | head -1 || true)"; n="${pk:-${n}}"
+                    pci="$(mk_pci_of_dev "${n}" 2>/dev/null || true)"
+                    [ -n "${pci}" ] && _mk_devmap_put "${d}" "${pci}"
+                    out+="${pci:-${n}} " ;;
+            [0-9a-fA-F]*:*) out+="$(mk_pci_full "${d}" | tr 'A-F' 'a-f') " ;;
+            *) pci="$(mk_pci_of_dev "${d}" 2>/dev/null || true)"; out+="${pci:-${d}} " ;;
+        esac
+    done
+    # everything below is interpolated into commands: accept exact PCI
+    # addresses only
+    for d in ${out}; do
+        mk_is_pci "${d}" || { mk_err "device '${d}' did not resolve to a PCI address - refusing"; return 1; }
+    done
+    echo "${out}" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | tr '\n' ' ' | sed 's/ $//'
+    return 0
+}
+
+# What the scan says the host loses with a PCI function (keyboard,
+# boot-display, default-network, host-root-disk), from detect.env.
+mk_device_holds() { # pci -> comma list (empty when nothing or unknown)
+    grep -h "^$1|" <<< "${DET_GPUS:-}"$'\n'"${DET_NICS:-}"$'\n'"${DET_USB_CONTROLLERS:-}"$'\n'"${DET_STORAGE_CONTROLLERS:-}" 2>/dev/null | head -1 | cut -d'|' -f4
+}
+# A host needs one way in while the child runs: its network adapter (SSH)
+# or its own keyboard and screen. Handing over the network adapter together
+# with the keyboard or the display leaves none - the only way back is the
+# power button.
+mk_devices_lockout() { # "pci pci ..." -> prints the reason and returns 0 when the set locks the host out
+    local d h net="" local_io=""
+    for d in $1; do
+        h="$(mk_device_holds "${d}")"
+        [[ "${h}" == *default-network* ]] && net+="${d} "
+        [[ "${h}" == *keyboard* || "${h}" == *boot-display* ]] && local_io+="${d} "
+    done
+    [ -n "${net}" ] && [ -n "${local_io}" ] || return 1
+    echo "the host's network adapter (${net% }) AND its keyboard/display (${local_io% }) would all go to the child: no SSH, no keyboard, no screen"
+}
+# Devices the host cannot give away under any setting: anything that
+# carries a disk the host is using. Prints the remaining list on stdout and
+# what was dropped on stderr.
+mk_devices_sanitize() { # "dev dev ..."
+    local d rd keep="" hostdisks drop
+    hostdisks="$(mk_host_disks | tr '\n' ' ')"
+    for d in $1; do
+        drop=""
+        if mk_is_pci "${d}"; then
+            for rd in ${hostdisks}; do
+                if [ "$(mk_pci_of_dev "${rd}" 2>/dev/null)" = "${d}" ] || mk_pci_carries_disk "${d}" "${rd}"; then drop="${rd}"; break; fi
+            done
+        fi
+        if [ -n "${drop}" ]; then mk_warn "removed ${d} from the child's devices: it carries (or can only move together with) the host's own disk /dev/${drop}"
+        else keep+="${d} "; fi
+    done
+    echo "${keep% }"
+}
+
+mk_device_preflight() {
+    local devs="$1" d pci rd bad=0 peers hostdisks roots lock
+    if lock="$(mk_devices_lockout "${devs}")"; then
+        if [ "${ALLOW_HOST_LOCKOUT:-false}" = true ]; then mk_warn "${lock} (ALLOW_HOST_LOCKOUT=true)"
+        else mk_err "${lock}. Keep either the network adapter or the keyboard and display on the host: sudo bash ./install -> Change settings -> step 6"; bad=1; fi
+    fi
+    hostdisks="$(mk_host_disks | tr '\n' ' ')"; roots=" $(mk_root_disks | tr '\n' ' ') "
+    for d in ${devs}; do
+        pci="${d}"
+        mk_is_pci "${d}" || pci="$(mk_pci_of_dev "${d}" 2>/dev/null || echo "")"
+        # The controller goes as a whole: every disk on it leaves the host.
+        # So does everything behind a bridge or VMD controller, and every
+        # function that shares an IOMMU group with the disk's path.
+        for rd in ${hostdisks}; do
+            if [ "${d}" = "${rd}" ] || { [ -n "${pci}" ] && { [ "$(mk_pci_of_dev "${rd}" 2>/dev/null)" = "${pci}" ] || mk_pci_carries_disk "${pci}" "${rd}"; }; }; then
+                case "${roots}" in
+                    *" ${rd} "*) mk_err "device ${d} carries the HOST root disk (${rd}) - refusing" ;;
+                    *) mk_err "device ${d} carries /dev/${rd}, which the host has mounted (or swaps on) - unmount it or move it to another controller; refusing" ;;
+                esac
+                bad=1
+            fi
+        done
+        # Without an IOMMU nothing confines the device's DMA: whoever drives
+        # it can read and write ALL host memory (upstream: "a device
+        # without an IOMMU is left alone: its DMA is unrestricted").
+        if [ -n "${pci}" ] && [ ! -e "/sys/bus/pci/devices/${pci}/iommu_group" ]; then
+            if [ "${ALLOW_DEVICES_WITHOUT_IOMMU:-false}" = true ]; then
+                mk_warn "${d} has NO IOMMU protection - the child can reach all host memory through it (ALLOW_DEVICES_WITHOUT_IOMMU=true)"
+            else
+                mk_err "${d} is not behind an active IOMMU - handing it over would give the child access to all host memory. Enable VT-d / AMD-Vi in firmware and boot a PROJ-MK-ULTRA entry."; bad=1
+            fi
+        fi
+        if [ -n "${pci}" ] && [ "$(cut -c1-6 "/sys/bus/pci/devices/${pci}/class" 2>/dev/null)" = 0x0604 ]; then
+            mk_err "${d} is a PCI bridge - handing it over would take everything behind it; refusing"; bad=1
+        fi
+        if [ -n "${pci}" ] && [ -d "/sys/bus/pci/devices/${pci}" ]; then
+            # shellcheck disable=SC2010
+            peers=$(ls "/sys/bus/pci/devices/${pci}/iommu_group/devices" 2>/dev/null | grep -v "^${pci}\$" | tr '\n' ' ')
+            [ -n "${peers}" ] && mk_info "${d} shares its IOMMU group with: ${peers}"
+        fi
+    done
+    return ${bad}
+}
+
+# The multikernel core detaches a pooled device from its host driver
+# itself; kerf does no unbinding either. Manual unbinding is therefore OFF
+# by default (DEVICE_UNBIND_FIRST=true enables it for drivers that refuse
+# to let go). The pooled PCI functions are always recorded so that after a
+# release any left driverless can be re-probed on the host.
+mk_devices_release_host() {
+    local devs="$1" d drv rec="${MK_RUN}/released-devices"
+    mkdir -p "${MK_RUN}"
+    for d in ${devs}; do
+        mk_is_pci "${d}" || continue
+        drv=""
+        [ -e "/sys/bus/pci/devices/${d}/driver" ] && drv=$(basename "$(readlink -f "/sys/bus/pci/devices/${d}/driver")")
+        grep -q "^${d} " "${rec}" 2>/dev/null || echo "${d} ${drv:-none}" >> "${rec}"
+        if [ "${DEVICE_UNBIND_FIRST:-false}" = true ] && [ -n "${drv}" ]; then
+            mk_info "releasing ${d} from host driver ${drv}"
+            mk_run sh -c 'printf "%s" "$1" > "/sys/bus/pci/devices/$1/driver/unbind"' _ "${d}" || mk_warn "unbind ${d} failed"
+        fi
+    done
+}
+
+# After the pool is released: re-probe any pooled device left without a driver
+mk_devices_reclaim() {
+    local rec="${MK_RUN}/released-devices" pci drv
+    [ -f "${rec}" ] || return 0
+    while read -r pci drv; do
+        mk_is_pci "${pci}" || continue
+        [ -e "/sys/bus/pci/devices/${pci}" ] || { mk_warn "${pci} is not visible to the host (some GPUs need a reboot to come back)"; continue; }
+        # has a driver: either the host's again, or the pool's lease driver
+        # (still pooled) - nothing to do in both cases
+        [ -e "/sys/bus/pci/devices/${pci}/driver" ] && continue
+        [ "${drv}" = none ] && continue
+        mk_info "returning ${pci} to the host (${drv})"
+        mk_run sh -c 'printf "%s" "$1" > /sys/bus/pci/drivers_probe' _ "${pci}" 2>/dev/null || \
+            mk_warn "could not re-probe ${pci} - it may need a reboot (common for AMD GPUs)"
+    done < "${rec}"
+    # keep the record while a pool exists: its devices come back at release
+    [ -f "${MK_POOL_ENV}" ] || rm -f "${rec}"
+}
+
+# ------------------------------------------------------------------ pool ---
+mk_pool_current() { [ -f "${MK_POOL_ENV}" ] && cat "${MK_POOL_ENV}"; }
+
+# mk_pool_apply CPUS MEMORY DEVICES(resolved)
+# 'kerf init' is idempotent: it compares the request with the live pool and
+# applies only the difference. So an early CPU+memory reservation followed
+# by a launch that adds devices keeps its (hard to get) contiguous memory.
+mk_pool_apply() {
+    local cpus="$1" mem="$2" devs="${3:-}" phys want
+    mk_mount_sysfs
+    [ -n "${cpus}" ] || { mk_err "no CPUs given for the pool"; return 1; }
+    [ "$(mk_size_bytes "${mem}" 2>/dev/null || echo 0)" -ge 1048576 ] 2>/dev/null || { mk_err "invalid pool memory size '${mem}' (use e.g. 8G or 4096M)"; return 1; }
+    phys=$(mk_cpus_physical "${cpus}") || return 1
+    [ -n "${phys}" ] || { mk_err "CPU list '${cpus}' is empty or invalid"; return 1; }
+    want="POOL_CPUS=\"${cpus}\" POOL_PHYS=\"${phys}\" POOL_MEMORY=\"${mem}\" POOL_DEVICES=\"${devs}\""
+    if [ -f "${MK_POOL_ENV}" ] && [ "$(cat "${MK_POOL_ENV}")" = "${want}" ]; then
+        mk_ok "pool already holds CPUs ${cpus}, ${mem}${devs:+, devices ${devs}}"
+        return 0
+    fi
+    if [ -n "${devs}" ]; then mk_device_preflight "${devs}" || return 1; mk_devices_release_host "${devs}"; fi
+    # The pool keeps a little of its memory for itself (CPU park area,
+    # bookkeeping), so an instance can never get all of it: a 4G pool
+    # refuses a 4G instance. MEMORY is what instances may use; the pool is
+    # reserved that much larger.
+    local hr="${POOL_HEADROOM_MB:-128}"; [[ "${hr}" =~ ^[0-9]+$ ]] || hr=128
+    local poolmem="$(( $(mk_size_mib "${mem}") + hr ))M"
+    local args=(init "--cpus=${phys}" "--memory=$(mk_size_kerf "${poolmem}")" "--devices=$( [ -n "${devs}" ] && echo ${devs} | tr ' ' ',' || echo none)")
+    mk_info "pool: kerf ${args[*]}"
+    if ! mk_kerf "${args[@]}"; then
+        mk_kerf_explain "kerf init failed (pool CPUs ${cpus} -> physical ${phys}, memory ${mem}${devs:+, devices ${devs}})"
+        # nothing was pooled by this call: re-probe anything it left
+        # driverless (devices the pool does hold keep the lease driver and
+        # are skipped by the reclaim)
+        mk_devices_reclaim
+        return 1
+    fi
+    mkdir -p "${MK_RUN}"; echo "${want}" > "${MK_POOL_ENV}"
+    rm -f "${MK_RUN}/pool-degraded"
+    mk_ok "pool ready: CPUs ${cpus} (physical ${phys}), ${mem} for instances (+${hr}M pool overhead)${devs:+, devices ${devs}}"
+}
+
+# Does the pool recorded for this boot already contain these CPUs and at
+# least this much memory?
+mk_pool_covers() { # CPUS MEMORY
+    local POOL_CPUS="" POOL_PHYS="" POOL_MEMORY="" POOL_DEVICES="" c have
+    [ -f "${MK_POOL_ENV}" ] || return 1
+    # shellcheck disable=SC1090
+    . "${MK_POOL_ENV}" 2>/dev/null || return 1
+    have=" $(mk_list_expand "${POOL_CPUS}") "
+    [ -n "$1" ] || return 1
+    for c in $(mk_list_expand "$1"); do case "${have}" in *" ${c} "*) ;; *) return 1 ;; esac; done
+    [ "$(mk_size_bytes "$2" 2>/dev/null || echo 0)" -gt 0 ] && [ "$(mk_size_bytes "${POOL_MEMORY}" 2>/dev/null || echo 0)" -ge "$(mk_size_bytes "$2")" ]
+}
+
+mk_pool_release() {
+    mk_mount_sysfs
+    mk_info "returning pooled CPUs, memory and devices to the host"
+    mk_kerf init --cpus=none --memory=none --devices=none || {
+        mk_kerf_explain "kerf could not release the pool"; return 1; }
+    rm -f "${MK_POOL_ENV}"
+    mk_devices_reclaim
+    mk_ok "pool released"
+}
+
+# ------------------------------------------------------------- instances ---
+# Instance states (kernel mk_instance_state): empty, ready, loaded, active, failed
+mk_instance_create() { # NAME CPUS MEMORY [DEVICES]
+    local name="$1" cpus="$2" mem="$3" devs="${4:-}" phys
+    if mk_instance_exists "${name}"; then mk_ok "instance ${name} exists ($(mk_instance_status "${name}"))"; return 0; fi
+    phys=$(mk_cpus_physical "${cpus}") || return 1
+    local args=(create "${name}" "--cpus=${phys}" "--memory=$(mk_size_kerf "${mem}")")
+    [ -n "${devs}" ] && args+=("--devices=$(echo ${devs} | tr ' ' ',')")
+    mk_kerf "${args[@]}" || { mk_kerf_explain "kerf create ${name} failed"; return 1; }
+    if ! mk_instance_has_ring "${name}"; then
+        mk_err "instance ${name} was created WITHOUT a message channel to the host: this kernel gives one only when the tool asks for it, and the installed kerf is older than that change."
+        mk_err "Without it the child has no console, cannot be stopped cleanly and cannot use devices. Fix (no rebuild, no reboot):  sudo mkultra update-kerf"
+        mk_kerf delete "${name}" >/dev/null 2>&1 || true
+        return 1
+    fi
+    mk_ok "instance ${name} created (CPUs ${cpus}, ${mem}${devs:+, devices ${devs}})"
+}
+
+# Upstream kernels from 2026-11-24 on give an instance its message ring to
+# the host (console, graceful stop, device lending all ride on it) only when
+# instance-create asks for one with a multikernel,ipi-buffer property in
+# /chosen, and they show that request in the instance's device tree. A kerf
+# older than the change never asks. Older kernels have no /chosen node in
+# the instance tree at all and always allocate the ring.
+mk_instance_has_ring() { # NAME -> 1 only when the kernel shows the instance has no ring
+    local dt="${MK_SYSFS}/instances/$1/device_tree"
+    [ -r "${dt}" ] || return 0
+    grep -aq 'chosen' "${dt}" 2>/dev/null || return 0
+    grep -aq 'multikernel,ipi-buffer' "${dt}" 2>/dev/null
+}
+mk_kerf_requests_ring() { # does the installed kerf know to ask for the ring?
+    local f
+    f="$(find "${MK_PREFIX}/venv" -path '*/kerf/dtc/overlay.py' 2>/dev/null | head -1)"
+    [ -n "${f}" ] || return 0             # cannot tell
+    grep -q 'multikernel,ipi-buffer' "${f}"
+}
+
+mk_instance_load() { # NAME KERNEL INITRD CMDLINE
+    local name="$1" kernel="$2" initrd="$3" cmdline="$4"
+    [ -f "${kernel}" ] || { mk_err "kernel image not found: ${kernel}"; return 1; }
+    [ -z "${initrd}" ] || [ -f "${initrd}" ] || { mk_err "initrd not found: ${initrd}"; return 1; }
+    local opt=("--kernel=${kernel}")
+    [ -n "${initrd}" ] && opt+=("--initrd=${initrd}")
+    opt+=("--cmdline=${cmdline}")
+    mk_info "load: kernel=${kernel} initrd=${initrd:-none}"
+    mk_info "      cmdline: ${cmdline}"
+    if mk_kerf load "${name}" "${opt[@]}"; then mk_ok "kernel loaded into ${name}"; return 0; fi
+    mk_kerf_explain "kerf load failed for ${name}"
+    grep -qiE 'signature|keyring|lockdown|EKEYREJECTED|Key was rejected|Required key' <<< "${MK_KERF_LAST_OUT}" && \
+        mk_info "the kernel image was rejected as unsigned: turn Secure Boot off, or sign it (kerf sign) with an enrolled key"
+    return 1
+}
+
+mk_instance_start() { # NAME [console]
+    local name="$1" console="${2:-}" st i
+    if [ "${console}" = console ] && mk_is_tty; then
+        local k rc; k=$(mk_kerf_bin) || return 1
+        if "${k}" start --help 2>&1 | grep -qw -- '--console'; then
+            mk_info "starting ${name} with console attached (detach: Ctrl+] then .)"
+            mkdir -p "${MK_LOG_DIR}"
+            echo "[$(date '+%F %T')] kerf start --console ${name}" >> "${MK_KERF_LOG}"
+            "${k}" start --console "${name}"; rc=$?
+            # back from the console (detached, or the start failed)
+            st=$(mk_instance_status "${name}")
+            if [ "${st}" = active ]; then mk_console_capture "${name}"; mk_ok "instance ${name} is running (status: active)"; return 0; fi
+            if [ "${rc}" != 2 ] || [ "${st}" != loaded ]; then
+                mk_err "instance ${name} is not running after 'kerf start --console' (status: ${st}, kerf exit ${rc})"
+                return 1
+            fi
+            mk_warn "'kerf start --console' was rejected (exit 2) - starting normally and attaching 'kerf console'"
+        fi
+    fi
+    mk_console_capture "${name}"
+    mk_kerf start "${name}" || { mk_kerf_explain "kerf start ${name} failed"; return 1; }
+    for (( i=0; i<${MK_START_WAIT:-30}; i++ )); do
+        st=$(mk_instance_status "${name}")
+        case "${st}" in
+            active)
+                mk_ok "instance ${name} started (status: active)"
+                if [ "${console}" = console ] && mk_is_tty; then
+                    local k; k=$(mk_kerf_bin) || return 0
+                    local log="${MK_LOG_DIR}/console-${name}.log"
+                    systemctl stop "mkultra-console-${name}.service" 2>/dev/null || true
+                    [ -f "${log}" ] && { echo "--- early console output ---"; tail -n 25 "${log}" | cat -v; echo "---"; }
+                    mk_info "attaching to ${name}. Press Enter for a login prompt. Detach: Ctrl+] then ."
+                    "${k}" console "${name}" || true
+                    [ "$(mk_instance_status "${name}")" = active ] && mk_console_capture "${name}" >/dev/null
+                fi
+                return 0 ;;
+            failed|absent) mk_kerf_explain "instance ${name} went to '${st}' after start"; return 1 ;;
+        esac
+        sleep 1
+    done
+    mk_kerf_explain "instance ${name} did not become active within ${MK_START_WAIT:-30}s (status: ${st})"
+    return 1
+}
+
+# Background capture of the child console into the log dir. Protocol (same
+# as 'kerf console'): open /dev/mktty read-write, write the instance id,
+# then read. Started BEFORE 'kerf start' so early boot messages are kept.
+mk_console_capture() {
+    local name="$1" id log
+    mk_name_ok "${name}" || return 0
+    id=$(mk_instance_id "${name}")
+    [ -c /dev/mktty ] && [ -n "${id}" ] || { mk_info "no /dev/mktty - console capture off (use: mkultra console ${name})"; return 0; }
+    log="${MK_LOG_DIR}/console-${name}.log"
+    mk_have systemd-run || return 0
+    [ "${MK_DRY_RUN:-0}" = 1 ] && return 0
+    [[ "${id}" =~ ^[0-9]+$ ]] || return 0
+    systemctl stop "mkultra-console-${name}.service" 2>/dev/null || true
+    # The child controls how much it prints: cap the log so it cannot fill
+    # the host's disk (one rotated copy kept; capture stops at the cap).
+    local max=$(( ${CONSOLE_LOG_MAX_MB:-64} * 1048576 ))
+    if [ -f "${log}" ] && [ "$(stat -c %s "${log}")" -ge "${max}" ]; then mv -f "${log}" "${log}.1"; fi
+    ( umask 077; echo "===== $(date '+%F %T') console of ${name} (id ${id}) =====" >> "${log}" )
+    # The reader must write every byte to the log as it arrives. 'head -c'
+    # does not: it writes through a buffered stream, so the last few KB (the
+    # end of the boot, the login prompt, the smoke-test marker) stayed in its
+    # memory and were lost when it was stopped. dd copies each read straight
+    # through and still enforces the size cap; cat is the fallback.
+    local reader='exec cat <&3'
+    dd iflag=count_bytes count=0 bs=1 status=none </dev/null >/dev/null 2>&1 \
+        && reader='exec dd bs=65536 iflag=count_bytes count="$3" status=none <&3'
+    local script="exec 3<>/dev/mktty && printf '%s\\n' \"\$1\" >&3 && ${reader} >> \"\$2\""
+    # real-time priority: the kernel holds only 16 KiB of unread console
+    # output per connection and drops the rest, so the reader has to be quick.
+    # Fall back to normal scheduling if the cgroup disallows RT priority.
+    if systemd-run --quiet --unit="mkultra-console-${name}" --collect \
+            -p CPUSchedulingPolicy=fifo -p CPUSchedulingPriority=20 \
+            sh -c "${script}" _ "${id}" "${log}" "${max}" 2>/dev/null \
+       || systemd-run --quiet --unit="mkultra-console-${name}" --collect \
+            sh -c "${script}" _ "${id}" "${log}" "${max}" 2>/dev/null; then
+        sleep 0.2
+        mk_info "console capture: ${log}"
+    else
+        mk_info "console capture could not start (not fatal)"
+    fi
+}
+
+mk_instance_stop() { # NAME
+    local name="$1" i
+    mk_instance_exists "${name}" || { mk_info "${name}: not present"; return 0; }
+    mk_info "stopping ${name} (status: $(mk_instance_status "${name}"))"
+    if [ "$(mk_instance_status "${name}")" = active ]; then
+        mk_kerf kill "${name}" || true
+        for (( i=0; i<${MK_STOP_WAIT:-30}; i++ )); do
+            [ "$(mk_instance_status "${name}")" = active ] || break
+            sleep 1
+        done
+        if [ "$(mk_instance_status "${name}")" = active ]; then
+            mk_warn "${name} did not stop gracefully - forcing"; mk_kerf kill --force "${name}" || true; sleep 1
+        fi
+    fi
+    systemctl stop "mkultra-console-${name}.service" 2>/dev/null || true
+    case "$(mk_instance_status "${name}")" in loaded|failed|active) mk_kerf unload "${name}" || true ;; esac
+    mk_kerf delete "${name}" || true
+    if mk_instance_exists "${name}"; then mk_kerf_explain "instance ${name} still present after delete"; return 1; fi
+    mk_ok "${name} stopped and deleted"
+    # The kernel only hands an instance's memory back once it has seen every
+    # one of its CPUs stop. If a CPU never reported back (a child that hung
+    # or never came up), it keeps that memory out of the pool for good.
+    local leak; leak="$(dmesg 2>/dev/null | tail -n 60 | grep -F "(${name}): leaking its" | tail -1 || true)"
+    if [ -n "${leak}" ]; then
+        mkdir -p "${MK_RUN}"; echo "${leak}" > "${MK_RUN}/pool-degraded"
+        mk_warn "the kernel could not confirm that ${name}'s CPUs stopped, so it kept that instance's memory out of the pool:"
+        mk_warn "  ${leak#*] }"
+        mk_warn "the pool is smaller until the host is rebooted - reboot before the next launch"
+    fi
+}
+
+# Has the child written anything to its console since this start?
+# (bytes in the capture log after the last "===== ... console of NAME" header)
+mk_console_bytes() {
+    local log="${MK_LOG_DIR}/console-$1.log"
+    [ -f "${log}" ] || { echo 0; return 0; }
+    awk '/^===== .* console of /{n=0; next} {n+=length($0)+1} END{print n+0}' "${log}" 2>/dev/null || echo 0
+}
+mk_console_alive() { # NAME SECONDS
+    local i
+    for (( i=0; i<${2:-15}; i++ )); do
+        [ "$(mk_console_bytes "$1")" -gt 0 ] && return 0
+        sleep 1
+    done
+    [ "$(mk_console_bytes "$1")" -gt 0 ]
+}
+
+# --------------------------------------------------------- kernel / initrd ---
+mk_child_kernel() {
+    [ -n "${CHILD_KERNEL_PATH:-}" ] && { echo "${CHILD_KERNEL_PATH}"; return 0; }
+    local v="${HOST_KERNEL_VERSION:-}"
+    [ -n "${v}" ] || v="$(uname -r)"
+    mk_kernel_image "${v}"
+}
+
+mk_child_initrd_path() { echo "${MK_STATE}/child/initramfs-${1}.img"; }
+mk_ramroot_path() { echo "${MK_STATE}/child/ramroot-${1}.img"; }
+
+# Child initramfs. Default builder "minimal": a static busybox + exactly the
+# kernel modules the child's root disk and filesystem need (resolved with
+# modprobe --show-depends against the multikernel kernel), mounting root by
+# filesystem UUID and switch_root'ing into the child OS. It is independent
+# of the host's initramfs tool, so nothing host-specific leaks in: no host
+# crypttab (Kali/Debian full-disk encryption would otherwise make the child
+# wait for the HOST's encrypted disk), no hostonly driver lists, no hooks.
+# CHILD_INITRD_BUILDER=distro uses mkinitcpio/dracut/initramfs-tools instead.
+MK_BUSYBOX_APPLETS="sh mount umount insmod switch_root setsid sleep cat ls cut grep head uname blkid"
+_mk_busybox_missing() { # busybox -> applets the generated init scripts need but it lacks
+    local have a miss=""
+    have="$("$1" --list 2>/dev/null)" || true
+    [ -n "${have}" ] || return 0          # cannot tell: assume complete
+    for a in ${MK_BUSYBOX_APPLETS}; do grep -qx "${a}" <<< "${have}" || miss+="${a} "; done
+    echo "${miss% }"
+}
+mk_find_busybox() {
+    local c first=""
+    # the full busybox first: the one inside Arch's mkinitcpio
+    # (/usr/lib/initcpio/busybox) is built with a reduced set of applets
+    for c in "$(command -v busybox 2>/dev/null)" /usr/bin/busybox /bin/busybox /usr/lib/initcpio/busybox /usr/lib/klibc/bin/busybox; do
+        [ -n "${c}" ] && [ -x "${c}" ] || continue
+        [ -n "${first}" ] || first="${c}"
+        [ -z "$(_mk_busybox_missing "${c}")" ] && { echo "${c}"; return 0; }
+    done
+    if [ -n "${first}" ]; then
+        mk_warn "busybox ${first} lacks: $(_mk_busybox_missing "${first}") - install the full one (Kali/Debian: busybox-static, Arch: busybox)"
+        echo "${first}"; return 0
+    fi
+    mk_err "busybox not found - install it (Kali/Debian: busybox-static, Arch: busybox)"
+    return 1
+}
+
+# Copy busybox (and its libraries if it is dynamically linked) into a tree
+_mk_initrd_busybox() {
+    local bb="$1" root="$2" lib
+    mkdir -p "${root}"/{bin,sbin,dev,proc,sys,tmp,newroot,lib,lib64,run}
+    # The kernel opens /dev/console for init BEFORE /init runs; in an
+    # initramfs nothing creates it. Without the node init starts with no
+    # stdin/stdout/stderr and everything it prints is lost.
+    [ -e "${root}/dev/console" ] || mknod -m 600 "${root}/dev/console" c 5 1 2>/dev/null || true
+    [ -e "${root}/dev/null" ]    || mknod -m 666 "${root}/dev/null" c 1 3 2>/dev/null || true
+    [ -e "${root}/dev/kmsg" ]    || mknod -m 644 "${root}/dev/kmsg" c 1 11 2>/dev/null || true
+    cp "${bb}" "${root}/bin/busybox"
+    if ldd "${bb}" >/dev/null 2>&1; then
+        ldd "${bb}" 2>/dev/null | grep -oE '/[^ ]+' | while read -r lib; do
+            [ -e "${lib}" ] || continue
+            mkdir -p "${root}$(dirname "${lib}")"; cp -L "${lib}" "${root}${lib}"
+        done
+    fi
+}
+
+# Pack a directory as a gzip'd newc cpio: cpio, bsdtar, or python3
+mk_pack_initrd() { # dir out
+    local dir="$1" out="$2"
+    if mk_have cpio; then (cd "${dir}" && find . | LC_ALL=C sort | cpio -o -H newc --quiet | gzip "-${MK_GZIP_LEVEL:-9}") > "${out}"
+    elif mk_have bsdtar; then (cd "${dir}" && bsdtar --format newc -cf - . | gzip "-${MK_GZIP_LEVEL:-9}") > "${out}"
+    elif mk_have python3; then python3 - "${dir}" "${out}" <<'PY'
+import os, sys, gzip, stat
+root, out = sys.argv[1], sys.argv[2]
+ino = [1]
+def hdr(name, st, size, nlink):
+    dev = stat.S_ISCHR(st.st_mode) or stat.S_ISBLK(st.st_mode)
+    f = "070701%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X" % (
+        ino[0], st.st_mode, 0, 0, nlink, int(st.st_mtime), size, 0, 0,
+        os.major(st.st_rdev) if dev else 0, os.minor(st.st_rdev) if dev else 0, len(name) + 1, 0)
+    ino[0] += 1
+    b = f.encode() + name.encode() + b"\0"
+    return b + b"\0" * ((4 - len(b) % 4) % 4)
+with gzip.open(out, "wb", 9) as o:
+    for d, dirs, files in os.walk(root):
+        dirs.sort()
+        for n in [""] + sorted(dirs) + sorted(files):
+            p = os.path.join(d, n) if n else d
+            rel = os.path.relpath(p, root)
+            if n == "" and d != root: continue
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode): data = os.readlink(p).encode()
+            elif stat.S_ISREG(st.st_mode): data = open(p, "rb").read()
+            else: data = b""
+            o.write(hdr(rel, st, len(data), 2 if stat.S_ISDIR(st.st_mode) else 1))
+            o.write(data + b"\0" * ((4 - len(data) % 4) % 4))
+    st = os.lstat(root)
+    o.write(hdr("TRAILER!!!", st, 0, 1))
+PY
+    else mk_err "need cpio, bsdtar or python3 to pack an initramfs"; return 1; fi
+}
+
+# Modules the child needs to reach its root: the driver chain of the child
+# disk as the host sees it (e.g. xhci_pci -> uas -> sd_mod, or nvme), the
+# root filesystem, and a small generic set so a disk that enumerates
+# differently inside the child still works.
+mk_child_root_modules() {
+    local disk="" p out=""
+    [ -n "${CHILD_DISK:-}" ] && [ -e "${CHILD_DISK}" ] && disk="$(basename "$(readlink -f "${CHILD_DISK}")")"
+    if [ -n "${disk}" ] && [ -e "/sys/block/${disk}" ]; then
+        p="$(readlink -f "/sys/block/${disk}/device")"
+        while [ -n "${p}" ] && [ "${p}" != "/" ] && [ "${p}" != "/sys" ]; do
+            [ -e "${p}/driver/module" ] && out+="$(basename "$(readlink -f "${p}/driver/module")") "
+            p="$(dirname "${p}")"
+        done
+        case "${disk}" in sd*) out+="sd_mod " ;; nvme*) out+="nvme " ;; mmcblk*) out+="mmc_block " ;; esac
+    fi
+    # Crypto/compression softdeps BEFORE the filesystem module: modprobe --show-depends
+    # does not emit softdeps, and insmod loads /lib/mkmods/order sequentially.
+    out="crc32c_generic crc32c_intel xxhash_generic blake2b_generic sha256_generic zstd_compress ${out}${CHILD_ROOT_FS:-ext4} nvme ahci sd_mod usb_storage uas xhci_pci ehci_pci ohci_pci uhci_hcd mmc_block sdhci_pci rtsx_pci rtsx_pci_sdmmc rtsx_usb rtsx_usb_sdmmc"
+    echo "${out}" | tr ' ' '\n' | grep . | awk '!seen[$0]++' | tr '\n' ' '
+}
+
+mk_build_child_initrd() {
+    local kver="$1" out
+    out="$(mk_child_initrd_path "${kver}")"
+    mkdir -p "$(dirname "${out}")"
+    if [ "${CHILD_INITRD_BUILDER:-minimal}" = distro ]; then
+        mk_info "building child initramfs for ${kver} with ${DET_INITRAMFS:-?} (generic)"
+        case "${DET_INITRAMFS:-}" in
+            mkinitcpio)      mk_run mkinitcpio -k "${kver}" -S autodetect -g "${out}" ;;
+            dracut)          mk_run dracut --force --no-hostonly --kver "${kver}" "${out}" ;;
+            initramfs-tools) mk_run mkinitramfs -o "${out}" "${kver}" ;;
+            *) mk_err "unknown initramfs tool"; return 1 ;;
+        esac || { mk_err "child initramfs build failed"; return 1; }
+        mk_ok "child initramfs: ${out}"; return 0
+    fi
+    [ "${MK_DRY_RUN:-0}" = 1 ] && { echo "  [dry-run] build minimal child initramfs ${out}"; return 0; }
+    local bb tmp mods m ko f n=0 order=""
+    bb=$(mk_find_busybox) || return 1
+    [ -f "/lib/modules/${kver}/modules.dep" ] || { mk_err "/lib/modules/${kver} has no modules.dep (run: depmod ${kver})"; return 1; }
+    tmp=$(mktemp -d)
+    _mk_initrd_busybox "${bb}" "${tmp}"
+    mkdir -p "${tmp}/lib/mkmods"
+    mods=$(mk_child_root_modules)
+    mk_info "child root drivers: ${mods}"
+    for m in ${mods}; do
+        while read -r ko; do
+            f="$(basename "${ko}")"; f="${f%.zst}"; f="${f%.xz}"; f="${f%.gz}"
+            [ -f "${tmp}/lib/mkmods/${f}" ] && continue
+            case "${ko}" in
+                *.zst) zstd -dcq "${ko}" > "${tmp}/lib/mkmods/${f}" ;;
+                *.xz)  xz -dc "${ko}" > "${tmp}/lib/mkmods/${f}" ;;
+                *.gz)  gzip -dc "${ko}" > "${tmp}/lib/mkmods/${f}" ;;
+                *)     cp "${ko}" "${tmp}/lib/mkmods/${f}" ;;
+            esac || { mk_warn "could not unpack ${ko} (is zstd/xz installed?)"; rm -f "${tmp}/lib/mkmods/${f}"; continue; }
+            order+="${f}"$'\n'; n=$((n + 1))
+        done < <(modprobe -S "${kver}" --show-depends "${m}" 2>/dev/null | awk '$1=="insmod"{print $2}')
+    done
+    printf '%s' "${order}" > "${tmp}/lib/mkmods/order"
+    cat > "${tmp}/init" <<'EOF'
+#!/bin/busybox sh
+# PROJ-MK-ULTRA child initramfs (minimal): load root drivers, mount root, switch_root
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+[ -c /dev/console ] && exec </dev/console >/dev/console 2>&1
+echo "mkultra-initrd: loading drivers"
+while read -r m; do
+    [ -n "$m" ] || continue
+    insmod "/lib/mkmods/$m" || echo "mkultra-initrd: could not load $m (see the kernel message above)"
+done < /lib/mkmods/order
+root=""; fstype=""; flags=""; init=/sbin/init
+for a in $(cat /proc/cmdline); do
+    case "$a" in root=*) root="${a#root=}" ;; rootfstype=*) fstype="${a#rootfstype=}" ;;
+                 rootflags=*) flags="${a#rootflags=}" ;; init=*) init="${a#init=}" ;; esac
+done
+rescue() {
+    echo "mkultra-initrd: $1 (the host is unaffected)."
+    # PID 1 must never exit (kernel panic prevents clean CPU parking / leaks pool)
+    while :; do sh </dev/console >/dev/console 2>&1; sleep 1; done
+}
+dev=""; i=0
+while [ $i -lt 30 ]; do
+    case "$root" in
+        UUID=*|LABEL=*|PARTUUID=*)
+            dev=$(findfs "$root" 2>/dev/null)
+            # busybox builds without findfs (or PARTUUID in findfs): match blkid output
+            [ -z "$dev" ] && dev=$(blkid 2>/dev/null | grep -F "${root%%=*}=\"${root#*=}\"" | head -1 | cut -d: -f1)
+            # busybox blkid may omit PARTUUID: match /sys/class/block/*/uevent
+            if [ -z "$dev" ] && [ "${root%%=*}" = PARTUUID ]; then
+                for u in /sys/class/block/*/uevent; do
+                    [ -r "$u" ] || continue
+                    grep -qi "^PARTUUID=${root#PARTUUID=}$" "$u" 2>/dev/null || continue
+                    dn=$(grep '^DEVNAME=' "$u" | head -1 | cut -d= -f2)
+                    [ -b "/dev/$dn" ] && { dev="/dev/$dn"; break; }
+                done
+            fi ;;
+        /dev/*) [ -b "$root" ] && dev="$root" ;;
+    esac
+    [ -n "$dev" ] && break
+    [ $i = 0 ] && echo "mkultra-initrd: waiting for root $root"
+    sleep 1; i=$((i + 1))
+done
+if [ -z "$dev" ]; then
+    echo "mkultra-initrd: ROOT NOT FOUND ($root). Block devices the child sees:"
+    ls /sys/class/block; echo "Loaded drivers:"; cat /proc/modules | cut -d' ' -f1
+    rescue "dropping to a shell"
+fi
+echo "mkultra-initrd: mounting $dev"
+mount ${fstype:+-t $fstype} -o "rw${flags:+,$flags}" "$dev" /newroot || rescue "mount failed"
+[ -x "/newroot${init}" ] || [ -L "/newroot${init}" ] || rescue "no ${init} in child root"
+mount --move /dev /newroot/dev 2>/dev/null || umount /dev 2>/dev/null
+umount /proc /sys 2>/dev/null
+exec switch_root /newroot "$init"
+EOF
+    chmod 755 "${tmp}/init"
+    mk_pack_initrd "${tmp}" "${out}" || { rm -rf "${tmp}"; return 1; }
+    rm -rf "${tmp}"
+    mk_ok "child initramfs: ${out} (${n} modules, $(( $(stat -c %s "${out}") / 1024 )) KiB)"
+}
+
+mk_child_cmdline() {
+    local root="" uuid=""
+    [ -n "${CHILD_ROOT_DEVICE:-}" ] && [ -b "${CHILD_ROOT_DEVICE}" ] && uuid=$(blkid -s UUID -o value "${CHILD_ROOT_DEVICE}" 2>/dev/null)
+    # the stored value is used when the disk already belongs to the pool
+    uuid="${uuid:-${CHILD_ROOT_UUID:-}}"
+    if [ -n "${uuid}" ]; then root="root=UUID=${uuid}"
+    elif [ -n "${CHILD_ROOT_PARTUUID:-}" ]; then root="root=PARTUUID=${CHILD_ROOT_PARTUUID}"
+    elif [ -n "${CHILD_ROOT_DEVICE:-}" ]; then root="root=${CHILD_ROOT_DEVICE}"; fi
+    # rd.luks=0 etc only matter for CHILD_INITRD_BUILDER=distro: a host-built
+    # initramfs must not wait for the HOST's encrypted/LVM root.
+    echo "${root} rootfstype=${CHILD_ROOT_FS:-ext4} rw rootwait console=mktty0 rd.luks=0 luks=0 rd.lvm=0 rd.md=0 $(mk_child_hardening) ${CHILD_CMDLINE_EXTRA:-}" | tr -s ' ' | sed 's/^ //;s/ $//'
+}
+
+# The child KERNEL is the isolation boundary: nothing below it confines it
+# (no hypervisor). Root inside the child must therefore not be able to run
+# its own kernel code. lockdown + enforced module signatures block unsigned
+# modules, kexec, /dev/mem, MSR/ioport writes and similar from child root.
+mk_child_hardening() {
+    local kv="${HOST_KERNEL_VERSION:-$(uname -r)}" out=""
+    [ "${CHILD_LOCKDOWN:-integrity}" = none ] && return 0
+    if mk_kconfig_has "${kv}" CONFIG_SECURITY_LOCKDOWN_LSM=y; then out+="lockdown=${CHILD_LOCKDOWN:-integrity} "
+    else mk_warn "kernel ${kv} lacks CONFIG_SECURITY_LOCKDOWN_LSM - child root can load kernel code (rebuild the kernel with the current fragment)" ; fi
+    if mk_kconfig_has "${kv}" CONFIG_MODULE_SIG_ALL=y; then out+="module.sig_enforce=1 "
+    else mk_warn "kernel ${kv} modules are not signed (CONFIG_MODULE_SIG_ALL) - cannot enforce module signatures in the child"; fi
+    echo "${out% }"
+}
+
+# ------------------------------------------------------------ smoke test ---
+# A tiny static-busybox initramfs: proves create -> load -> start works
+# before any disk, GPU or USB handoff is involved.
+mk_build_smoke_initrd() {
+    local out="${MK_STATE}/smoke/initramfs.img" bb tmp
+    bb=$(mk_find_busybox) || return 1
+    tmp=$(mktemp -d)
+    _mk_initrd_busybox "${bb}" "${tmp}"
+    cat > "${tmp}/init" <<'EOF'
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null
+# make sure there is somewhere to print, whatever the kernel gave us
+[ -c /dev/console ] && exec </dev/console >/dev/console 2>&1
+echo
+echo "=============================================="
+echo " MKULTRA-SMOKE-OK  child kernel is running"
+echo " kernel:  $(uname -r)"
+echo " cpus:    $(grep -c ^processor /proc/cpuinfo)"
+echo " memory:  $(grep MemTotal /proc/meminfo)"
+echo " cmdline: $(cat /proc/cmdline)"
+echo "=============================================="
+echo "MKULTRA-SMOKE-OK" > /dev/kmsg 2>/dev/null
+# PID 1 must never exit: that is a kernel panic, and a child that panics
+# cannot be parked again by the host (its memory is then lost until reboot).
+setsid sh -c 'exec sh </dev/console >/dev/console 2>&1'
+while :; do sleep 3600; done
+EOF
+    chmod 755 "${tmp}/init"
+    mkdir -p "$(dirname "${out}")"
+    mk_pack_initrd "${tmp}" "${out}" || { rm -rf "${tmp}"; return 1; }
+    rm -rf "${tmp}"
+    mk_ok "smoke initramfs: ${out}"
+}
+
+# ---------------------------------------------------------------- launch ---
+# mk_launch agent|smoke [console]
+mk_launch() {
+    local profile="${1:-agent}" console="${2:-}" name cpus mem devs kernel initrd cmdline
+    mk_detect_load
+    mk_name_ok "${INSTANCE_NAME:-agent}" || { mk_err "INSTANCE_NAME may only contain letters, digits, _ and - (max 32)"; return 1; }
+    case "${profile}" in
+        smoke)
+            name="mkultra-smoke"
+            cpus="${SMOKE_CPUS:-${REC_SMOKE_CPUS:-}}"
+            [ -n "${cpus}" ] || cpus="$(mk_list_compress "$(mk_list_expand "${CHILD_CPUS}" | tr ' ' '\n' | head -2)")"
+            mem="${SMOKE_MEMORY:-${REC_SMOKE_MEMORY:-2G}}"
+            devs=""
+            # a pool reserved earlier this boot: run the test inside it
+            if [ -f "${MK_POOL_ENV}" ] && ! mk_pool_covers "${cpus}" "${mem}"; then
+                local pc pm
+                pc="$(. "${MK_POOL_ENV}" 2>/dev/null; echo "${POOL_CPUS:-}")"; pm="$(. "${MK_POOL_ENV}" 2>/dev/null; echo "${POOL_MEMORY:-}")"
+                if [ -n "${pc}" ] && [ -n "${pm}" ]; then
+                    cpus="$(mk_list_compress "$(mk_list_expand "${pc}" | tr ' ' '\n' | head -2)")"
+                    [ "$(mk_size_bytes "${pm}")" -lt "$(mk_size_bytes "${mem}")" ] && mem="${pm}"
+                fi
+            fi
+            kernel=$(mk_child_kernel) || { mk_err "no multikernel kernel image found"; return 1; }
+            initrd="${MK_STATE}/smoke/initramfs.img"
+            [ -f "${initrd}" ] || mk_build_smoke_initrd || return 1
+            # SMOKE_CMDLINE_EXTRA: for diagnosing a child that never reports
+            # (e.g. earlyprintk=serial,ttyS0,115200,keep - see mkultra smoke-test --help)
+            cmdline="$(echo "console=mktty0 rdinit=/init panic=-1 ${SMOKE_CMDLINE_EXTRA:-}" | tr -s ' ' | sed 's/ $//')"
+            ;;
+        agent)
+            name="${INSTANCE_NAME:-agent}"
+            cpus="${CHILD_CPUS:-}"; mem="${CHILD_MEMORY:-}"
+            devs="$(mk_devices_resolve "$(mk_child_devices)")" || return 1
+            [ -n "${cpus}" ] && [ -n "${mem}" ] || { mk_err "CHILD_CPUS / CHILD_MEMORY not set in ${MK_CONF} - run 'sudo ./install'"; return 1; }
+            kernel=$(mk_child_kernel) || { mk_err "no multikernel kernel image found (HOST_KERNEL_VERSION=${HOST_KERNEL_VERSION:-unset})"; return 1; }
+            if [ "${CHILD_ROOT_MODE:-disk}" = ram ]; then
+                # the whole child OS as an initramfs (install-child-kernel.sh --ram)
+                initrd="${CHILD_INITRD_PATH:-$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}")}"
+                [ -f "${initrd}" ] || { mk_err "no in-memory child root image (${initrd}) - build it: sudo bash ${MK_ROOT}/pre-install/install-child-kernel.sh --ram  (or the installer, child disk step: 'in memory')"; return 1; }
+                # no root= : the kernel then keeps the unpacked image on a tmpfs, limited to half of the child's memory
+                local rneed=$(( ${CHILD_RAMROOT_MIB:-0} * 5 / 2 + 512 ))
+                [ "$(mk_size_mib "${mem}" 2>/dev/null || echo 0)" -ge "${rneed}" ] || { mk_err "CHILD_MEMORY=${mem} is too small for the in-memory root (${CHILD_RAMROOT_MIB:-?} MiB unpacked): give the child at least $(( (rneed + 1023) / 1024 ))G"; return 1; }
+                cmdline="$(echo "console=mktty0 rdinit=/init rw $(mk_child_hardening) ${CHILD_CMDLINE_EXTRA:-}" | tr -s ' ' | sed 's/ $//')"
+            elif [ "${CHILD_ROOT_MODE:-disk}" = initramfs ]; then
+                initrd="${CHILD_INITRD_PATH:-${MK_STATE}/smoke/initramfs.img}"
+                [ -f "${initrd}" ] || mk_build_smoke_initrd || return 1
+                cmdline="console=mktty0 rdinit=/init ${CHILD_CMDLINE_EXTRA:-}"
+            else
+                initrd="${CHILD_INITRD_PATH:-$(mk_child_initrd_path "${HOST_KERNEL_VERSION:-$(uname -r)}")}"
+                [ -f "${initrd}" ] || mk_build_child_initrd "${HOST_KERNEL_VERSION:-$(uname -r)}" || return 1
+                [ -n "${CHILD_ROOT_UUID:-}${CHILD_ROOT_PARTUUID:-}${CHILD_ROOT_DEVICE:-}" ] || { mk_err "no child root configured - run 'sudo ./install' (child disk step)"; return 1; }
+                cmdline="$(mk_child_cmdline)"
+            fi
+            ;;
+        *) mk_err "unknown profile: ${profile}"; return 1 ;;
+    esac
+    mk_step "Launching ${profile} instance '${name}'"
+    mk_mount_sysfs
+    # An earlier child whose CPUs never stopped: the kernel has kept its
+    # memory (and that CPU) out of the pool for the rest of this boot.
+    if [ -f "${MK_RUN}/pool-degraded" ] || mk_dmesg_has "${MK_RE_POOL_LEAK}"; then
+        mk_err "an earlier child did not stop cleanly, and the kernel is holding part of the pool back until the host is rebooted."
+        mk_err "Reboot (choose 'PROJ-MK-ULTRA - host only'), then try again."
+        return 1
+    fi
+    # An instance of that name already there: running -> nothing to do;
+    # anything else is the remains of an earlier attempt and is rebuilt.
+    if mk_instance_exists "${name}"; then
+        if [ "$(mk_instance_status "${name}")" = active ]; then
+            mk_ok "instance ${name} is already running (stop it first to relaunch: sudo mkultra stop ${name})"
+            mkdir -p "${MK_RUN}"; echo "${name}" > "${MK_RUN}/active-instance"
+            return 0
+        fi
+        mk_info "removing leftover instance ${name} ($(mk_instance_status "${name}"))"
+        mk_instance_stop "${name}" || return 1
+    fi
+    # A pool that already covers the smoke test (the early boot reservation)
+    # is used as it is: shrinking it would throw away contiguous memory that
+    # cannot be had again after the desktop has started.
+    if [ "${profile}" = smoke ] && mk_pool_covers "${cpus}" "${mem}"; then
+        mk_info "using the existing pool for the smoke test"
+    else
+        mk_pool_apply "${cpus}" "${mem}" "${devs}" || return 1
+    fi
+    mk_instance_create "${name}" "${cpus}" "${mem}" "${devs}" || return 1
+    mk_instance_load "${name}" "${kernel}" "${initrd}" "${cmdline}" || { mk_instance_stop "${name}" >/dev/null 2>&1; return 1; }
+    # a child that did not come up is removed again (the pool stays, the
+    # console log and the kerf log keep the evidence)
+    mk_instance_start "${name}" "${console}" || { mk_instance_stop "${name}" >/dev/null 2>&1; return 1; }
+    # "active" only says the start was issued. The first sign of life is
+    # console output; say so plainly when there is none.
+    if [ -z "${console}" ] && [ "${MK_DRY_RUN:-0}" != 1 ] && [ -c /dev/mktty ] && [ "${MK_ALIVE_WAIT:-15}" -gt 0 ]; then
+        if mk_console_alive "${name}" "${MK_ALIVE_WAIT:-15}"; then mk_ok "the child is printing to its console (it is running)"
+        else mk_warn "no console output from ${name} after ${MK_ALIVE_WAIT:-15}s - its kernel may not have come up. Look: sudo mkultra console --log ; sudo dmesg | tail -40"; fi
+    fi
+    mkdir -p "${MK_RUN}"; echo "${name}" > "${MK_RUN}/active-instance"
+    mk_log INFO "launched ${profile} instance ${name} (cpus ${cpus}, ${mem}, devices '${devs}')"
+    return 0
+}
+
+mk_stop_all() { # [release]
+    local n rc=0
+    mk_mount_sysfs
+    for n in $(mk_instances); do mk_instance_stop "${n}" || rc=1; done
+    rm -f "${MK_RUN}/active-instance"
+    # devices return to their host drivers when the pool is released
+    # (mk_pool_release); while the pool is kept, it keeps them
+    if [ "${1:-}" = release ]; then mk_pool_release || rc=1; fi
+    return ${rc}
+}

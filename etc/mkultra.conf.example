@@ -1,0 +1,89 @@
+# /etc/mkultra/mkultra.conf - PROJ-MK-ULTRA configuration
+#
+# Written by the installer (sudo ./install) from a scan of THIS machine.
+# Edit with:  sudo mkultra config set KEY VALUE   (or: sudo mkultra config edit)
+# Boot-entry keys (MOVABLECORE, HOST_*, MODULE_SIGNING_ENFORCE) take effect
+# after:      sudo mkultra boot-entries refresh
+# Sourced by bash as root: must be owned by root and not group/world-writable.
+
+CONFIG_VERSION="2"
+
+# ---- Child resources --------------------------------------------------------
+INSTANCE_NAME="agent"
+CHILD_CPUS=""             # logical CPUs, e.g. "4-15"  (translated to APIC ids for kerf)
+CHILD_MEMORY=""           # e.g. "16G"   (find the max: sudo mkultra pool probe)
+MOVABLECORE=""            # e.g. "24G" -> movablecore= on the PROJ-MK-ULTRA entries; "" = none
+CHILD_DEVICES=""          # extra PCI devices for the child (0000:01:00.0 ...). The controller of
+                          # CHILD_DISK is added automatically at launch - do not list the disk here.
+KERF_CPU_IDS="apic"       # kerf --cpus takes physical ids (x86: APIC ids); "logical" passes numbers through untranslated
+DEVICE_UNBIND_FIRST="false"   # true: unbind host drivers before pooling (the kernel normally detaches them itself)
+
+# ---- Child root ---------------------------------------------------------------
+CHILD_ROOT_MODE="disk"    # disk | ram (full child OS held in memory, no disk, nothing persists)
+                          # | initramfs (no disk: tiny busybox child)
+CHILD_NVIDIA="auto"       # NVIDIA's open driver inside the child: auto (when an NVIDIA GPU is
+                          # among CHILD_DEVICES) | true | false. Built for the multikernel
+                          # kernel, installed into the child only - never on the host.
+CHILD_DISK=""             # /dev/disk/by-id/... of the whole child disk
+CHILD_BOOT_DEVICE=""
+CHILD_ROOT_DEVICE=""
+CHILD_DATA_DEVICE=""
+CHILD_ROOT_UUID=""        # filesystem UUID, used for root= on the child kernel command line
+CHILD_ROOT_PARTUUID=""
+CHILD_DISTRO="auto"       # auto | arch | debian | fedora
+CHILD_ROOT_FS="ext4"
+CHILD_DATA_FS="ext4"
+CHILD_ROOT_SIZE="20G"
+CHILD_BOOT_SIZE="512M"
+CHILD_CMDLINE_EXTRA=""    # appended to the child kernel command line
+CHILD_KERNEL_PATH=""      # "" = the multikernel image of HOST_KERNEL_VERSION
+CHILD_INITRD_PATH=""      # "" = /var/lib/mkultra/child/initramfs-<kver>.img
+CHILD_INITRD_BUILDER="minimal"   # minimal (busybox + only the child disk's drivers; distro-independent)
+                                 # | distro (mkinitcpio / dracut / initramfs-tools, generic image)
+CHILD_SUITE=""            # debootstrap suite override (default: host's; Kali: kali-rolling)
+CHILD_MIRROR=""           # debootstrap mirror override (default per distro; Kali: http.kali.org/kali)
+SMOKE_CPUS=""             # smoke test CPUs (default: first 2 child CPUs)
+SMOKE_MEMORY=""           # smoke test memory (default: 4G, or 2G on small machines)
+
+# ---- Host kernel / boot ------------------------------------------------------------
+HOST_KERNEL_VERSION=""    # multikernel kver, e.g. 6.x.y-mkultra
+BOOT_CMDLINE_BASE=""      # captured at install from /proc/cmdline (root=, LUKS, ...)
+HOST_CMDLINE_EXTRA=""     # extra options for both PROJ-MK-ULTRA entries
+BOOT_DEFAULT_ENTRY="unchanged"   # unchanged | host | agent
+AUTOLAUNCH_TIMEOUT="120"
+AUTOLAUNCH_MAX_FAILURES="2"      # then autolaunch pauses until: mkultra autolaunch --reset
+
+# ---- Kernel build --------------------------------------------------------------------
+KERNEL_SRC="/opt/multikernel/linux"
+KERNEL_TRACK="latest"            # latest (upstream master + latest kerf) | pinned (commit below + kerf of the same date)
+KERNEL_PINNED_COMMIT="4bc24ec0b394"
+KERNEL_BUILT_COMMIT=""           # recorded by the build
+KERNEL_BUILT_DATE=""
+KERNEL_BASE_CONFIG="running"     # running | running-local | defconfig
+KERNEL_BUILD_JOBS="auto"
+KERNEL_MENUCONFIG="false"
+KERF_VERSION=""                  # recorded by the installer
+KERF_VERSION_PIN=""              # force a PyPI release, e.g. 0.5.0
+
+# ---- Protection ----------------------------------------------------------------------
+SECURITY_LEVEL="basic"
+WATCHER_ENABLE="true"
+WATCH_INTERVAL="5"
+AUDIT_TIMER_ENABLE="true"
+AUTO_DESTROY_ON_DETECTION="true"
+AUTO_RELAUNCH_AFTER_DESTROY="false"
+PRESERVE_USER_DATA="true"
+PRESERVE_ON_AUTO_DESTROY="false" # true: the automatic response also mounts (read-only) and archives the child's /data
+CHILD_LOCKDOWN="integrity"       # child kernel lockdown: integrity | confidentiality | none
+CHILD_AGENT_SUDO="false"         # true: 'agent' may sudo inside the child (root there can attack the child kernel)
+ALLOW_DEVICES_WITHOUT_IOMMU="false"  # true: hand devices over with no DMA protection (child can reach all host memory)
+CONSOLE_LOG_MAX_MB="64"          # cap on the captured child console log
+MODULE_SIGNING_ENFORCE="false"
+NSPAWN_IN_CHILD="false"
+
+# ---- Updates (all off by default) -------------------------------------------------------
+AUTO_UPDATE_MAINSTREAM="false"
+AUTO_UPDATE_MULTIKERNEL="false"
+AUTO_SYNC_CHILD="false"
+BTRFS_SNAPSHOT_ENABLE="false"
+BTRFS_SNAPSHOT_KEEP="5"

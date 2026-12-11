@@ -1,5 +1,8 @@
 # Filesystem Guide
 
+> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build (`etc/reference-build.conf`); on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
+
+
 ## Overview
 
 PROJ-MK-ULTRA supports multiple filesystems for child kernel instances. Each filesystem has different security properties, performance characteristics, and use cases.
@@ -25,7 +28,7 @@ df -h /
 ```
 
 ### Config File Keys
-Edit `etc/proj-mk-ultra.conf` before running setup:
+Edit `/etc/mkultra/mkultra.conf` before running setup:
 ```bash
 TARGET_DISK="sdb"           # Child disk device (without /dev/)
 CHILD_ROOT_DEVICE="/dev/sdb2"    # For auto-destroy/preserve-data

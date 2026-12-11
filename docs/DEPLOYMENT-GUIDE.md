@@ -1,5 +1,8 @@
 # PROJ-MK-ULTRA Deployment Guide
 
+> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build (`etc/reference-build.conf`); on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
+
+
 ## Universal Zero-to-Child Walkthrough
 
 **Version:** 2.0
@@ -192,7 +195,7 @@ reboot between steps 1-4:
 6. Boot the host VM (8GB) if you work through a VM.
 7. Transfer the LATEST repo state to the host (section 8).
 8. Insert the SD card and confirm its device name (section 8).
-9. sudo ./2_setup.sh (section 8).
+9. sudo ./install (section 8).
 ```
 
 ---
@@ -246,7 +249,7 @@ workload**, and its source must be reserved **at boot**.
                                         (a zone that holds only migratable
                                         pages - by definition clean for
                                         contiguous allocation)
-2. BASELINE     mk-baseline.service writes the baseline DTB to
+2. BASELINE     mkultra-pool.service writes the baseline DTB to
                 /sys/fs/multikernel/device_tree at boot, BEFORE the desktop
                 session ->  the kernel contig-allocates CHILD_MEMORY_SIZE (81917M reference) from
                     ZONE_MOVABLE into the multikernel pool (marked
@@ -316,7 +319,7 @@ cat /proc/iomem | grep -i multikernel         # pool chunk registered IORESOURCE
   cannot cover the child. The override (`MEMORY_RESERVATION_ACKNOWLEDGED="true"`
   in the config) exists only for platforms that reserve memory by another
   mechanism.
-- The baseline is applied at boot by `mk-baseline.service` (deterministic,
+- The baseline is applied at boot by `mkultra-pool.service` (deterministic,
   pre-session). `spawn-child-instance.sh` keeps an identical idempotent
   fallback: it applies the baseline on spawn only if the pool is not yet
   populated, and skips cleanly when it is.
@@ -328,14 +331,14 @@ cat /proc/iomem | grep -i multikernel         # pool chunk registered IORESOURCE
 ```bash
 git clone https://github.com/loudmumble/proj-mk-ultra.git
 cd proj-mk-ultra
-sudo ./2_setup.sh
+sudo ./install
 ```
 
 **Config first (optional, two paths):**
-1. **Auto-generate from this machine's hardware:** `sudo useful-scripts/generate-config.sh` (dry-run) detects RAM/CPU/disk/GPU/USB slots and prints the exact conf + the movablecore boot param; add `--write` to install it (backs up any existing conf).
-2. **Manual:** start from `etc/proj-mk-ultra.conf.example` (generic suggested defaults) — copy to `etc/proj-mk-ultra.conf` and set the five hardware keys for your machine.
+1. **Auto-generate from this machine's hardware:** `sudo mkultra detect` (dry-run) detects RAM/CPU/disk/GPU/USB slots and prints the exact conf + the movablecore boot param; add `--write` to install it (backs up any existing conf).
+2. **Manual:** start from `/etc/mkultra/mkultra.conf.example` (generic suggested defaults) — copy to `/etc/mkultra/mkultra.conf` and set the five hardware keys for your machine.
 
-`etc/proj-mk-ultra.conf` pre-fills every wizard
+`/etc/mkultra/mkultra.conf` pre-fills every wizard
 answer. Keys are `UPPER_SNAKE_CASE` — they are sourced as bash, so hyphens
 are illegal. Defaults for the reference build: `btrfs` host filesystem,
 `basic` security level, `/dev/sdb` target, 81917M child memory (reference build). Every key is
@@ -346,7 +349,7 @@ running the wizard, confirm the host copy matches your newest build (re-tar
 from your working VM/dev machine, or `git pull` on the host). A stale host
 copy silently runs older preflights and older documentation.
 
-**Confirm the target disk name.** `TARGET_DISK` in `etc/proj-mk-ultra.conf`
+**Confirm the target disk name.** `TARGET_DISK` in `/etc/mkultra/mkultra.conf`
 is the bare device name (`sdb`). After inserting the SD card, run `lsblk` and
 confirm it enumerated as expected — the disk-selection logic uses the
 configured name when that block device exists and falls back to interactive
@@ -365,7 +368,7 @@ The wizard walks 8 phases; the interactive prompts:
    `movablecore=` line your selection requires.
 3. **Pre-installation** — verifies the memory reservation (advisory here,
    hard abort at spawn), mounts multikernel sysfs, installs
-   mk-baseline.service (boot-time pool boundary, pre-session), then
+   mkultra-pool.service (boot-time pool boundary, pre-session), then
    partitions the target disk (`partition-disk.sh`) and installs the child rootfs
    (`install-child-kernel.sh`).
 4. **Prevention / 5. Detection / 6. Response / 7. Update** — the three
@@ -390,7 +393,7 @@ disk**, never the host's root disk. `partition-disk.sh` requires typing
 - The child root receives the multikernel kernel, its module tree, and a
   generated initramfs — the child is bootable both via multikernel spawn and
   standalone (best-effort EFI bootloader for recovery on any UEFI machine).
-- The devices are persisted back into `etc/proj-mk-ultra.conf`
+- The devices are persisted back into `/etc/mkultra/mkultra.conf`
   (`TARGET_DISK`, `CHILD_*_DEVICE`) so every later script uses real paths,
   never hardcoded fallbacks.
 - **Leapfrog** (intermediate+ security level): the child partitions are
@@ -406,12 +409,12 @@ disk**, never the host's root disk. `partition-disk.sh` requires typing
 sudo mount -t multikernel none /sys/fs/multikernel
 
 # Preflight (no instance created)
-sudo ./scripts/spawn-child-instance.sh --check
+sudo mkultra launch --check
 
 # Spawn
-sudo ./scripts/suspicious-boot.sh     # option 1
+sudo mkultra launch     # option 1
 #   or directly:
-sudo ./scripts/spawn-child-instance.sh child-$(date +%s)
+sudo mkultra launch child-$(date +%s)
 ```
 
 What the spawn does:
@@ -467,13 +470,13 @@ Choose this for pure isolation testing.
 ## 10b. Resident Watcher (Continuous Detection)
 
 The detection monitors are one-shot checks. Continuous enforcement comes from
-`detection/resident-watch.sh` (run by `suspicious-watch.service`):
+`detection/resident-watch.sh` (run by `mkultra-watch.service`):
 every interval it verifies host taint == 0, boot-file hashes against the
 baseline, and child instance states — any violation triggers the response
 layer (auto-destroy → preserve → forensic → relaunch).
 
 ```bash
-sudo cp detection/suspicious-watch.service /etc/systemd/system/
+sudo cp detection/mkultra-watch.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now suspicious-watch
 journalctl -u suspicious-watch -f          # watch it work
@@ -502,7 +505,7 @@ script — run it, read the report:
 
 ```bash
 sudo ./scripts/first-spawn-validate.sh --pre-spawn   # BEFORE spawning (baseline)
-sudo ./scripts/spawn-child-instance.sh child-fsv     # the first spawn
+sudo mkultra launch child-fsv     # the first spawn
 sudo ./scripts/first-spawn-validate.sh               # evaluates FSV-1..5
 ```
 
@@ -555,7 +558,7 @@ ls /dev/sda 2>&1                    # No such file — host NVMe invisible
 | Display destroyed after boot param edit | `vfio-pci.ids=` on the host cmdline stole the GPU before nouveau | Remove it from the HOST entry; passthrough happens at spawn, not boot |
 | `No space left on device` during initramfs build | /boot full of old kernels | Remove old `/boot/<machine-id>/7.0.0-mk2-g<OLDHASH>/` dirs |
 | `config: line 6: core-host-filesystem=btrfs: command not found` (×34) | Config keys used hyphens — invalid bash | Fixed in v2.0; keys are `UPPER_SNAKE_CASE`. If resurfacing, you have a stale conf — re-copy the repo |
-| `/var/lib/proj-mk-ultra/setup-state/detection: No such file or directory` | Older setup.sh created only the parent dir | Fixed in v2.0 (`mkdir -p "${STATE_FILE}"`) |
+| `/var/lib/mkultra/setup-state/detection: No such file or directory` | Older setup.sh created only the parent dir | Fixed in v2.0 (`mkdir -p "${STATE_FILE}"`) |
 | `Multikernel support: Not detected` despite running mk kernel | Plain `grep` cannot read gzip'd `/proc/config.gz` | Fixed in v2.0 (zgrep + sysfs + uname fallbacks) |
 | Spawn aborts: `ZONE_MOVABLE holds ...GB but child needs ...` | No `movablecore=` on host cmdline, or zone too small | Add `movablecore=116G` (reference) to the multikernel entry, reboot, re-verify (section 7) |
 | `Waiting 10 seconds for device /dev/mapper/root` loop at boot | Initramfs lacks modules or cmdline is broken | Boot a prior kernel, fix options line, rebuild initramfs (section 5.2, 6) |
@@ -594,7 +597,7 @@ substrate is the kernel boundary itself, not a process inside it.
 
 ```bash
 # Spawn (from host)
-sudo ./scripts/spawn-child-instance.sh my-agent
+sudo mkultra launch my-agent
 
 # Inspect
 cat /sys/fs/multikernel/instances/my-agent/status
@@ -605,13 +608,13 @@ echo shutdown > /sys/fs/multikernel/instances/my-agent/control
 echo force-shutdown > /sys/fs/multikernel/instances/my-agent/control
 
 # Menu-driven control
-sudo ./scripts/suspicious-boot.sh
+sudo mkultra launch
 
 # Nested spawn (from inside a child)
-sudo ./scripts/spawn-child-instance.sh grandchild-1
+sudo mkultra launch grandchild-1
 
 # Full uninstall
-sudo ./scripts/complete-uninstall.sh
+sudo mkultra uninstall
 ```
 
 ---
