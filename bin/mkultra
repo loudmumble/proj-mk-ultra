@@ -5,6 +5,8 @@
 #   mkultra doctor                   check every assumption this tool makes about the kernel,
 #                                    kerf and this machine; says what to do next
 #   mkultra status                   pool, instances, boot entries, last autolaunch
+#   mkultra tui [--plain]            menu: status, launch (saved, custom CPUs/memory/devices,
+#                                    presets), console, stop, smoke test, doctor
 #   mkultra smoke-test               prove the child boot path (small, no devices)
 #   mkultra update-kerf              reinstall kerf to match the installed kernel (no rebuild)
 #       [--earlyprintk] [--cmdline "opts"]   debugging aids for a child that never reports
@@ -53,6 +55,10 @@ LIB="$(cd "$(dirname "${SELF}")/../lib" && pwd)"
 . "${LIB}/backend.sh"
 . "${LIB}/presets.sh"
 . "${LIB}/bootloader.sh"
+. "${LIB}/ui.sh"
+. "${LIB}/tui.sh"
+# presets (named CPU/memory/device sets) are optional
+[ -f "${LIB}/presets.sh" ] && . "${LIB}/presets.sh"
 
 ARGS=()
 while [ $# -gt 0 ]; do
@@ -656,6 +662,7 @@ case "${cmd}" in
         mk_detect_all
         [ "${1:-}" = "--quiet" ] || mk_detect_report ;;
     status)        cmd_status ;;
+    tui|menu)      cmd_tui "$@" ;;
     doctor)        cmd_doctor ;;
     update-kerf)
         # reinstall kerf to match the installed kernel (no kernel rebuild, no reboot)

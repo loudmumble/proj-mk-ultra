@@ -77,6 +77,7 @@ If any step fails: `sudo mkultra report` writes one `.tar.gz` under `/root/` wit
 |---|---|
 | Start the agent with the machine | choose **PROJ-MK-ULTRA - isolated agent** in the boot menu |
 | Start it with other resources at boot | choose a preset's entry, e.g. **PROJ-MK-ULTRA - big (CPUs 4-11, 24G)** (see [Choosing resources at boot](#choosing-resources-at-boot)) |
+| Menu for all of the below | `sudo mkultra tui` (see [the menu](docs/LAUNCH-RUNBOOK.md#the-menu-mkultra-tui)) |
 | Start it from a host-only boot | `sudo mkultra launch` (`--console` to attach) |
 | One launch with other CPUs / memory | `sudo mkultra launch --cpus 4-7 --memory 16G` (or `--preset NAME`; add `--check` to only validate). Saved config is unchanged; memory is capped by the zone reserved at boot |
 | Status | `sudo mkultra status` |

@@ -26,6 +26,7 @@ the multikernel kernel. Fail = `sudo mkultra report`, bring back the file.
 | Any agent entry + `mkultra.cpus=` / `mkultra.memory=` / `mkultra.devices=` typed at the boot menu | same, with those values for this boot only |
 | Host-only boot, then `sudo mkultra launch` | same steps, on demand (`--console` attaches the child console) |
 | `sudo mkultra launch --cpus LIST --memory SIZE` | same, with other resources for this launch only (`--preset NAME` takes them from a preset; flags win over it; `--check` validates and prints the plan without launching) |
+| Host-only boot, then `sudo mkultra tui` | a menu: the same launch, or one with CPUs / memory / devices picked for this run, or a preset |
 
 Per-launch resources are checked before anything is touched: CPU 0 stays with
 the host, every CPU must exist in the scan, and memory must fit in the movable
@@ -34,6 +35,46 @@ hard ceiling for this boot: for more, `sudo mkultra config set MOVABLECORE <size
 `sudo mkultra boot-entries refresh`, reboot. A launch that fits inside the pool
 reserved at boot runs inside it without shrinking it; one that needs more memory
 than that pool is warned that growing it may fail.
+
+### The menu (`mkultra tui`)
+
+`sudo mkultra tui` opens a menu (whiptail, else dialog, else numbered
+prompts; `--plain` forces the prompts). The top shows the running kernel,
+whether a child runs, the pool reserved this boot, the saved settings and
+the largest child memory this boot allows. Items:
+
+| Item | Runs |
+|---|---|
+| Status report | `mkultra status` |
+| Launch with the saved settings | `mkultra launch` |
+| Launch with custom CPUs, memory and devices | `mkultra launch --cpus ... --memory ... --devices ... \| --no-devices` |
+| Presets: launch or delete | `mkultra launch --preset NAME` (shown once a preset exists) |
+| Attach to the child console | `mkultra console` (while a child runs) |
+| Stop the child | `mkultra stop --all` (the pool stays for a quick relaunch) |
+| Stop everything and give it back | `mkultra stop --all --release` |
+| Smoke test / doctor | `mkultra smoke-test` / `mkultra doctor` |
+
+The custom launch picks from the scan (refreshed once per boot):
+
+- **CPUs**: every scanned CPU except CPU 0, which always stays with the
+  host. Each shows its core type (P/E on hybrid Intel) and whether the scan
+  suggests keeping it for the host.
+- **Memory**: checked against the largest child this boot can hold. That
+  limit is set at boot by `movablecore=`; a larger child needs
+  `sudo mkultra config set MOVABLECORE <size>`, `sudo mkultra boot-entries refresh`
+  and a reboot. Without a `movablecore=` reservation the limit is unknown and
+  the launch finds out.
+- **Devices**: GPUs, USB, network and storage controllers from the scan,
+  with what the host loses with each (keyboard, display, network). A
+  controller carrying the host's root disk is never offered, and a choice
+  that would take both the host's network and its keyboard/display is
+  refused. The child's own disk always goes with it.
+
+The choice can then be launched (with or without attaching the console),
+saved as a preset (which also gets its own boot menu entry after
+`mkultra boot-entries refresh`), or made the saved setting used by
+`mkultra launch` and the "isolated agent" boot entry. Everything the menu
+runs is logged to `/var/log/mkultra/tui.log`.
 
 Steps inside a launch (logged to `/var/log/mkultra/kerf.log`):
 
