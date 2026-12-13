@@ -107,6 +107,7 @@ _mk_devmap() { echo "${MK_STATE}/device-pci.map"; }
 _mk_devmap_put() { # path pci
     local f; f="$(_mk_devmap)"
     [ "${MK_DRY_RUN:-0}" = 1 ] && return 0
+    [ "${MK_DEVMAP_READONLY:-0}" = 1 ] && return 0   # mkultra launch --check: look, don't record
     mkdir -p "${MK_STATE}" 2>/dev/null || return 0
     { grep -v "^$1 " "${f}" 2>/dev/null || true; echo "$1 $2"; } > "${f}.tmp" 2>/dev/null && mv -f "${f}.tmp" "${f}" 2>/dev/null || true
 }
@@ -895,6 +896,11 @@ mk_launch_limits() {
 mk_launch_validate() {
     local cpus="$1" mem="$2" rc=0 list c known mib n_host
     mk_launch_limits
+    # an earlier child that did not stop cleanly: the kernel holds part of
+    # the pool back until reboot (mk_launch refuses too; --check says so early)
+    if [ -f "${MK_RUN}/pool-degraded" ]; then
+        mk_err "an earlier child did not stop cleanly and the kernel is holding part of the pool back until the host is rebooted - reboot (host only), then launch"; rc=1
+    fi
     # --- CPUs
     if ! list="$(mk_list_expand "${cpus}")" || [ -z "${list}" ]; then
         mk_err "CPU list '${cpus}' is not valid (use e.g. 4-7 or 2,3,8-11)"; rc=1

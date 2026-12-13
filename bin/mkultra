@@ -644,7 +644,7 @@ case "${cmd}" in
             # (read-only; nothing is handed over)
             c_devs=""
             if [ -n "$(mk_child_devices)" ]; then
-                if c_devs="$(mk_devices_resolve "$(mk_child_devices)")"; then
+                if c_devs="$(MK_DEVMAP_READONLY=1 mk_devices_resolve "$(mk_child_devices)")"; then
                     [ -z "${c_devs}" ] || mk_device_preflight "${c_devs}" || rc=1
                 else rc=1; c_devs="(unresolved: $(mk_child_devices))"; fi
             fi
