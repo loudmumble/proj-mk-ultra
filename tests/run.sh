@@ -429,6 +429,7 @@ if [ "$(id -u)" = 0 ] && mkdir -p "${W}/mkfs" && mount -t tmpfs none "${W}/mkfs"
     mkdir -p "${MK_RUN}"; : > "${MK_RUN}/pool-degraded"
     "${ROOT}/bin/mkultra" launch --cpus 6-7 --memory 2G --check > "${W}/ck4.out" 2>&1 && bad "--check refuses while the pool is degraded" || { grep -q 'did not stop cleanly' "${W}/ck4.out" && ok "--check refuses while the pool is degraded" || bad "--check degraded" "$(cat "${W}/ck4.out")"; }
     rm -f "${MK_RUN}/pool-degraded"
+    ( mk_dmesg_has() { return 0; }; export MK_ZONEINFO; MK_POOL_ENV=/nonexistent; mk_launch_validate 6-7 2G ) > "${W}/ck5.out" 2>&1 && bad "a pool leak in the kernel log alone also refuses" || ok "a pool leak in the kernel log alone also refuses"
     ( MK_DEVMAP_READONLY=1 _mk_devmap_put /dev/disk/by-id/x 0000:01:00.0 ); grep -q '^/dev/disk/by-id/x ' "${MK_STATE}/device-pci.map" 2>/dev/null && bad "--check does not record device mappings" || ok "--check does not record device mappings"
     "${ROOT}/bin/mkultra" launch --cpus 0-3 > "${W}/ov3.out" 2>&1 && bad "launch --cpus with CPU 0 refused" || ok "launch --cpus with CPU 0 refused"
     "${ROOT}/bin/mkultra" launch --memory 64G > "${W}/ov4.out" 2>&1 && bad "launch --memory over the ceiling refused" || ok "launch --memory over the ceiling refused"

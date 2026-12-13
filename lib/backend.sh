@@ -897,7 +897,7 @@ mk_launch_validate() {
     mk_launch_limits
     # an earlier child that did not stop cleanly: the kernel holds part of
     # the pool back until reboot (mk_launch refuses too; --check says so early)
-    if [ -f "${MK_RUN}/pool-degraded" ]; then
+    if [ -f "${MK_RUN}/pool-degraded" ] || mk_dmesg_has "${MK_RE_POOL_LEAK}"; then
         mk_err "an earlier child did not stop cleanly and the kernel is holding part of the pool back until the host is rebooted - reboot (host only), then launch"; rc=1
     fi
     # --- CPUs
