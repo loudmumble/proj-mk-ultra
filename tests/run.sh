@@ -476,6 +476,18 @@ if [ "$(id -u)" = 0 ] && mkdir -p "${W}/mkfs" && mount -t tmpfs none "${W}/mkfs"
     grep -q 'preset small' "${MK_RUN}/autolaunch.status" && ok "status names the preset" || bad "status names the preset" "$(cat "${MK_RUN}/autolaunch.status")"
     grep -q 'CHILD_CPUS="4-7"' "${MK_CONF}" && ok "saved config unchanged by a boot-time choice" || bad "saved config unchanged"
     "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
+    # "choose at boot" with nobody at a console: the default is used
+    echo "root=UUID=x rw mkultra.autolaunch=pick" > "${W}/cmdline"
+    : > "${FAKE_KERF_LOG}"; rm -f "${MK_STATE}/autolaunch.failures"
+    MK_PICK_TTY=/nonexistent MK_PROC_CMDLINE="${W}/cmdline" "${ROOT}/bin/mkultra" autolaunch > "${W}/pk1.out" 2>&1 \
+        && grep -q -- 'create agent --cpus=8,10,12,14 --memory=8GB' "${FAKE_KERF_LOG}" && ok "choose at boot, no console: the saved settings start" || bad "pick default saved" "$(tail -5 "${W}/pk1.out"; cat "${FAKE_KERF_LOG}")"
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1; : > "${FAKE_KERF_LOG}"
+    BOOT_PICK_DEFAULT=preset:small MK_PICK_TTY=/nonexistent MK_PROC_CMDLINE="${W}/cmdline" "${ROOT}/bin/mkultra" autolaunch > "${W}/pk2.out" 2>&1 \
+        && grep -q -- 'create agent --cpus=8,10 --memory=4GB' "${FAKE_KERF_LOG}" && ok "choose at boot: BOOT_PICK_DEFAULT=preset:NAME" || bad "pick default preset" "$(tail -5 "${W}/pk2.out"; cat "${FAKE_KERF_LOG}")"
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1; : > "${FAKE_KERF_LOG}"
+    BOOT_PICK_DEFAULT=host MK_PICK_TTY=/nonexistent MK_PROC_CMDLINE="${W}/cmdline" "${ROOT}/bin/mkultra" autolaunch > "${W}/pk3.out" 2>&1; r=$?
+    eq "choose at boot: host only starts nothing" "${r}:$(wc -l < "${FAKE_KERF_LOG}")" "0:0"
+    grep -q '^host only (chosen at boot)' "${MK_RUN}/autolaunch.status" && ok "...and the status says so" || bad "pick host status" "$(cat "${MK_RUN}/autolaunch.status")"
     echo "root=UUID=x rw mkultra.autolaunch=agent mkultra.preset=small mkultra.cpus=6-7 mkultra.memory=6G" > "${W}/cmdline"
     : > "${FAKE_KERF_LOG}"
     MK_PROC_CMDLINE="${W}/cmdline" "${ROOT}/bin/mkultra" autolaunch > "${W}/al2.out" 2>&1
@@ -754,7 +766,28 @@ echo "== presets and boot-time resources"
     mk_boot_env_write >/dev/null 2>&1 && ( . "${MK_BOOT_ENV}"; echo "AFTER_BROKEN=${MK_BOOT_PRESET_COUNT}" )
     # a preset left out of the menu is never made the default
     BOOT_DEFAULT_ENTRY=preset:broken; echo "DEFAULT_BROKEN=$(_boot_default_id 2>/dev/null)"
+    rm -f "${MK_PRESET_DIR}/broken.conf"
+    # a preset is loaded and stamped from ONE copy (a replaced file cannot mix revisions)
+    sn="$(mk_preset_snapshot big)"; printf 'CHILD_CPUS="4-5"\nCHILD_MEMORY="2G"\n' > "${sn}"
+    mk_preset_load big "${sn}" >/dev/null 2>&1 && echo "SNAPLOAD=${PRESET_CPUS}|${PRESET_MEMORY}|$( [ "$(mk_preset_stamp big "${sn}")" = "$(cksum < "${sn}" | cut -d' ' -f1)" ] && echo same)"
+    rm -f "${sn}"
+    # the boot integrity baseline follows our own writes only when it matched before
+    mkdir -p "${P}/root/detection"; : > "${MK_STATE}/boot-baseline.sha256"; echo x > "${MK_STATE}/boot-baseline.sha256"
+    printf '#!/bin/sh\necho "$*" >> %s/integ.calls\n[ "$1" = --verify ] && exit "${INTEG_RC:-0}"\nexit 0\n' "${P}" > "${P}/root/detection/monitor-boot-integrity.sh"; chmod 755 "${P}/root/detection/monitor-boot-integrity.sh"
+    DET_BOOTLOADER=systemd-boot; MK_BOOT_VMLINUZ=""
+    ( MK_ROOT="${P}/root"; mk_kernel_image() { echo "${P}/esp/vmlinuz-9.9"; }; mk_kernel_initrd() { echo "${P}/esp/initramfs-9.9.img"; }; INTEG_RC=0; export INTEG_RC; mk_boot_entries_write ) >/dev/null 2>&1 && echo "INTEG_CLEAN=$(tr '\n' '~' < "${P}/integ.calls")"
+    : > "${P}/integ.calls"
+    ( MK_ROOT="${P}/root"; mk_kernel_image() { echo "${P}/esp/vmlinuz-9.9"; }; mk_kernel_initrd() { echo "${P}/esp/initramfs-9.9.img"; }; INTEG_RC=1; export INTEG_RC; mk_boot_entries_write ) > "${P}/integ.out" 2>&1 && echo "INTEG_DRIFT=$(tr '\n' '~' < "${P}/integ.calls")"
+    grep -q 'already differed from the integrity baseline' "${P}/integ.out" && echo INTEG_DRIFT_SAID
+    rm -f "${MK_STATE}/boot-baseline.sha256"
+    [ -f "${DET_BLS_DIR}/mkultra-pick.conf" ] && grep -qx 'options root=UUID=1 rw iommu=pt movablecore=16G mkultra.autolaunch=pick' "${DET_BLS_DIR}/mkultra-pick.conf" && echo BLS_PICK
+    grep -q "^menuentry 'PROJ-MK-ULTRA - choose at boot' --class gnu-linux --id 'mkultra-pick'" "${P}/grub.out" && echo GRUB_PICK
 ) > "${W}/presets.out" 2>&1
+grep -qx 'SNAPLOAD=4-5|2G|same' "${W}/presets.out" && ok "presets: loaded and stamped from one copy" || bad "preset snapshot" "$(grep SNAP "${W}/presets.out")"
+grep -qx 'INTEG_CLEAN=--verify --quiet~--baseline --quiet --reason boot-entries~' "${W}/presets.out" && ok "boot menu refresh: a clean baseline follows our own write" || bad "integrity clean" "$(grep INTEG "${W}/presets.out")"
+grep -qx 'INTEG_DRIFT=--verify --quiet~' "${W}/presets.out" && grep -qx INTEG_DRIFT_SAID "${W}/presets.out" && ok "boot menu refresh: earlier drift is not accepted with it" || bad "integrity drift" "$(grep INTEG "${W}/presets.out")"
+grep -qx BLS_PICK "${W}/presets.out" && ok "systemd-boot: 'choose at boot' entry" || bad "BLS pick entry"
+grep -qx GRUB_PICK "${W}/presets.out" && ok "GRUB: 'choose at boot' entry" || bad "GRUB pick entry"
 for m in CPUS_OK CPU0_REFUSED OFFLINE_REFUSED CPUS_SYNTAX_REFUSED MEM_OK MEM_SMALL_REFUSED MEM_SYNTAX_REFUSED DEVS_OK DEVS_DOTDOT_REFUSED \
          BAD_NAME_REFUSED SAVE_CPU0_REFUSED EVIL_REFUSED EVIL_NOT_RUN BACKTICK_REFUSED ENV_WRITTEN GRUB_SCRIPT_RAN GRUB_PRESET_TITLE \
          GRUB_PRESET_OWN_MOVABLECORE GRUB_PRESET_GLOBAL_MOVABLECORE GRUB_AGENT_KEPT BLS_PRESET_OPTIONS BLS_STALE_REMOVED \
@@ -775,8 +808,8 @@ eq "cmdline: bad values ignored"     "$(pv CL5)" "||3"
 eq "cmdline: nothing chosen"         "$(pv CL6)" "|"
 eq "boot.env preset count"           "$(pv ENVCOUNT)" "3"
 eq "boot.env first preset"           "$(pv ENV1 | sed 's/@[0-9]*$/@N/')" "big|root=UUID=1 rw iommu=pt movablecore=32G mkultra.autolaunch=agent mkultra.preset=big@N"
-eq "GRUB: host + agent + 3 presets"  "$(pv MENUENTRIES)" "5"
-eq "BLS entries"                     "$(pv BLS)" "mkultra-agent.conf mkultra-host.conf mkultra-preset-big.conf mkultra-preset-gpu.conf mkultra-preset-small.conf "
+eq "GRUB: host + agent + choose at boot + 3 presets"  "$(pv MENUENTRIES)" "6"
+eq "BLS entries"                     "$(pv BLS)" "mkultra-agent.conf mkultra-host.conf mkultra-pick.conf mkultra-preset-big.conf mkultra-preset-gpu.conf mkultra-preset-small.conf "
 eq "default entry preset:NAME"       "$(pv DEFAULT)" "mkultra-preset-big"
 eq "default to a missing preset"     "$(pv DEFAULT_GONE)" ""
 eq "broken preset left out"          "$(pv AFTER_BROKEN)" "2"
@@ -988,6 +1021,15 @@ if [ "$(id -u)" = 0 ]; then
     eq "audit: refuses a group-writable tree" "$?" "2"
     rm -rf "${W}/audit-tree"
 fi
+( MK_LAUNCH_MEMORY=""; mk_launch_validate 04-05 1G ) >/dev/null 2>&1 && ok "a zero-padded saved CPU (04) is CPU 4" || bad "zero-padded CPUs"
+: > "${W}/tui.calls"
+: > "${W}/has-boot.env"
+( MK_TUI_MKULTRA="${W}/tui-rec"; MK_BOOT_ENV="${W}/has-boot.env"; MK_CONF="${W}/other.conf"; tui_boot_refresh ) > "${W}/tbr3.out"
+eq "tui: with --conf another file, the shared boot menu is left alone" "$(wc -l < "${W}/tui.calls")" "0"
+grep -q 'NOT changed' "${W}/tbr3.out" && ok "...and it says so" || bad "tui --conf boot refresh message" "$(cat "${W}/tbr3.out")"
+for f in detection/resident-watch.sh scripts/security-audit.sh; do
+    awk '/_mk_bad=/{c=NR} /^\. /{if(!s)s=NR} END{exit !(c && s && c < s)}' "${ROOT}/${f}" && ok "${f}: tree checked before anything is sourced" || bad "${f}: check order"
+done
 grep -q '^RestartPreventExitStatus=78' "${ROOT}/systemd/mkultra-watch.service" && ok "watcher unit does not restart after a refused tree" || bad "watcher unit"
 # TUI: a saved or deleted preset updates the boot menu once it is installed
 ( MK_TUI_MKULTRA="${W}/tui-rec"; MK_BOOT_ENV="${W}/no-boot.env"; tui_boot_refresh ) > "${W}/tbr1.out"
@@ -995,6 +1037,26 @@ grep -q 'not installed yet' "${W}/tbr1.out" && ok "tui: no boot menu yet - says 
 : > "${W}/tui.calls"; : > "${W}/has-boot.env"
 ( MK_TUI_MKULTRA="${W}/tui-rec"; MK_BOOT_ENV="${W}/has-boot.env"; tui_boot_refresh ) > "${W}/tbr2.out"
 eq "tui: a preset change refreshes the installed boot menu" "$(cat "${W}/tui.calls")" "boot-entries refresh"
+
+echo "== choose at boot (the menu before the desktop) =="
+eq "pick default: saved" "$(BOOT_PICK_DEFAULT=saved tui_pick_default)" ""
+eq "pick default: host" "$(BOOT_PICK_DEFAULT=host tui_pick_default)" "host"
+eq "pick default: preset" "$(BOOT_PICK_DEFAULT=preset:big tui_pick_default)" "mkultra.preset=big"
+eq "pick default: bad preset name = saved" "$(BOOT_PICK_DEFAULT='preset:../x' tui_pick_default)" ""
+pick() { # answers... -> the words the menu wrote
+    printf '%s\n' "$@" > "${W}/pick.ans"; rm -f "${W}/pick.out"
+    ( MK_UI=plain UI_FD=9 BOOT_PICK_TIMEOUT=5 "${ROOT}/bin/mkultra" boot-pick --out "${W}/pick.out" 9<"${W}/pick.ans" ) >"${W}/pick.log" 2>&1
+    [ -f "${W}/pick.out" ] && cat "${W}/pick.out" || echo MISSING
+}
+eq "boot menu: no key in time -> the default"  "$(pick "")" ""
+eq "boot menu: host only"                      "$(pick choose host)" "host"
+eq "boot menu: saved settings"                 "$(pick choose saved)" ""
+eq "boot menu: other CPUs and memory"          "$(pick choose custom "2 3" 4G)" "mkultra.cpus=2-3 mkultra.memory=4G"
+eq "boot menu: an answer stream that ends keeps the default" "$(pick choose)" ""
+eq "boot menu: a bad memory size is asked again" "$(pick choose custom "2 3" 'x;y' "" 4G)" "mkultra.cpus=2-3 mkultra.memory=4G"
+grep -q '__CHOICE__\|recorder' "${W}/pick.log" && bad "boot menu runs nothing itself" || ok "boot menu runs nothing itself"
+grep -q 'mkultra-pick' "${ROOT}/lib/bootloader.sh" && grep -q 'mkultra.autolaunch=pick' "${ROOT}/lib/bootloader.sh" && ok "boot entry 'choose at boot' is written" || bad "pick entry"
+grep -q '^Before=getty@tty1.service' "${ROOT}/systemd/mkultra-launch.service" && ok "launch unit runs before the tty1 login prompt" || bad "getty ordering"
 
 echo
 echo "${pass} passed, ${fail} failed"

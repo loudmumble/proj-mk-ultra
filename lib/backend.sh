@@ -934,6 +934,8 @@ mk_launch_validate() {
     if ! list="$(mk_list_expand "${cpus}")" || [ -z "${list}" ]; then
         mk_err "CPU list '${cpus}' is not valid (use e.g. 4-7 or 2,3,8-11)"; rc=1
     else
+        # CPU numbers as decimal values: a saved "04" is CPU 4
+        list="$(for c in ${list}; do echo $(( 10#${c} )); done | tr '\n' ' ')"; list="${list% }"
         known=" $(mk_cpus_known) "
         for c in ${list}; do
             if [ "${c}" = 0 ]; then mk_err "CPU 0 stays with the host - leave it out of the child's CPUs"; rc=1

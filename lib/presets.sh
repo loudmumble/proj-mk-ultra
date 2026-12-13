@@ -98,7 +98,18 @@ mk_preset_file() { echo "${MK_PRESET_DIR}/$1.conf"; }
 
 # checksum of a preset file: boot entries carry it so that autolaunch only
 # uses the preset version the entry (and its movablecore=) was written for
-mk_preset_stamp() { local f; f="$(mk_preset_file "$1")"; [ -f "${f}" ] && cksum < "${f}" | cut -d' ' -f1; }
+mk_preset_stamp() { local f; f="${2:-$(mk_preset_file "$1")}"; [ -f "${f}" ] && cksum < "${f}" | cut -d' ' -f1; }
+# Copy a preset (checked: root's, not group/world-writable) to a private
+# temporary file and print its path; load and stamp THAT copy, then remove it.
+mk_preset_snapshot() { # NAME
+    local f s
+    mk_preset_name_ok "$1" || return 1
+    f="$(mk_preset_file "$1")"
+    [ -f "${f}" ] && mk_conf_trusted "${f}" || return 1
+    s="$(mktemp)" || return 1
+    cat "${f}" > "${s}" 2>/dev/null || { rm -f "${s}"; return 1; }
+    echo "${s}"
+}
 
 # every device root has saved for the child: CHILD_DEVICES, the child disk
 # and the device lists of all presets (normalised, one per line)
@@ -128,12 +139,15 @@ mk_preset_names() {
 # reason kept in PRESET_ERROR for callers that report it elsewhere
 _preset_fail() { PRESET_ERROR="$*"; mk_err "$*"; }
 
+# mk_preset_load NAME [FILE] - FILE: a snapshot of the preset taken by the
+# caller (mk_preset_snapshot), so that what is loaded and its stamp come from
+# the same revision even when the preset is replaced meanwhile
 mk_preset_load() {
-    local name="$1" f line k v why
+    local name="$1" f="${2:-}" line k v why
     PRESET_NAME=""; PRESET_DESCRIPTION=""; PRESET_CPUS=""; PRESET_MEMORY=""
     PRESET_DEVICES=""; PRESET_DEVICES_SET=0; PRESET_MOVABLECORE=""; PRESET_ERROR=""
     mk_preset_name_ok "${name}" || { _preset_fail "invalid preset name '${name}' (letters, digits, _ and -, max 32)"; return 1; }
-    f="$(mk_preset_file "${name}")"
+    [ -n "${f}" ] || f="$(mk_preset_file "${name}")"
     [ -f "${f}" ] || { _preset_fail "no preset '${name}' (${f})"; return 1; }
     mk_conf_trusted "${f}" || { _preset_fail "refusing ${f}: not owned by root or group/world-writable"; return 1; }
     while IFS= read -r line || [ -n "${line}" ]; do
@@ -238,12 +252,17 @@ mk_cmdline_resources() {
         esac
     done
     case "${preset}" in *@*) stamp="${preset##*@}"; preset="${preset%@*}" ;; esac
+    local snap=""
+    [ -n "${preset}" ] && snap="$(mk_preset_snapshot "${preset}")"
     if [ -n "${preset}" ]; then
-        if [ -n "${stamp}" ] && mk_preset_name_ok "${preset}" && [ "$(mk_preset_stamp "${preset}")" != "${stamp}" ]; then
-            if [ -f "$(mk_preset_file "${preset}")" ]; then PRESET_ERROR="the preset was changed after the boot menu was written - run: sudo mkultra boot-entries refresh"
-            else PRESET_ERROR="the preset was deleted after the boot menu was written - run: sudo mkultra boot-entries refresh"; fi
+        # the stamp and the values come from ONE copy of the preset (snap)
+        if [ -n "${stamp}" ] && [ -z "${snap}" ] && mk_preset_name_ok "${preset}" && [ ! -f "$(mk_preset_file "${preset}")" ]; then
+            PRESET_ERROR="the preset was deleted after the boot menu was written - run: sudo mkultra boot-entries refresh"
             MK_SEL_PROBLEMS+="mkultra.preset=${preset} ignored: ${PRESET_ERROR}"$'\n'
-        elif mk_preset_load "${preset}" 2>/dev/null; then
+        elif [ -n "${stamp}" ] && [ -n "${snap}" ] && [ "$(mk_preset_stamp "${preset}" "${snap}")" != "${stamp}" ]; then
+            PRESET_ERROR="the preset was changed after the boot menu was written - run: sudo mkultra boot-entries refresh"
+            MK_SEL_PROBLEMS+="mkultra.preset=${preset} ignored: ${PRESET_ERROR}"$'\n'
+        elif mk_preset_load "${preset}" "${snap}" 2>/dev/null; then
             MK_SEL_CPUS="${PRESET_CPUS}"; MK_SEL_MEMORY="${PRESET_MEMORY}"
             if [ "${PRESET_DEVICES_SET}" = 1 ]; then MK_SEL_DEVICES="${PRESET_DEVICES}"; MK_SEL_DEVICES_SET=1; fi
             MK_SEL_SOURCE="preset ${preset}"
@@ -251,6 +270,7 @@ mk_cmdline_resources() {
             MK_SEL_PROBLEMS+="mkultra.preset=${preset} ignored: ${PRESET_ERROR}"$'\n'
         fi
     fi
+    [ -z "${snap}" ] || rm -f "${snap}"
     if [ -n "${cpus}" ]; then
         if why="$(mk_cpus_valid "${cpus}")"; then MK_SEL_CPUS="${cpus}"; MK_SEL_SOURCE+="${MK_SEL_SOURCE:+, }cpus=${cpus}"
         else MK_SEL_PROBLEMS+="mkultra.cpus ignored: ${why}"$'\n'; fi

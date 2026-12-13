@@ -171,6 +171,8 @@ tui_mem_check() { # SIZE
 tui_boot_refresh() {
     if [ ! -f "${MK_BOOT_ENV:-/nonexistent}" ]; then
         echo "The boot menu is not installed yet: sudo mkultra boot-entries refresh adds one entry per preset."
+    elif ! mk_conf_is_system; then
+        echo "The boot menu was NOT changed: this menu runs with --conf ${MK_CONF}, and the boot entries belong to ${MK_ETC}/mkultra.conf. To publish: sudo mkultra boot-entries refresh"
     elif "$(_tui_bin)" boot-entries refresh >/dev/null 2>&1; then
         echo "The boot menu was updated."
     else
@@ -416,4 +418,147 @@ cmd_tui() {
     done
     [ "${MK_UI}" != plain ] && clear 2>/dev/null
     return 0
+}
+
+# ------------------------------------------------- the menu at boot time ---
+# Boot entry "PROJ-MK-ULTRA - choose at boot" (mkultra.autolaunch=pick):
+# before the desktop starts, mkultra-launch.service runs 'mkultra boot-pick'
+# on the console (tty1). It only CHOOSES. The answer is written as kernel
+# command line words - "mkultra.preset=NAME", "mkultra.cpus=LIST
+# mkultra.memory=SIZE [mkultra.devices=none]", "" for the saved settings, or
+# "host" - and autolaunch checks them exactly like parameters typed at the
+# boot menu (lib/presets.sh: mk_cmdline_resources). So this menu, like the
+# boot loader, can narrow the device handover but never add a device.
+# Nobody at the keyboard: after BOOT_PICK_TIMEOUT seconds BOOT_PICK_DEFAULT
+# is used (saved | host | preset:NAME).
+
+# the default choice as command line words ("" = the saved settings)
+tui_pick_default() {
+    case "${BOOT_PICK_DEFAULT:-saved}" in
+        host) echo host ;;
+        preset:*) mk_preset_name_ok "${BOOT_PICK_DEFAULT#preset:}" && echo "mkultra.preset=${BOOT_PICK_DEFAULT#preset:}" ;;
+        *) echo "" ;;
+    esac
+    return 0
+}
+_tui_pick_label() { # words -> what they mean, for the screen
+    case "$1" in
+        "") echo "the saved settings (CPUs ${CHILD_CPUS:-?}, ${CHILD_MEMORY:-?})" ;;
+        host) echo "host only (no child this boot)" ;;
+        mkultra.preset=*) echo "preset ${1#mkultra.preset=}" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+# Countdown on the terminal. 0 = someone pressed a key (show the menu);
+# 1 = time ran out, or there is nobody to answer (use the default).
+tui_pick_wait() { # seconds default-text
+    local t="$1" k i rc
+    [ "${t}" -gt 0 ] 2>/dev/null || return 0     # 0 = no countdown, straight to the menu
+    if [ -n "${UI_FD:-}" ]; then                 # tests: an answer line "choose" = a key
+        read -r -u "${UI_FD}" k || return 1
+        [ "${k}" = choose ]; return
+    fi
+    for (( i=t; i>0; i-- )); do
+        printf '\r  PROJ-MK-ULTRA: starting %s in %2ds - press any key to choose   ' "$2" "${i}" >&2
+        read -r -s -n 1 -t 1 k </dev/tty 2>/dev/null; rc=$?
+        [ "${rc}" = 0 ] && { echo >&2; return 0; }
+        # anything but a time-out (no terminal, end of input): nobody to wait for
+        [ "${rc}" -gt 128 ] || { echo >&2; return 1; }
+    done
+    echo >&2
+    return 1
+}
+
+# CPUs and memory for this boot (devices: as saved, or none)
+tui_pick_custom() {
+    local sel cpus mem why words
+    tui_cpu_items "${CHILD_CPUS:-${REC_CHILD_CPUS:-}}"
+    [ "${#TUI_ITEMS[@]}" -gt 0 ] || { ui_msg "CPUs" "The scan lists no CPUs a child could use."; return 1; }
+    while :; do
+        sel=$(ui_checklist "Child CPUs" "CPUs for the child this boot. CPU 0 always stays with the host." "${TUI_ITEMS[@]}") || return 1
+        [ -n "${sel}" ] && break
+        ui_msg "Child CPUs" "Pick at least one CPU."
+    done
+    cpus=$(mk_list_compress "${sel}")
+    local lim="unknown (no movablecore= reservation)"
+    [ "${LIM_MEM_MAX_MIB:-0}" -gt 0 ] 2>/dev/null && lim="$(_tui_gib "${LIM_MEM_MAX_MIB}")"
+    mem="${CHILD_MEMORY:-${REC_CHILD_MEMORY:-}}"
+    while :; do
+        mem=$(ui_input "Child memory" "Memory for the child this boot, e.g. 8G.\n\nLargest this boot: ${lim}" "${mem}") || return 1
+        mem="${mem// /}"
+        why=$(tui_mem_check "${mem}") && break
+        ui_msg "Child memory" "${why}"
+    done
+    if _tui_have mk_launch_validate; then
+        why=$(mk_launch_validate "${cpus}" "${mem}" 2>&1 >/dev/null | _tui_strip) || { ui_msg "Cannot use this choice" "${why}"; return 1; }
+    fi
+    words="mkultra.cpus=${cpus} mkultra.memory=${mem}"
+    if [ -n "${CHILD_DEVICES:-}" ] && ! ui_yesno "Devices" "Hand over the saved devices too?\n\n${CHILD_DEVICES}" y; then
+        words+=" mkultra.devices=none"
+    fi
+    echo "${words}"
+}
+
+cmd_boot_pick() { # --out FILE
+    mk_require_root
+    local out="" def t
+    while [ $# -gt 0 ]; do
+        case "$1" in --out) out="${2:-}"; shift ;; *) mk_die "usage: mkultra boot-pick --out FILE (run by mkultra autolaunch)" ;; esac
+        shift
+    done
+    [ -n "${out}" ] || mk_die "usage: mkultra boot-pick --out FILE"
+    mk_load_config; mk_detect_load
+    UI_BACKTITLE="PROJ-MK-ULTRA ${MK_VERSION} - choose at boot"
+    UI_LOG="${MK_LOG_DIR}/boot-pick.log"
+    mkdir -p "${MK_LOG_DIR}" "${MK_RUN}"
+    ui_init
+    tui_limits
+    def="$(tui_pick_default)"
+    # the default goes in first: whatever happens below, autolaunch has an answer
+    _tui_pick_write "${out}" "${def}" || return 1
+    t="${BOOT_PICK_TIMEOUT:-15}"; [[ "${t}" =~ ^[0-9]+$ ]] || t=15; [ "${t}" -gt 60 ] && t=60
+    _ui_tty || return 0
+    # The desktop waits for this menu: whoever walks away from it half-way
+    # still gets a boot. After the countdown plus two minutes the whole
+    # process group (this shell and the dialog program) is ended; the answer
+    # written last (the default, or the choice) stands.
+    local wd="" rc=0
+    if [ -z "${UI_FD:-}" ]; then
+        ( sleep $(( t + ${MK_PICK_LIMIT:-120} )); kill -TERM -- "-$$" ) >/dev/null 2>&1 &   # MK_PICK_LIMIT: tests only
+        wd=$!
+    fi
+    _tui_boot_pick_menu "${out}" "${t}" "${def}" || rc=$?
+    [ -n "${wd}" ] && kill "${wd}" $(pgrep -P "${wd}" 2>/dev/null) 2>/dev/null
+    return "${rc}"
+}
+_tui_boot_pick_menu() { # out seconds default-words
+    local out="$1" t="$2" def="$3" choice words items=() n
+    tui_pick_wait "${t}" "$(_tui_pick_label "${def}")" || return 0
+    items=(saved "Saved settings: CPUs ${CHILD_CPUS:-?}, ${CHILD_MEMORY:-?}, devices: ${CHILD_DEVICES:-none}")
+    [ -n "${CHILD_DEVICES:-}" ] && items+=(nodev "Saved CPUs and memory, without devices")
+    for n in $(mk_preset_names 2>/dev/null); do
+        PRESET_DEVICES_SET=0
+        mk_preset_load "${n}" >/dev/null 2>&1 || continue
+        items+=("preset:${n}" "Preset ${n}: CPUs ${PRESET_CPUS}, ${PRESET_MEMORY}$( [ "${PRESET_DEVICES_SET}" = 1 ] && echo ", devices: ${PRESET_DEVICES:-none}")${PRESET_DESCRIPTION:+ - ${PRESET_DESCRIPTION}}")
+    done
+    items+=(custom "Other CPUs and memory for this boot" host "Host only - no child this boot")
+    while :; do
+        choice=$(ui_menu "Choose at boot" "$(tui_summary)\n\nWhat should start before the desktop?" "${items[@]}") || return 0
+        case "${choice}" in
+            saved)    words="" ;;
+            nodev)    words="mkultra.devices=none" ;;
+            preset:*) words="mkultra.preset=${choice#preset:}" ;;
+            host)     words="host" ;;
+            custom)   words="$(tui_pick_custom)" || continue ;;
+            *)        continue ;;
+        esac
+        break
+    done
+    _tui_pick_write "${out}" "${words}"
+}
+_tui_pick_write() { # file words
+    local tmp
+    tmp="$(mktemp "$1.XXXXXX")" || { mk_err "cannot write $1"; return 1; }
+    printf '%s\n' "$2" > "${tmp}" && mv -f "${tmp}" "$1" || { rm -f "${tmp}"; return 1; }
 }

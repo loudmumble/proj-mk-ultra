@@ -23,6 +23,7 @@ the multikernel kernel. Fail = `sudo mkultra report`, bring back the file.
 |---|---|
 | Boot menu: **PROJ-MK-ULTRA - isolated agent** | `mkultra-launch.service` launches the child before the desktop starts |
 | Boot menu: **PROJ-MK-ULTRA - NAME (CPUs ..., ...G)** | same, with that preset's CPUs, memory and devices (`mkultra.preset=NAME`) |
+| Boot menu: **PROJ-MK-ULTRA - choose at boot** | a menu on the console before the desktop (saved settings, a preset, other CPUs and memory, or host only); after `BOOT_PICK_TIMEOUT` seconds without a key, `BOOT_PICK_DEFAULT` starts |
 | Any agent entry + `mkultra.cpus=` / `mkultra.memory=` / `mkultra.devices=` typed at the boot menu | same, with those values for this boot only |
 | Host-only boot, then `sudo mkultra launch` | same steps, on demand (`--console` attaches the child console) |
 | `sudo mkultra launch --cpus LIST --memory SIZE` | same, with other resources for this launch only (`--preset NAME` takes them from a preset; flags win over it; `--check` validates and prints the plan without launching) |

@@ -26,6 +26,13 @@ MK_VERSION="2.0.0"
 # The repo's old etc/proj-mk-ultra.conf described ONE reference machine and
 # is deliberately NOT used as a fallback (it would hand another machine's
 # PCI slots and memory sizes to this one). See etc/reference-build.conf.
+# Is the configuration in use the system one? Only that one may publish the
+# shared boot menu: mkultra-launch.service always starts with it, so entries
+# written from a --conf file would boot settings the service never reads.
+mk_conf_is_system() {
+    [ "$(readlink -m "${MK_CONF}")" = "$(readlink -m "${MK_ETC}/mkultra.conf")" ]
+}
+
 mk_conf_path() {
     if [ -n "${MKULTRA_CONF:-}" ]; then echo "${MKULTRA_CONF}"; return; fi
     echo "${MK_ETC}/mkultra.conf"
@@ -162,7 +169,9 @@ mk_config_defaults() {
     : "${KERNEL_MENUCONFIG:=false}"
     : "${KERF_VERSION:=}"               # recorded by the installer
     : "${KERF_VERSION_PIN:=}"           # force a PyPI version, e.g. 0.5.0
-    : "${BOOT_DEFAULT_ENTRY:=unchanged}" # unchanged | host | agent | preset:NAME
+    : "${BOOT_DEFAULT_ENTRY:=unchanged}" # unchanged | host | agent | pick | preset:NAME
+    : "${BOOT_PICK_TIMEOUT:=15}"        # "choose at boot": seconds before the default is used (0 = wait)
+    : "${BOOT_PICK_DEFAULT:=saved}"     # "choose at boot" default: saved | host | preset:NAME
     : "${AUTOLAUNCH_TIMEOUT:=120}"
     : "${AUTOLAUNCH_MAX_FAILURES:=2}"
     : "${SECURITY_LEVEL:=basic}"
