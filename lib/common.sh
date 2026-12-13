@@ -162,7 +162,7 @@ mk_config_defaults() {
     : "${KERNEL_MENUCONFIG:=false}"
     : "${KERF_VERSION:=}"               # recorded by the installer
     : "${KERF_VERSION_PIN:=}"           # force a PyPI version, e.g. 0.5.0
-    : "${BOOT_DEFAULT_ENTRY:=unchanged}" # unchanged | host | agent
+    : "${BOOT_DEFAULT_ENTRY:=unchanged}" # unchanged | host | agent | preset:NAME
     : "${AUTOLAUNCH_TIMEOUT:=120}"
     : "${AUTOLAUNCH_MAX_FAILURES:=2}"
     : "${SECURITY_LEVEL:=basic}"
@@ -202,6 +202,8 @@ mk_load_config() {
         mk_conf_trusted "${f}" || mk_die "refusing ${f}: not owned by root or group/world-writable"
         # shellcheck disable=SC1090
         . "${f}"
+        MK_CONF_HAS_CHILD_DEVICES=0
+        grep -q '^CHILD_DEVICES=' "${f}" 2>/dev/null && MK_CONF_HAS_CHILD_DEVICES=1
     fi
     mk_legacy_config_map
     mk_config_defaults
@@ -213,7 +215,10 @@ mk_legacy_config_map() {
     if [ -z "${CHILD_CPUS:-}" ] && [ -n "${CHILD_CPU_MASK:-}" ]; then
         CHILD_CPUS="$(mk_mask_to_list "${CHILD_CPU_MASK}" "$(mk_cpu_possible_max)")"
     fi
-    if [ -z "${CHILD_DEVICES:-}" ] && [ -n "${PASSTHROUGH_PCI_DEVICES:-}" ]; then
+    # a CHILD_DEVICES line in the config - even an empty one - is the
+    # operator's choice ("no devices"); the v1 list only fills in when the
+    # v2 key was never written
+    if [ -z "${CHILD_DEVICES:-}" ] && [ "${MK_CONF_HAS_CHILD_DEVICES:-0}" != 1 ] && [ -n "${PASSTHROUGH_PCI_DEVICES:-}" ]; then
         local s out=""
         for s in ${PASSTHROUGH_PCI_DEVICES}; do out+="$(mk_pci_full "${s}") "; done
         CHILD_DEVICES="${out% }"
@@ -231,24 +236,38 @@ mk_legacy_config_map() {
 
 # mk_config_set KEY VALUE [file] - atomic, preserves other lines/comments
 mk_config_set() {
-    local key="$1" val="$2" f="${3:-${MK_CONF}}" tmp
-    [[ "${key}" =~ ^[A-Z][A-Z0-9_]*$ ]] || mk_die "invalid config key: ${key}"
-    # one KEY="value" line per key: a newline in the value would become a
-    # second line that root later sources as code
-    case "${val}" in *[[:cntrl:]]*) mk_die "config value for ${key} contains control characters - refusing" ;; esac
-    val="${val//\\/\\\\}"; val="${val//\"/\\\"}"; val="${val//\$/\\\$}"; val="${val//\`/\\\`}"
-    mkdir -p "$(dirname "${f}")"
-    [ -f "${f}" ] || { : > "${f}"; chmod 0644 "${f}"; }
-    tmp="$(mktemp "${f}.XXXXXX")"
-    # line passed via the environment: awk -v would interpret the escapes
-    MK_CFG_LINE="${key}=\"${val}\"" awk -v k="${key}" '
-        BEGIN { done = 0; line = ENVIRON["MK_CFG_LINE"] }
-        $0 ~ "^"k"=" { if (!done) { print line; done = 1 }; next }
-        { print }
-        END { if (!done) print line }' "${f}" > "${tmp}"
-    chmod 0644 "${tmp}"
-    mv -f "${tmp}" "${f}"
-    printf -v "${key}" '%s' "$2"
+    if [ $# -ge 3 ]; then MK_CONF="$3" mk_config_set_many "$1" "$2" || return 1; printf -v "$1" '%s' "$2"
+    else mk_config_set_many "$1" "$2"; fi
+}
+
+# mk_config_set_many KEY VALUE [KEY VALUE ...] - all keys in ONE atomic
+# replacement of ${MK_CONF}: a reader (launch, autolaunch) sees either the
+# old settings or the new ones, never a mix. Returns 1 (file untouched)
+# when the new file could not be written.
+mk_config_set_many() {
+    local f="${MK_CONF}" tmp key val i n=$# args=("$@") lines="" keys=" "
+    [ $(( n % 2 )) -eq 0 ] && [ "${n}" -ge 2 ] || mk_die "mk_config_set_many: KEY VALUE pairs expected"
+    for (( i=0; i<n; i+=2 )); do
+        key="${args[i]}"; val="${args[i+1]}"
+        [[ "${key}" =~ ^[A-Z][A-Z0-9_]*$ ]] || mk_die "invalid config key: ${key}"
+        # one KEY="value" line per key: a newline in the value would become a
+        # second line that root later sources as code
+        case "${val}" in *[[:cntrl:]]*) mk_die "config value for ${key} contains control characters - refusing" ;; esac
+        val="${val//\\/\\\\}"; val="${val//\"/\\\"}"; val="${val//\$/\\\$}"; val="${val//\`/\\\`}"
+        lines+="${key}=\"${val}\""$'\n'; keys+="${key} "
+    done
+    if [ "${MK_DRY_RUN:-0}" = 1 ] && [ "${MK_DRY_RUN_CONFIG:-0}" = 1 ]; then echo "  [dry-run] set${keys}in ${f}"; return 0; fi
+    mkdir -p "$(dirname "${f}")" || { mk_err "cannot create $(dirname "${f}")"; return 1; }
+    [ -f "${f}" ] || { : > "${f}" && chmod 0644 "${f}"; } || { mk_err "cannot write ${f}"; return 1; }
+    tmp="$(mktemp "${f}.XXXXXX")" || { mk_err "cannot write ${f}"; return 1; }
+    # lines passed via the environment: awk -v would interpret the escapes
+    MK_CFG_LINES="${lines}" MK_CFG_KEYS="${keys}" awk '
+        BEGIN { n = split(ENVIRON["MK_CFG_LINES"], L, "\n"); for (i = 1; i <= n; i++) if (L[i] != "") { k = L[i]; sub(/=.*/, "", k); want[k] = L[i]; order[++m] = k } }
+        { k = $0; if (k ~ /^[A-Z][A-Z0-9_]*=/) { sub(/=.*/, "", k); if (k in want) { if (!(k in done)) { print want[k]; done[k] = 1 }; next } } print }
+        END { for (i = 1; i <= m; i++) if (!(order[i] in done)) { print want[order[i]]; done[order[i]] = 1 } }' "${f}" > "${tmp}" \
+        && chmod 0644 "${tmp}" && mv -f "${tmp}" "${f}" || { rm -f "${tmp}"; mk_err "could not save to ${f} - nothing was changed"; return 1; }
+    for (( i=0; i<n; i+=2 )); do printf -v "${args[i]}" '%s' "${args[i+1]}"; done
+    return 0
 }
 
 mk_config_get() {
@@ -293,16 +312,35 @@ mk_cpu_possible_max() {
     echo $(( ${r##*-} + 1 ))
 }
 
+# CPUs this machine has (logical ids, sorted, space-separated): the scan's
+# cpu-map (written before any CPU was parked in a pool, so it still lists
+# CPUs a running pool holds) plus the CPUs online now. Empty when unknown.
+mk_cpus_known() {
+    local map="${MK_STATE}/cpu-map" out=""
+    [ -s "${map}" ] && out="$(awk '$1 ~ /^[0-9]+$/ {print $1}' "${map}" | tr '\n' ' ')"
+    out+=" $(mk_list_expand "${DET_CPU_ONLINE:-}" 2>/dev/null) $(mk_list_expand "$(cat "${MK_CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}" 2>/dev/null)" 2>/dev/null)"
+    # shellcheck disable=SC2086
+    [ -n "${out// /}" ] && printf '%s\n' ${out} | sort -nu | tr '\n' ' ' | sed 's/ $//'
+    return 0
+}
+
 # "0-3,8,10-11" -> "0 1 2 3 8 10 11"
 mk_list_expand() {
     local spec="$1" part a b out="" parts
     spec="${spec// /,}"
+    # no machine has CPU numbers this large: refuse them before a range like
+    # 4-999999 is expanded one number at a time (boot parameters end up here)
+    local n
+    for n in ${spec//[-,]/ }; do
+        [[ "${n}" =~ ^[0-9]{1,5}$ ]] && [ "${n}" -le "${MK_CPU_ID_MAX:-8191}" ] || return 1
+    done
     IFS=',' read -r -a parts <<< "${spec}"
     for part in "${parts[@]}"; do
         [ -n "${part}" ] || continue
         if [[ "${part}" == *-* ]]; then
             a="${part%-*}"; b="${part#*-}"
             [[ "${a}" =~ ^[0-9]+$ && "${b}" =~ ^[0-9]+$ ]] || return 1
+            [ "${a}" -le "${b}" ] || return 1   # 9-8: malformed, not empty
             while [ "${a}" -le "${b}" ]; do out+="${a} "; a=$((a + 1)); done
         else
             [[ "${part}" =~ ^[0-9]+$ ]] || return 1

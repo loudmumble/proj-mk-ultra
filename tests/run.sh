@@ -71,6 +71,151 @@ eq "cpu-map lines" "$(wc -l < "${MK_STATE}/cpu-map")" "16"
 echo "== APIC translation"
 eq "logical->apic" "$(mk_cpus_physical 4-7)" "8,10,12,14"
 eq "logical mode"  "$(KERF_CPU_IDS=logical mk_cpus_physical 4-7)" "4-7"
+echo "== per-launch CPU / memory overrides: limits and validation"
+export MK_CPU_ONLINE_FILE="${W}/sysroot/sys/devices/system/cpu/online"
+printf 'Node 0, zone   Normal\n        present  1000\nNode 0, zone  Movable\n  pages free 5\n        present  4194304\n' > "${W}/zoneinfo16"
+printf 'Node 0, zone   Normal\n        present  1000\nNode 0, zone  Movable\n        present  0\n' > "${W}/zoneinfo0"
+eq "movable zone size" "$(MK_ZONEINFO="${W}/zoneinfo16" mk_movable_mib)" "16384"
+eq "no movable zone" "$(MK_ZONEINFO="${W}/zoneinfo0" mk_movable_mib)" "0"
+eq "known CPUs" "$(mk_list_compress "$(mk_cpus_known)")" "0-15"
+eq "limits" "$(MK_ZONEINFO="${W}/zoneinfo16" MK_POOL_ENV=/nonexistent; DET_ZONE_MOVABLE_MIB=0; mk_launch_limits; echo "${LIM_CPUS}|${LIM_MEM_MAX_MIB}|${LIM_POOL_MEMORY}")" "1-15|16256|"
+v() { ( export MK_ZONEINFO="${MK_ZONEINFO_T:-${W}/zoneinfo16}"; MK_POOL_ENV="${MK_POOL_ENV_T:-/nonexistent}"; DET_ZONE_MOVABLE_MIB=0; DET_MEM_TOTAL_MIB=64000; mk_launch_validate "$1" "$2" ) > "${W}/v.out" 2>&1; }
+v 4-7 8G && ok "4-7 / 8G accepted" || bad "4-7 / 8G accepted" "$(cat "${W}/v.out")"
+v 1-15 15G && ok "every CPU but 0, 15G accepted" || bad "1-15 / 15G" "$(cat "${W}/v.out")"
+v 0-3 8G && bad "CPU 0 refused" || { grep -q 'CPU 0 stays with the host' "${W}/v.out" && ok "CPU 0 refused" || bad "CPU 0 message" "$(cat "${W}/v.out")"; }
+v 4,16 8G && bad "unknown CPU refused" || { grep -q 'CPU 16 does not exist' "${W}/v.out" && ok "unknown CPU refused" || bad "unknown CPU message" "$(cat "${W}/v.out")"; }
+v x-y 8G && bad "malformed CPU list refused" || ok "malformed CPU list refused"
+v "" 8G && bad "empty CPU list refused" || ok "empty CPU list refused"
+v 4-7 lots && bad "malformed size refused" || ok "malformed size refused"
+v 4-7 256M && bad "tiny memory refused" || ok "tiny memory refused"
+v 4-7 16G && bad "memory over the boot ceiling refused" || { grep -q 'at most 15G (16256M' "${W}/v.out" && grep -q 'MOVABLECORE' "${W}/v.out" && ok "memory over the boot ceiling refused, with the way out" || bad "ceiling message" "$(cat "${W}/v.out")"; }
+MK_ZONEINFO_T="${W}/zoneinfo0" v 4-7 8G && grep -q 'no movable zone' "${W}/v.out" && ok "no movable zone: allowed with a warning" || bad "no zone warning" "$(cat "${W}/v.out")"
+MK_ZONEINFO_T="${W}/zoneinfo0" v 4-7 100G && bad "no zone: more than the machine refused" || ok "no zone: more than the machine refused"
+v 4-7,9-8 8G && bad "descending CPU range refused" || ok "descending CPU range refused"
+eq "descending range is an error" "$(mk_list_expand 9-8 >/dev/null 2>&1; echo $?)" "1"
+( export MK_ZONEINFO="${W}/zoneinfo0"; MK_POOL_ENV=/nonexistent; DET_ZONE_MOVABLE_MIB=65536; DET_MEM_TOTAL_MIB=64000; mk_launch_validate 4-7 8G ) > "${W}/v.out" 2>&1 \
+    && grep -q 'no movable zone' "${W}/v.out" && ok "a scan from an earlier boot does not raise this boot's ceiling" || bad "stale scan ceiling" "$(cat "${W}/v.out")"
+( export MK_ZONEINFO="${W}/no-such-zoneinfo"; MK_POOL_ENV=/nonexistent; DET_ZONE_MOVABLE_MIB=65536; DET_MEM_TOTAL_MIB=64000; mk_launch_limits; echo "${LIM_ZONE_KNOWN}/${LIM_MEM_MAX_MIB}" ) > "${W}/v.out" 2>&1
+eq "unreadable zoneinfo: the scan's zone is not trusted (unknown)" "$(cat "${W}/v.out")" "0/0"
+printf 'Node 0, zone  Movable\n        present  25600\n' > "${W}/zoneinfo100m"
+MK_ZONEINFO_T="${W}/zoneinfo100m" v 4-7 1G && bad "known zone smaller than the headroom refuses (not 'unknown')" || { grep -q 'at most 0G' "${W}/v.out" && ok "known zone smaller than the headroom refuses (not 'unknown')" || bad "zero-capacity zone message" "$(cat "${W}/v.out")"; }
+( export MK_ZONEINFO="${W}/zoneinfo16"; MK_POOL_ENV=/nonexistent; DET_ZONE_MOVABLE_MIB=0; CHILD_ROOT_MODE=ram; CHILD_RAMROOT_MIB=4000; mk_launch_validate 4-7 2G ) > "${W}/v.out" 2>&1 \
+    && bad "in-memory root needs enough memory (validation)" || { grep -q 'in-memory root' "${W}/v.out" && ok "in-memory root needs enough memory (validation)" || bad "ram-root message" "$(cat "${W}/v.out")"; }
+( export MK_ZONEINFO="${W}/zoneinfo16"; MK_POOL_ENV=/nonexistent; DET_ZONE_MOVABLE_MIB=0; CHILD_ROOT_MODE=ram; CHILD_RAMROOT_MIB=4000; mk_launch_validate 4-7 11G ) >/dev/null 2>&1 \
+    && ok "in-memory root with enough memory accepted" || bad "in-memory root with enough memory accepted"
+echo 'POOL_CPUS="4-7" POOL_PHYS="8,10,12,14" POOL_MEMORY="8G" POOL_DEVICES=""' > "${W}/pool.env.t"
+MK_POOL_ENV_T="${W}/pool.env.t" MK_ZONEINFO_T="${W}/zoneinfo0" v 4-5 8G && ! grep -q 'no movable zone' "${W}/v.out" && ok "reserved pool proves the ceiling" || bad "pool as ceiling" "$(cat "${W}/v.out")"
+MK_POOL_ENV_T="${W}/pool.env.t" MK_ZONEINFO_T="${W}/zoneinfo0" v 4-5 9G && bad "no zone: above the reserved pool refused" || ok "no zone: above the reserved pool refused"
+MK_POOL_ENV_T="${W}/pool.env.t" v 4-5 12G && grep -q 'more than the pool reserved this boot' "${W}/v.out" && ok "larger than the reserved pool: warned" || bad "pool grow warning" "$(cat "${W}/v.out")"
+MK_POOL_ENV_T="${W}/pool.env.t" v 2-5 4G && grep -q 'not all in the pool reserved' "${W}/v.out" && ok "CPUs outside the reserved pool: noted" || bad "pool cpu note" "$(cat "${W}/v.out")"
+# the saved memory over the ceiling is tried (as a plain launch does); a value picked for this launch is refused
+( export MK_ZONEINFO="${W}/zoneinfo16"; MK_POOL_ENV=/nonexistent; MK_ZONE_RECORD=/nonexistent; CHILD_MEMORY=20G; unset MK_LAUNCH_MEMORY; mk_launch_validate 4-5 20G ) > "${W}/v.out" 2>&1 \
+    && grep -q 'saved CHILD_MEMORY=20G is more than the movable zone' "${W}/v.out" && ok "CPU-only override: saved memory over the ceiling is warned, not refused" || bad "saved memory admission" "$(cat "${W}/v.out")"
+( export MK_ZONEINFO="${W}/zoneinfo16"; MK_POOL_ENV=/nonexistent; MK_ZONE_RECORD=/nonexistent; CHILD_MEMORY=20G; MK_LAUNCH_MEMORY=20G; mk_launch_validate 4-5 20G ) > "${W}/v.out" 2>&1 \
+    && bad "memory picked for this launch over the ceiling is refused" || ok "memory picked for this launch over the ceiling is refused"
+# the zone recorded before the first pool of this boot is the ceiling, whatever the live zone reads later
+echo 16384 > "${W}/zone-mib.t"
+eq "recorded pre-pool zone wins over the live reading" "$(MK_ZONEINFO="${W}/zoneinfo0" MK_ZONE_RECORD="${W}/zone-mib.t" MK_POOL_ENV="${W}/pool.env.t"; mk_launch_limits; echo "${LIM_ZONE_KNOWN}|${LIM_MOVABLE_MIB}|${LIM_MEM_MAX_MIB}")" "1|16384|16256"
+eq "pool memory is not counted twice on top of the recorded zone" "$(MK_ZONEINFO="${W}/zoneinfo16" MK_ZONE_RECORD="${W}/zone-mib.t" MK_POOL_ENV="${W}/pool.env.t"; mk_launch_limits; echo "${LIM_MEM_MAX_MIB}")" "16256"
+eq "CPU numbers beyond any machine are an error, not a long loop" "$(mk_list_expand 4-999999 >/dev/null 2>&1; echo $?)" "1"
+eq "over-long CPU numbers are an error" "$(mk_list_expand 123456789012345678901 >/dev/null 2>&1; echo $?)" "1"
+# several settings in one replacement of the config file
+( MK_CONF="${W}/many.conf"; printf '# c\nCHILD_CPUS="1"\nOTHER="x y"\nCHILD_MEMORY="1G"\n' > "${MK_CONF}"
+  mk_config_set_many CHILD_CPUS "4-7" CHILD_MEMORY '8G' CHILD_DEVICES 'a "b" $c' >/dev/null 2>&1
+  echo "$(mk_config_get CHILD_CPUS)|$(mk_config_get CHILD_MEMORY)|$(mk_config_get CHILD_DEVICES)|$(mk_config_get OTHER)|$(grep -c . "${MK_CONF}")" ) > "${W}/v.out" 2>&1
+eq "mk_config_set_many: all keys in one write, other lines kept" "$(cat "${W}/v.out")" '4-7|8G|a "b" $c|x y|5'
+( MK_CONF="${W}/nodir/sub/many.conf"; mkdir -p "${W}/nodir"; : > "${W}/nodir/sub"; mk_config_set_many CHILD_CPUS 4 >/dev/null 2>&1 ) && bad "mk_config_set_many reports a failed write" || ok "mk_config_set_many reports a failed write"
+# an explicitly empty CHILD_DEVICES is not refilled from a legacy line
+( MK_CONF="${W}/legacy.conf"; printf 'CHILD_CPUS="4-7"\nCHILD_MEMORY="8G"\nPASSTHROUGH_PCI_DEVICES="0000:01:00.0"\nCHILD_DEVICES=""\n' > "${MK_CONF}"; CHILD_DEVICES=""; mk_load_config; echo "[${CHILD_DEVICES}]" ) > "${W}/v.out" 2>&1
+eq "explicitly empty CHILD_DEVICES wins over a legacy passthrough line" "$(cat "${W}/v.out")" "[]"
+( MK_CONF="${W}/legacy2.conf"; printf 'CHILD_CPUS="4-7"\nCHILD_MEMORY="8G"\nPASSTHROUGH_PCI_DEVICES="0000:01:00.0"\n' > "${MK_CONF}"; CHILD_DEVICES=""; mk_load_config; echo "[${CHILD_DEVICES}]" ) > "${W}/v.out" 2>&1
+eq "a legacy passthrough line alone is still honoured" "$(cat "${W}/v.out")" "[0000:01:00.0]"
+echo "== mkultra tui (fixture scan, plain dialogs from an answer file)"
+. "${ROOT}/lib/ui.sh"; . "${ROOT}/lib/tui.sh"
+( unset -f mk_launch_limits; DET_ZONE_MOVABLE_MIB=8320; POOL_HEADROOM_MB=128; tui_limits; echo "${LIM_CPUS}|${LIM_MEM_MAX_MIB}" ) > "${W}/tl"
+eq "tui limits (scan fallback): every scanned CPU but CPU 0; movable zone minus pool overhead" "$(cat "${W}/tl")" "1-15|8192"
+eq "tui limits: memory limit unknown without movablecore" "$( unset -f mk_launch_limits; DET_ZONE_MOVABLE_MIB=0; tui_limits; echo "${LIM_MEM_MAX_MIB:-0}")" "0"
+eq "tui limits: mk_launch_limits wins when present" "$( mk_launch_limits() { LIM_CPUS=2-3; LIM_MEM_MAX_MIB=4096; }; tui_limits; echo "${LIM_CPUS}|${LIM_MEM_MAX_MIB}")" "2-3|4096"
+( LIM_MEM_MAX_MIB=8192; tui_mem_check 8G ) >/dev/null && ok "tui memory: 8G fits an 8G limit" || bad "tui memory: 8G fits"
+( LIM_MEM_MAX_MIB=8192; tui_mem_check 9G ) > "${W}/tm" && bad "tui memory: above the boot limit refused" || ok "tui memory: above the boot limit refused"
+grep -q 'MOVABLECORE' "${W}/tm" && ok "tui memory: says how to get a larger limit" || bad "tui memory hint" "$(cat "${W}/tm")"
+( LIM_MEM_MAX_MIB=0; tui_mem_check 64G ) >/dev/null && ok "tui memory: limit 0 means unknown" || bad "tui memory: limit 0"
+( LIM_MEM_MAX_MIB=""; tui_mem_check 256M ) >/dev/null && bad "tui memory: tiny size refused" || ok "tui memory: tiny size refused"
+( LIM_MEM_MAX_MIB=""; tui_mem_check '8G;id' ) >/dev/null && bad "tui memory: junk refused" || ok "tui memory: junk refused"
+( LIM_MEM_MAX_MIB=""; tui_mem_check 6144M ) >/dev/null && ok "tui memory: MiB sizes accepted" || bad "tui memory: 6144M"
+( LIM_CPUS=1-15; tui_cpu_items 4-7; echo "${#TUI_ITEMS[@]}|${TUI_ITEMS[2]}|${TUI_ITEMS[11]}|${TUI_ITEMS[1]}|${TUI_ITEMS[22]}" ) > "${W}/tc"
+eq "tui CPU list: one entry per usable CPU, saved ones ticked" "$(cut -d'|' -f1-3 "${W}/tc")" "45|off|on"
+grep -q '^.*|CPU 1  P-core 1, node 0|' "${W}/tc" && ok "tui CPU list: core type from the scan" || bad "tui CPU type" "$(cat "${W}/tc")"
+grep -q 'CPU 8  E-core 8, node 0  (scan: better left to the host)' "${W}/tc" && ok "tui CPU list: marks CPUs the scan keeps for the host" || bad "tui CPU host hint" "$(cat "${W}/tc")"
+( DET_GPUS="0000:01:00.0|nvidia|12||GPU One"$'\n'"0000:00:02.0|i915|2|boot-display|iGPU"; DET_NICS="0000:05:00.0|igc|none|default-network|NIC"
+  DET_STORAGE_CONTROLLERS="0000:04:00.0|nvme|9|host-root-disk|Root NVMe"; DET_USB_CONTROLLERS=""
+  tui_device_items "0000:01:00.0"; printf '%s\n' "${TUI_ITEMS[@]}" ) > "${W}/td"
+eq "tui devices: host root disk controller never offered" "$(grep -c '0000:04:00.0' "${W}/td")" "0"
+eq "tui devices: saved device ticked" "$(sed -n 3p "${W}/td")" "on"
+grep -q 'host loses its boot-display' "${W}/td" && grep -q 'NIC \[igc\] (no IOMMU) - host loses its default-network' "${W}/td" && ok "tui devices: says what the host loses" || bad "tui device text" "$(cat "${W}/td")"
+printf '#!/bin/sh\necho "$*" >> "%s"\necho "conf=${MKULTRA_CONF:-} dry=${MK_DRY_RUN:-0}" >> "%s"\necho "recorder: $*"\n' "${W}/tui.calls" "${W}/tui.env" > "${W}/tui-rec"; chmod 755 "${W}/tui-rec"; : > "${W}/tui.calls"
+# menus take the item's tag or its number; checklists take numbers (CPU n is number n here)
+printf '%s\n' 1 "" custom "4 5 6 7" 6G launch "" quit > "${W}/ans1"
+( MK_UI=plain UI_FD=9 MK_TUI_MKULTRA="${W}/tui-rec" "${ROOT}/bin/mkultra" tui 9<"${W}/ans1" ) > "${W}/tui1.out" 2>&1 && ok "tui: scripted session ends cleanly" || bad "tui scripted session" "$(tail -5 "${W}/tui1.out")"
+eq "tui: status, then a custom launch" "$(cat "${W}/tui.calls" | tr '\n' '~')" "status~launch --cpus 4-7 --memory 6G --no-devices~"
+grep -q 'Launch (custom): done' "${W}/tui1.out" && ok "tui: reports the result of an action" || bad "tui result line" "$(tail -5 "${W}/tui1.out")"
+printf '%s\n' custom "2 3" 4G saved y "" back quit > "${W}/ans2"; : > "${W}/tui.calls"
+( MK_UI=plain UI_FD=9 MK_TUI_MKULTRA="${W}/tui-rec" "${ROOT}/bin/mkultra" tui 9<"${W}/ans2" ) > "${W}/tui2.out" 2>&1
+eq "tui: custom choice saved as the default" "$(mk_config_get CHILD_CPUS)|$(mk_config_get CHILD_MEMORY)|$(mk_config_get CHILD_DEVICES)" "2-3|4G|"
+eq "tui: saving launches nothing" "$(wc -l < "${W}/tui.calls")" "0"
+# presets: stand-ins for lib/presets.sh (the real one replaces them when present)
+tui_stub=0
+if ! declare -F mk_preset_save >/dev/null; then
+tui_stub=1
+mk_preset_names() { local f; for f in "${MK_ETC}"/presets.d/*.conf; do [ -f "${f}" ] && basename "${f}" .conf; done; return 0; }
+mk_preset_load() { [ -f "${MK_ETC}/presets.d/$1.conf" ] || return 1; PRESET_CPUS="$(sed -n 1p "${MK_ETC}/presets.d/$1.conf")"; PRESET_MEMORY="$(sed -n 2p "${MK_ETC}/presets.d/$1.conf")"; PRESET_DEVICES_SET=0; }
+mk_preset_save() { mkdir -p "${MK_ETC}/presets.d"; printf '%s\n' "$2" "$3" > "${MK_ETC}/presets.d/$1.conf"; }
+mk_preset_delete() { rm -f "${MK_ETC}/presets.d/$1.conf"; }
+export -f mk_preset_names mk_preset_load mk_preset_save mk_preset_delete
+fi
+printf '%s\n' custom "2 3" 4G preset 'bad name' "" lab "lab box" "" back presets lab launch "" quit > "${W}/ans4"; : > "${W}/tui.calls"
+( MK_UI=plain UI_FD=9 MK_TUI_MKULTRA="${W}/tui-rec" "${ROOT}/bin/mkultra" tui 9<"${W}/ans4" ) > "${W}/tui4.out" 2>&1
+grep -q "'bad name' is not a valid name" "${W}/tui4.out" && ok "tui: bad preset name refused" || bad "tui bad preset name" "$(tail -20 "${W}/tui4.out")"
+eq "tui: custom choice saved as a preset, then launched from the presets menu" "$(cat "${W}/tui.calls" | tr '\n' '~')" "launch --preset lab~"
+[ "${tui_stub}" = 1 ] && unset -f mk_preset_names mk_preset_load mk_preset_save mk_preset_delete; rm -rf "${MK_ETC}/presets.d"
+echo "== mkultra tui: review fixes"
+# plain prompts at a real terminal: answers are read even though $(...) captures stdout
+if command -v script >/dev/null; then
+    : > "${W}/tui.calls"
+    printf 'launch\ny\n\nquit\n' | MK_TUI_MKULTRA="${W}/tui-rec" timeout 20 script -qec "${ROOT}/bin/mkultra tui --plain" /dev/null > "${W}/tui5.out" 2>&1
+    eq "tui --plain at a terminal: the person's choices run (not the first item forever)" "$(cat "${W}/tui.calls" | tr '\n' '~')" "launch~"
+else echo "  skip tui terminal test (no 'script')"; fi
+# a lost answer stream never confirms
+printf '%s\n' launch > "${W}/ans6"; : > "${W}/tui.calls"
+( MK_UI=plain UI_FD=9 MK_TUI_MKULTRA="${W}/tui-rec" "${ROOT}/bin/mkultra" tui 9<"${W}/ans6" ) >/dev/null 2>&1
+eq "tui: an answer stream that ends at a question means no" "$(wc -l < "${W}/tui.calls")" "0"
+# --conf and --dry-run reach the commands the menu runs; no saves in dry-run
+cp -p "${MKULTRA_CONF}" "${W}/alt.conf"; : > "${W}/tui.calls"; : > "${W}/tui.env"
+printf '%s\n' launch y "" custom "2" 4G saved y "" back quit > "${W}/ans7"
+( unset MKULTRA_CONF; MK_UI=plain UI_FD=9 MK_TUI_MKULTRA="${W}/tui-rec" "${ROOT}/bin/mkultra" --conf "${W}/alt.conf" --dry-run tui 9<"${W}/ans7" ) > "${W}/tui7.out" 2>&1
+eq "tui: --conf and --dry-run passed on to actions" "$(cat "${W}/tui.env")" "conf=${W}/alt.conf dry=1"
+cmp -s "${MKULTRA_CONF}" "${W}/alt.conf" && grep -q -- '--dry-run: nothing was saved' "${W}/tui7.out" && ok "tui: --dry-run saves nothing" || bad "tui dry-run save" "$(tail -5 "${W}/tui7.out")"
+# stop names the instances that were shown
+: > "${W}/tui.calls"
+( MK_TUI_MKULTRA="${W}/tui-rec"; MK_UI=plain; ui_yesno() { return 0; }; ui_pause() { :; }; UI_LOG=/dev/null; tui_stop "agent" ) >/dev/null 2>&1
+eq "tui: stop names the shown instance, never --all" "$(cat "${W}/tui.calls")" "stop agent"
+# saved launch: settings changed while the question was open -> nothing launched
+: > "${W}/tui.calls"; cp -p "${MKULTRA_CONF}" "${W}/conf.bak"
+( MK_TUI_MKULTRA="${W}/tui-rec"; MK_UI=plain; UI_LOG=/dev/null; ui_pause() { :; }; ui_msg() { echo "MSG $2"; }
+  mk_load_config; ui_yesno() { mk_config_set CHILD_MEMORY 1T >/dev/null; return 0; }; tui_launch_saved ) > "${W}/tui8.out" 2>&1
+eq "tui: saved launch refuses settings that changed after confirming" "$(wc -l < "${W}/tui.calls")" "0"
+cp -p "${W}/conf.bak" "${MKULTRA_CONF}"
+( MK_TUI_MKULTRA="${W}/tui-rec"; MK_UI=plain; UI_LOG=/dev/null; ui_pause() { :; }; mk_load_config; ui_yesno() { return 0; }; tui_launch_saved ) >/dev/null 2>&1
+eq "tui: saved launch runs when nothing changed" "$(cat "${W}/tui.calls")" "launch"
+# profile saved as one write; a legacy device list does not come back
+printf 'CHILD_CPUS="4-7"\nCHILD_MEMORY="8G"\nPASSTHROUGH_PCI_DEVICES="01:00.0"\n' > "${W}/leg.conf"; chmod 644 "${W}/leg.conf"
+( MK_CONF="${W}/leg.conf"; tui_config_commit 2-3 4G "" ) && ok "tui: profile committed" || bad "tui profile commit"
+eq "tui: emptied devices stay empty with a legacy config" "$( MK_CONF="${W}/leg.conf"; CHILD_DEVICES=""; PASSTHROUGH_PCI_DEVICES=""; mk_load_config "${W}/leg.conf"; echo "${CHILD_CPUS}|${CHILD_MEMORY}|${CHILD_DEVICES}")" "2-3|4G|"
+eq "tui: no temp files left beside the config" "$(ls "${W}" | grep -c 'leg.conf.')" "0"
+( MK_CONF="${W}/leg.conf"; tui_config_commit 2-3 $'4G\nrm -rf /' "" ) && bad "tui: bad value refused, file unchanged" || eq "tui: bad value refused, file unchanged" "$(grep -c rm "${W}/leg.conf")" "0"
+( "${ROOT}/bin/mkultra" tui </dev/null ) > "${W}/tui3.out" 2>&1 && bad "tui without a terminal refused" || ok "tui without a terminal refused"
+grep -q 'needs a terminal' "${W}/tui3.out" && ok "tui: explains why" || bad "tui no-terminal message" "$(cat "${W}/tui3.out")"
+"${ROOT}/bin/mkultra" help | grep -q 'mkultra tui' && ok "help lists tui" || bad "help lists tui"
 echo "== boot entry command lines"
 DET_CMDLINE_BASE="root=UUID=1 rw"; DET_IOMMU_PARAM="amd_iommu=on iommu=pt"; MOVABLECORE=24G; MODULE_SIGNING_ENFORCE=false
 eq "host entry"  "$(mk_boot_cmdline_host)" "root=UUID=1 rw amd_iommu=on iommu=pt movablecore=24G"
@@ -321,6 +466,46 @@ if [ "$(id -u)" = 0 ] && mkdir -p "${W}/mkfs" && mount -t tmpfs none "${W}/mkfs"
     "${ROOT}/bin/mkultra" autolaunch >/dev/null 2>&1 && ok "autolaunch succeeds after reset" || bad "autolaunch after reset"
     [ ! -f "${MK_STATE}/autolaunch.failures" ] && ok "success clears counter" || bad "counter cleared"
     "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
+    echo "== autolaunch with resources chosen at boot"
+    mkdir -p "${MK_ETC}/presets.d"
+    printf 'DESCRIPTION="test"\nCHILD_CPUS="4-5"\nCHILD_MEMORY="4G"\nCHILD_DEVICES=""\n' > "${MK_ETC}/presets.d/small.conf"; chmod 644 "${MK_ETC}/presets.d/small.conf"
+    echo "root=UUID=x rw mkultra.autolaunch=agent mkultra.preset=small" > "${W}/cmdline"
+    : > "${FAKE_KERF_LOG}"; rm -f "${MK_STATE}/autolaunch.failures"
+    MK_PROC_CMDLINE="${W}/cmdline" "${ROOT}/bin/mkultra" autolaunch > "${W}/al1.out" 2>&1 && ok "autolaunch with mkultra.preset=" || bad "autolaunch preset" "$(tail -5 "${W}/al1.out")"
+    grep -q -- 'create agent --cpus=8,10 --memory=4GB' "${FAKE_KERF_LOG}" && ok "preset CPUs and memory reach kerf" || bad "preset resources" "$(cat "${FAKE_KERF_LOG}")"
+    grep -q 'preset small' "${MK_RUN}/autolaunch.status" && ok "status names the preset" || bad "status names the preset" "$(cat "${MK_RUN}/autolaunch.status")"
+    grep -q 'CHILD_CPUS="4-7"' "${MK_CONF}" && ok "saved config unchanged by a boot-time choice" || bad "saved config unchanged"
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
+    echo "root=UUID=x rw mkultra.autolaunch=agent mkultra.preset=small mkultra.cpus=6-7 mkultra.memory=6G" > "${W}/cmdline"
+    : > "${FAKE_KERF_LOG}"
+    MK_PROC_CMDLINE="${W}/cmdline" "${ROOT}/bin/mkultra" autolaunch > "${W}/al2.out" 2>&1
+    grep -q -- 'create agent --cpus=12,14 --memory=6GB' "${FAKE_KERF_LOG}" && ok "mkultra.cpus= / mkultra.memory= win over the preset" || bad "cmdline overrides" "$(cat "${FAKE_KERF_LOG}")"
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
+    echo "root=UUID=x rw mkultra.autolaunch=agent mkultra.preset=nosuch mkultra.cpus=0-3" > "${W}/cmdline"
+    : > "${FAKE_KERF_LOG}"
+    MK_PROC_CMDLINE="${W}/cmdline" "${ROOT}/bin/mkultra" autolaunch > "${W}/al3.out" 2>&1 && ok "bad boot parameters fall back to the saved settings" || bad "fallback" "$(tail -5 "${W}/al3.out")"
+    grep -q -- 'create agent --cpus=8,10,12,14 --memory=8GB' "${FAKE_KERF_LOG}" && ok "fallback uses CHILD_CPUS / CHILD_MEMORY" || bad "fallback resources" "$(cat "${FAKE_KERF_LOG}")"
+    grep -q 'CPU 0 always stays with the host' "${W}/al3.out" && grep -q "no preset 'nosuch'" "${W}/al3.out" && ok "ignored parameters are reported" || bad "ignored parameters reported" "$(cat "${W}/al3.out")"
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
+    # run again while the agent is up: left alone, choice reported as not applied
+    "${ROOT}/bin/mkultra" launch agent >/dev/null 2>&1
+    echo "root=UUID=x rw mkultra.autolaunch=agent mkultra.preset=small" > "${W}/cmdline"; : > "${FAKE_KERF_LOG}"
+    MK_PROC_CMDLINE="${W}/cmdline" "${ROOT}/bin/mkultra" autolaunch > "${W}/al4.out" 2>&1
+    [ ! -s "${FAKE_KERF_LOG}" ] && grep -q 'already running.*NOT applied' "${MK_RUN}/autolaunch.status" && ok "autolaunch leaves a running agent alone and says the choice was not applied" || bad "running agent" "$(cat "${MK_RUN}/autolaunch.status"; cat "${FAKE_KERF_LOG}")"
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
+    # a failed attempt stops only what it started
+    mkdir -p "${MK_SYSFS}/instances/other"; echo active > "${MK_SYSFS}/instances/other/status"; echo 9 > "${MK_SYSFS}/instances/other/id"
+    rm -f "${MK_STATE}/autolaunch.failures"
+    FAKE_FAIL=load MK_PROC_CMDLINE="${W}/cmdline" "${ROOT}/bin/mkultra" autolaunch > "${W}/al5.out" 2>&1
+    [ -d "${MK_SYSFS}/instances/other" ] && [ ! -d "${MK_SYSFS}/instances/agent" ] && ok "failed autolaunch leaves instances it did not start" || bad "failure cleanup scope" "$(ls "${MK_SYSFS}/instances"; tail -3 "${W}/al5.out")"
+    rm -rf "${MK_SYSFS}/instances/other"; rm -f "${MK_STATE}/autolaunch.failures"; "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
+    "${ROOT}/bin/mkultra" preset list > "${W}/pl.out" 2>&1; grep -q '^  small: CPUs 4-5, 4G, devices none - test' "${W}/pl.out" && ok "preset list" || bad "preset list" "$(cat "${W}/pl.out")"
+    "${ROOT}/bin/mkultra" preset save wide --memory 6G --description "six gigs" > "${W}/ps.out" 2>&1
+    grep -q '^CHILD_CPUS="4-7"$' "${MK_ETC}/presets.d/wide.conf" && grep -q '^CHILD_MEMORY="6G"$' "${MK_ETC}/presets.d/wide.conf" && ! grep -q CHILD_DEVICES "${MK_ETC}/presets.d/wide.conf" \
+        && ok "preset save fills unset values from the config" || bad "preset save" "$(cat "${W}/ps.out")"
+    "${ROOT}/bin/mkultra" preset save bad --cpus 0-3 >/dev/null 2>&1 && bad "preset save refuses CPU 0" || ok "preset save refuses CPU 0"
+    "${ROOT}/bin/mkultra" preset delete wide >/dev/null 2>&1; [ ! -f "${MK_ETC}/presets.d/wide.conf" ] && ok "preset delete" || bad "preset delete"
+    rm -f "${MK_ETC}/presets.d/small.conf" "${MK_STATE}/autolaunch.failures"
     echo "== in-memory child root, profiles, doctor"
     : > "${W}/ram.img"
     ( CHILD_ROOT_MODE=ram; CHILD_INITRD_PATH=""; HOST_KERNEL_VERSION=1.2.3-none; mk_launch agent ) > "${W}/ram0.out" 2>&1 && bad "ram child without an image refused" || ok "ram child without an image refused"
@@ -368,10 +553,229 @@ if [ "$(id -u)" = 0 ] && mkdir -p "${W}/mkfs" && mount -t tmpfs none "${W}/mkfs"
     "${ROOT}/bin/mkultra" launch agent --devices 'x;reboot' > "${W}/nd2.out" 2>&1 && bad "launch --devices validates its list" "$(cat "${W}/nd2.out")" || ok "launch --devices validates its list"
     "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
     ( . "${ROOT}/lib/common.sh"; MK_CONF="${MK_CONF}" mk_config_set CHILD_DEVICES "" ) >/dev/null 2>&1
+    echo "== launch --cpus / --memory / --preset / --check"
+    export MK_ZONEINFO="${W}/zoneinfo16"
+    : > "${FAKE_KERF_LOG}"; "${ROOT}/bin/mkultra" launch --cpus 4-5 --memory 4G > "${W}/ov.out" 2>&1
+    grep -q -- 'init --cpus=8,10 --memory=4224MB' "${FAKE_KERF_LOG}" && grep -q -- 'create agent --cpus=8,10 --memory=4GB' "${FAKE_KERF_LOG}" \
+        && ok "launch --cpus/--memory sizes pool and instance" || bad "launch overrides" "$(cat "${W}/ov.out"; cat "${FAKE_KERF_LOG}")"
+    grep -q 'CHILD_CPUS="4-7"' "${MK_CONF}" && grep -q 'CHILD_MEMORY="8G"' "${MK_CONF}" && ok "overrides leave the saved config alone" || bad "saved config changed"
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
+    ( . "${ROOT}/lib/common.sh"; . "${ROOT}/lib/detect.sh"; . "${ROOT}/lib/backend.sh"; mk_load_config; mk_pool_apply 4-7 8G "" ) >/dev/null 2>&1; : > "${FAKE_KERF_LOG}"
+    "${ROOT}/bin/mkultra" launch --cpus=6-7 --memory=2G > "${W}/ov2.out" 2>&1
+    ! grep -q ' init ' "${FAKE_KERF_LOG}" && grep -q -- 'create agent --cpus=12,14 --memory=2GB' "${FAKE_KERF_LOG}" \
+        && ok "a smaller launch runs inside the reserved pool without shrinking it" || bad "inside reserved pool" "$(cat "${W}/ov2.out"; cat "${FAKE_KERF_LOG}")"
+    grep -q 'POOL_MEMORY="8G"' "${MK_RUN}/pool.env" && ok "reserved pool record unchanged" || bad "pool record" "$(cat "${MK_RUN}/pool.env")"
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
+    # a pool that already holds a device: a new child still gets today's device checks
+    ( . "${ROOT}/lib/common.sh"; . "${ROOT}/lib/detect.sh"; . "${ROOT}/lib/backend.sh"; mk_load_config; ALLOW_DEVICES_WITHOUT_IOMMU=true mk_pool_apply 4-7 8G "0000:09:00.0" ) >/dev/null 2>&1; : > "${FAKE_KERF_LOG}"
+    "${ROOT}/bin/mkultra" launch --cpus 6-7 --memory 2G --devices 0000:09:00.0 > "${W}/ov7.out" 2>&1 && bad "reused pool still runs the device checks" || { ! grep -q ' create ' "${FAKE_KERF_LOG}" && grep -q 'not behind an active IOMMU' "${W}/ov7.out" && ok "reused pool still runs the device checks" || bad "device preflight on reuse" "$(cat "${W}/ov7.out")"; }
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1; : > "${FAKE_KERF_LOG}"
+    ( . "${ROOT}/lib/common.sh"; . "${ROOT}/lib/detect.sh"; . "${ROOT}/lib/backend.sh"; mk_load_config; MK_POOL_REUSE="4-7|8G" mk_pool_apply 4-7 8G "" ) >/dev/null 2>&1
+    eq "reuse of a pool released meanwhile is not re-created" "$?:$(wc -l < "${FAKE_KERF_LOG}")" "2:0"
+    "${ROOT}/bin/mkultra" launch --cpus 6-7 --memory 2G --devices 0000:09:00.0 --check > "${W}/ck3.out" 2>&1 && bad "--check applies the device policy" || { grep -q 'not behind an active IOMMU' "${W}/ck3.out" && ok "--check applies the device policy" || bad "--check devices" "$(cat "${W}/ck3.out")"; }
+    eq "--check with devices runs no kerf command" "$(wc -l < "${FAKE_KERF_LOG}")" "0"
+    mkdir -p "${MK_RUN}"; : > "${MK_RUN}/pool-degraded"
+    "${ROOT}/bin/mkultra" launch --cpus 6-7 --memory 2G --check > "${W}/ck4.out" 2>&1 && bad "--check refuses while the pool is degraded" || { grep -q 'did not stop cleanly' "${W}/ck4.out" && ok "--check refuses while the pool is degraded" || bad "--check degraded" "$(cat "${W}/ck4.out")"; }
+    rm -f "${MK_RUN}/pool-degraded"
+    ( mk_dmesg_has() { return 0; }; export MK_ZONEINFO; MK_POOL_ENV=/nonexistent; mk_launch_validate 6-7 2G ) > "${W}/ck5.out" 2>&1 && bad "a pool leak in the kernel log alone also refuses" || ok "a pool leak in the kernel log alone also refuses"
+    ( MK_DEVMAP_READONLY=1 _mk_devmap_put /dev/disk/by-id/x 0000:01:00.0 ); grep -q '^/dev/disk/by-id/x ' "${MK_STATE}/device-pci.map" 2>/dev/null && bad "--check does not record device mappings" || ok "--check does not record device mappings"
+    # an empty value is an error, never a fall back to the saved setting
+    : > "${FAKE_KERF_LOG}"
+    for a in "--cpus=" "--memory=" "--preset=" "--cpus::" "--memory::"; do
+        if [[ "${a}" == *:: ]]; then "${ROOT}/bin/mkultra" launch "${a%::}" "" > "${W}/em.out" 2>&1; else "${ROOT}/bin/mkultra" launch "${a}" > "${W}/em.out" 2>&1; fi
+        [ $? -ne 0 ] && grep -q 'empty' "${W}/em.out" && ok "launch ${a%::} with an empty value refused" || bad "empty ${a}" "$(cat "${W}/em.out")"
+    done
+    "${ROOT}/bin/mkultra" launch --cpus= --check > "${W}/em.out" 2>&1 && bad "--check reports an empty value too" || ok "--check reports an empty value too"
+    eq "empty values run no kerf command" "$(wc -l < "${FAKE_KERF_LOG}")" "0"
+    # a running child keeps its resources: asking for others is a distinct failure (3)
+    "${ROOT}/bin/mkultra" launch --cpus 4-5 --memory 4G >/dev/null 2>&1; : > "${FAKE_KERF_LOG}"
+    "${ROOT}/bin/mkultra" launch --cpus 6-7 --memory 2G > "${W}/act.out" 2>&1
+    eq "other resources while a child runs: result 3" "$?" "3"
+    grep -q 'NOT applied' "${W}/act.out" && grep -q 'CPUs 4-5, 4G' "${W}/act.out" && ok "...and says what the running child has" || bad "active child message" "$(cat "${W}/act.out")"
+    eq "...and runs no kerf command" "$(grep -c ' init \| create \| load \| start ' "${FAKE_KERF_LOG}")" "0"
+    "${ROOT}/bin/mkultra" launch --cpus 4-5 --memory 4G > "${W}/act2.out" 2>&1; eq "the same resources while it runs: already running, ok" "$?" "0"
+    "${ROOT}/bin/mkultra" launch > "${W}/act3.out" 2>&1; eq "a plain launch while it runs: already running, ok" "$?" "0"
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
+    [ ! -e "${MK_RUN}/active-instance.res" ] && ok "stop forgets the running child's resources" || bad "active-instance.res left behind"
+    # pool changes are serialised; a release drops the record before kerf lets go
+    ( . "${ROOT}/lib/common.sh"; . "${ROOT}/lib/detect.sh"; . "${ROOT}/lib/backend.sh"; mk_load_config; mk_pool_apply 4-7 8G "" ) >/dev/null 2>&1
+    [ -s "${MK_RUN}/zone-mib" ] && ok "the zone before the first pool is recorded for this boot" || bad "zone-mib not recorded"
+    ( exec 9> "${MK_RUN}/pool.lock"; flock 9; : > "${FAKE_KERF_LOG}"
+      ( . "${ROOT}/lib/common.sh"; . "${ROOT}/lib/detect.sh"; . "${ROOT}/lib/backend.sh"; mk_load_config; MK_POOL_LOCK_WAIT=1 mk_pool_release ) > "${W}/lk.out" 2>&1
+      echo "$?:$(wc -l < "${FAKE_KERF_LOG}"):$([ -f "${MK_RUN}/pool.env" ] && echo kept)" > "${W}/lk.res" )
+    eq "a pool change waits for the one in progress and gives up cleanly" "$(cat "${W}/lk.res")" "1:0:kept"
+    ( . "${ROOT}/lib/common.sh"; . "${ROOT}/lib/detect.sh"; . "${ROOT}/lib/backend.sh"; mk_load_config; FAKE_FAIL=init mk_pool_release ) >/dev/null 2>&1
+    [ -f "${MK_RUN}/pool.env" ] && ok "a release kerf refused keeps the pool record" || bad "record lost on failed release"
+    ( . "${ROOT}/lib/common.sh"; . "${ROOT}/lib/detect.sh"; . "${ROOT}/lib/backend.sh"; mk_load_config
+      mk_kerf() { [ -f "${MK_POOL_ENV}" ] && echo present > "${W}/rel.order" || echo gone > "${W}/rel.order"; return 0; }; mk_devices_reclaim() { :; }; mk_pool_release ) >/dev/null 2>&1
+    eq "release removes the record before kerf releases the pool" "$(cat "${W}/rel.order" 2>/dev/null)" "gone"
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1; : > "${FAKE_KERF_LOG}"
+    "${ROOT}/bin/mkultra" launch --cpus 0-3 > "${W}/ov3.out" 2>&1 && bad "launch --cpus with CPU 0 refused" || ok "launch --cpus with CPU 0 refused"
+    "${ROOT}/bin/mkultra" launch --memory 64G > "${W}/ov4.out" 2>&1 && bad "launch --memory over the ceiling refused" || ok "launch --memory over the ceiling refused"
+    "${ROOT}/bin/mkultra" launch --cpus '4;reboot' > "${W}/ov5.out" 2>&1 && bad "odd characters in --cpus refused" || ok "odd characters in --cpus refused"
+    eq "refused launches run no kerf command" "$(wc -l < "${FAKE_KERF_LOG}")" "0"
+    "${ROOT}/bin/mkultra" launch smoke --cpus 4-5 > "${W}/ov6.out" 2>&1 && bad "smoke refuses --cpus" || ok "smoke refuses --cpus"
+    "${ROOT}/bin/mkultra" launch --cpus 4-5 --memory 12G --check > "${W}/ck.out" 2>&1 && grep -q 'plan            CPUs 4-5  memory 12G' "${W}/ck.out" && grep -q 'memory up to 15G' "${W}/ck.out" \
+        && ok "--check validates and shows the plan" || bad "--check" "$(cat "${W}/ck.out")"
+    "${ROOT}/bin/mkultra" launch --memory 20G --check > "${W}/ck2.out" 2>&1 && bad "--check fails for a launch that would be refused" || ok "--check fails for a launch that would be refused"
+    eq "--check runs no kerf command" "$(wc -l < "${FAKE_KERF_LOG}")" "0"
+    # --preset reads real preset files (lib/presets.sh), as data
+    export MK_PRESET_DIR="${W}/launch-presets"; mkdir -p "${MK_PRESET_DIR}"
+    printf 'CHILD_CPUS="4-5"\nCHILD_MEMORY="2G"\nCHILD_DEVICES=""\n' > "${MK_PRESET_DIR}/small.conf"
+    printf 'CHILD_CPUS="6-7"\nCHILD_MEMORY="3G"\n' > "${MK_PRESET_DIR}/keepdev.conf"
+    chmod 644 "${MK_PRESET_DIR}"/*.conf
+    chmod 666 "${MK_PRESET_DIR}/small.conf"
+    "${ROOT}/bin/mkultra" launch --preset small --check > "${W}/prw.out" 2>&1 && bad "world-writable preset is not used" || { grep -q 'refusing .*small.conf' "${W}/prw.out" && ok "world-writable preset is not used" || bad "preset trust" "$(cat "${W}/prw.out")"; }
+    chmod 644 "${MK_PRESET_DIR}/small.conf"
+    printf 'CHILD_CPUS="4-5"\nCHILD_MEMORY="2G"\ntouch %s/presets-ran\n' "${W}" > "${MK_PRESET_DIR}/code.conf"
+    "${ROOT}/bin/mkultra" launch --preset code --check >/dev/null 2>&1 && bad "a preset with a non-setting line is refused" || ok "a preset with a non-setting line is refused"
+    [ ! -e "${W}/presets-ran" ] && ok "preset files are never executed" || bad "preset file executed"
+    rm -f "${MK_PRESET_DIR}/code.conf"
+    ( . "${ROOT}/lib/common.sh"; MK_CONF="${MK_CONF}" mk_config_set CHILD_DEVICES "0000:aa:00.0" ) >/dev/null 2>&1
+    : > "${FAKE_KERF_LOG}"; "${ROOT}/bin/mkultra" launch --preset small > "${W}/pr1.out" 2>&1
+    grep -q -- 'init --cpus=8,10 --memory=2176MB --devices=none' "${FAKE_KERF_LOG}" && grep -q -- 'create agent --cpus=8,10 --memory=2GB' "${FAKE_KERF_LOG}" && ok "--preset sets CPUs, memory and (no) devices" || bad "--preset" "$(cat "${W}/pr1.out" "${FAKE_KERF_LOG}" | tr "\n" "~")"
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1; : > "${FAKE_KERF_LOG}"
+    "${ROOT}/bin/mkultra" launch --preset small --memory 3G --check > "${W}/pr2.out" 2>&1; grep -q 'plan            CPUs 4-5  memory 3G  devices none' "${W}/pr2.out" && ok "flags win over the preset" || bad "flags over preset" "$(cat "${W}/pr2.out")"
+    "${ROOT}/bin/mkultra" launch --preset keepdev --check > "${W}/pr3.out" 2>&1; grep -q 'memory 3G  devices 0000:aa:00.0' "${W}/pr3.out" && ok "a preset without devices keeps the saved ones" || bad "preset keeps devices" "$(cat "${W}/pr3.out")"
+    "${ROOT}/bin/mkultra" launch --preset nosuch > "${W}/pr4.out" 2>&1 && bad "unknown preset refused" || ok "unknown preset refused"
+    "${ROOT}/bin/mkultra" launch --preset '../x' > "${W}/pr5.out" 2>&1 && bad "path-like preset name refused" || ok "path-like preset name refused"
+    ( . "${ROOT}/lib/common.sh"; MK_CONF="${MK_CONF}" mk_config_set CHILD_DEVICES "" ) >/dev/null 2>&1
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
+    unset MK_ZONEINFO MK_PRESET_DIR
     umount "${W}/mkfs"
 else
     echo "  skip (needs root and tmpfs)"
 fi
+
+echo "== presets and boot-time resources"
+(
+    set +e
+    P="${W}/presets"; mkdir -p "${P}/etc" "${P}/bin" "${P}/boot" "${P}/esp/loader/entries"
+    MK_ETC="${P}/etc"; MK_PRESET_DIR="${P}/etc/presets.d"; MK_BOOT_ENV="${P}/etc/boot.env"
+    MK_MANIFEST="${P}/manifest"; MK_STATE="${P}/state"; mkdir -p "${MK_STATE}"
+    DET_CPU_ONLINE="0-15"
+    mk_cpus_valid 4-7,12 >/dev/null && echo CPUS_OK
+    mk_cpus_valid 0-3 >/dev/null || echo CPU0_REFUSED
+    mk_cpus_valid 4-40 >/dev/null || echo OFFLINE_REFUSED
+    mk_cpus_valid '4;reboot' >/dev/null || echo CPUS_SYNTAX_REFUSED
+    mk_memory_valid 8G >/dev/null && mk_memory_valid 4096M >/dev/null && echo MEM_OK
+    mk_memory_valid 100M >/dev/null || echo MEM_SMALL_REFUSED
+    mk_memory_valid '8G$(x)' >/dev/null || echo MEM_SYNTAX_REFUSED
+    mk_device_list_valid '01:00.0 0000:02:00.1 /dev/disk/by-id/usb-x' >/dev/null && echo DEVS_OK
+    mk_device_list_valid '/dev/../etc' >/dev/null || echo DEVS_DOTDOT_REFUSED
+    # save / load: the device key absent = saved setting; present + empty = none
+    mk_preset_save big 4-11 24G - 32G "GPU work" >/dev/null 2>&1
+    mk_preset_save small 4-5 4G "" >/dev/null 2>&1
+    mk_preset_save gpu 6-7 8G "0000:01:00.0 0000:01:00.1" >/dev/null 2>&1
+    mk_preset_save 'bad name' 4-5 4G >/dev/null 2>&1 || echo BAD_NAME_REFUSED
+    mk_preset_save cpu0 0-3 4G >/dev/null 2>&1 || echo SAVE_CPU0_REFUSED
+    echo "NAMES=$(mk_preset_names | tr '\n' ' ')"
+    mk_preset_load big >/dev/null && echo "BIG=${PRESET_CPUS}|${PRESET_MEMORY}|${PRESET_DEVICES_SET}|${PRESET_MOVABLECORE}|${PRESET_DESCRIPTION}"
+    mk_preset_load small >/dev/null && echo "SMALL=${PRESET_DEVICES_SET}|${PRESET_DEVICES}"
+    # a hand-edited file is read as data, never run
+    printf 'CHILD_CPUS="4-5"\nCHILD_MEMORY="4G"\n$(touch %s/pwned)\n' "${P}" > "${MK_PRESET_DIR}/evil.conf"
+    mk_preset_load evil >/dev/null 2>&1 || echo EVIL_REFUSED
+    [ -e "${P}/pwned" ] || echo EVIL_NOT_RUN
+    printf 'CHILD_CPUS="4-5"\nCHILD_MEMORY="4G`id`"\n' > "${MK_PRESET_DIR}/evil.conf"
+    mk_preset_load evil >/dev/null 2>&1 || echo BACKTICK_REFUSED
+    rm -f "${MK_PRESET_DIR}/evil.conf"
+    # kernel command line -> resources for this launch
+    mk_cmdline_resources "root=UUID=1 mkultra.autolaunch=agent mkultra.preset=big quiet"
+    echo "CL1=${MK_SEL_CPUS}|${MK_SEL_MEMORY}|${MK_SEL_DEVICES_SET}|${MK_SEL_SOURCE}|${MK_SEL_PROBLEMS}"
+    mk_cmdline_resources "mkultra.preset=gpu mkultra.memory=12G"
+    echo "CL2=${MK_SEL_CPUS}|${MK_SEL_MEMORY}|${MK_SEL_DEVICES_SET}|${MK_SEL_DEVICES}"
+    mk_cmdline_resources "mkultra.cpus=8-9 mkultra.memory=6G mkultra.devices=01:00.0,0000:01:00.1"
+    echo "CL3=${MK_SEL_CPUS}|${MK_SEL_MEMORY}|${MK_SEL_DEVICES}"
+    # the boot menu may not hand over a device root never saved
+    CHILD_DEVICES="0000:03:00.0"
+    mk_cmdline_resources "mkultra.devices=03:00.0"; echo "CL_SAVED=${MK_SEL_DEVICES_SET}|${MK_SEL_DEVICES}"
+    mk_cmdline_resources "mkultra.devices=0000:09:00.0"; echo "CL_UNSAVED=${MK_SEL_DEVICES_SET}|$(grep -c 'not one of the saved' <<< "${MK_SEL_PROBLEMS}")"
+    CHILD_DEVICES=""
+    # ranges: backwards, beyond the machine (refused before expansion)
+    mk_cpus_valid 4,7-5 >/dev/null || echo BACKWARDS_REFUSED
+    timeout 5 bash -c '. "$1/lib/common.sh"; . "$1/lib/presets.sh"; DET_CPU_ONLINE=0-15; mk_cpus_valid 4-999999 >/dev/null' _ "${ROOT}"; [ $? = 1 ] && echo HUGE_RANGE_REFUSED_FAST
+    mk_cpus_valid 4-0999999999999 >/dev/null || echo LONG_NUMBER_REFUSED
+    # CPUs held by a pool (offline now) still count: the scan's cpu-map has them
+    printf '%s\n' "0 0" "1 2" "2 4" "3 6" "4 8" "5 10" > "${MK_STATE}/cpu-map"
+    ( DET_CPU_ONLINE="0-1"; mk_cpus_valid 4-5 >/dev/null ) && echo POOLED_CPUS_KNOWN
+    rm -f "${MK_STATE}/cpu-map"
+    mk_cmdline_resources "mkultra.devices=none"
+    echo "CL4=${MK_SEL_DEVICES_SET}|${MK_SEL_DEVICES}|${MK_SEL_CPUS}"
+    mk_cmdline_resources "mkultra.preset=nosuch mkultra.cpus=0-3 mkultra.memory=lots"
+    echo "CL5=${MK_SEL_CPUS}|${MK_SEL_MEMORY}|$(grep -c ignored <<< "${MK_SEL_PROBLEMS}")"
+    mk_cmdline_resources "root=UUID=1 mkultra.autolaunch=agent"
+    echo "CL6=${MK_SEL_SOURCE}|${MK_SEL_CPUS}"
+    # boot.env and the GRUB script: one entry per preset
+    echo k > "${P}/boot/vmlinuz-9.9"; echo i > "${P}/boot/initramfs-9.9.img"
+    mk_kernel_image()  { echo "${P}/boot/vmlinuz-9.9"; }
+    mk_kernel_initrd() { echo "${P}/boot/initramfs-9.9.img"; }
+    HOST_KERNEL_VERSION=9.9; DET_UCODE_IMAGES=""; DET_CMDLINE_BASE="root=UUID=1 rw"; DET_IOMMU_PARAM="iommu=pt"
+    MOVABLECORE=16G; MODULE_SIGNING_ENFORCE=false; HOST_CMDLINE_EXTRA=""
+    mk_boot_env_write >/dev/null 2>&1 && echo ENV_WRITTEN
+    ( . "${MK_BOOT_ENV}"; echo "ENVCOUNT=${MK_BOOT_PRESET_COUNT}"; echo "ENV1=${MK_BOOT_PRESET_1_NAME}|${MK_BOOT_PRESET_1_CMDLINE}" )
+    MK_GRUB_SCRIPT="${P}/41_mkultra"; _grub_regen() { :; }; BOOT_DEFAULT_ENTRY=unchanged
+    _grub_write >/dev/null 2>&1
+    printf 'prepare_grub_to_access_device() { echo "search --set=root X"; }\nmake_system_path_relative_to_its_root() { echo "$1"; }\n' > "${P}/grub-lib"
+    printf '#!/bin/sh\necho /dev/fake\n' > "${P}/bin/grub-probe"; chmod +x "${P}/bin/grub-probe"
+    sed -e "s|/etc/mkultra/boot.env|${MK_BOOT_ENV}|g" -e "s|/usr/share/grub/grub-mkconfig_lib|${P}/grub-lib|" "${MK_GRUB_SCRIPT}" > "${P}/41_test"
+    PATH="${P}/bin:${PATH}" sh "${P}/41_test" > "${P}/grub.out" 2>/dev/null && echo GRUB_SCRIPT_RAN
+    echo "MENUENTRIES=$(grep -c '^menuentry' "${P}/grub.out")"
+    grep -q "^menuentry 'PROJ-MK-ULTRA - big: GPU work (CPUs 4-11, 24G)' --class gnu-linux --id 'mkultra-preset-big'" "${P}/grub.out" && echo GRUB_PRESET_TITLE
+    grep -q "linux ${P}/boot/vmlinuz-9.9 root=UUID=1 rw iommu=pt movablecore=32G mkultra.autolaunch=agent mkultra.preset=big@$(mk_preset_stamp big)$" "${P}/grub.out" && echo GRUB_PRESET_OWN_MOVABLECORE
+    grep -q "movablecore=16G mkultra.autolaunch=agent mkultra.preset=small@[0-9]*$" "${P}/grub.out" && echo GRUB_PRESET_GLOBAL_MOVABLECORE
+    grep -q "mkultra.autolaunch=agent$" "${P}/grub.out" && echo GRUB_AGENT_KEPT
+    # systemd-boot: one file per preset; a deleted preset's entry goes away
+    DET_BLS_DIR="${P}/esp/loader/entries"; MK_BOOT_VMLINUZ="${P}/esp/vmlinuz-9.9"; MK_BOOT_INITRD="${P}/esp/initramfs-9.9.img"
+    cp "${P}/boot/vmlinuz-9.9" "${P}/boot/initramfs-9.9.img" "${P}/esp/"
+    _sdboot_write >/dev/null 2>&1
+    ls "${DET_BLS_DIR}" | tr '\n' ' ' | sed 's/^/BLS=/'; echo
+    grep -qx "options root=UUID=1 rw iommu=pt movablecore=16G mkultra.autolaunch=agent mkultra.preset=gpu@$(mk_preset_stamp gpu)" "${DET_BLS_DIR}/mkultra-preset-gpu.conf" && echo BLS_PRESET_OPTIONS
+    # the entry's stamp pins the preset version: a changed preset is not used
+    st="$(mk_preset_stamp gpu)"
+    mk_cmdline_resources "mkultra.preset=gpu@${st}"; [ "${MK_SEL_CPUS}" = 6-7 ] && echo STAMP_MATCH_USED
+    mk_preset_save gpu 8-9 8G >/dev/null 2>&1
+    mk_cmdline_resources "mkultra.preset=gpu@${st}"; [ -z "${MK_SEL_CPUS}" ] && grep -q 'changed after the boot menu' <<< "${MK_SEL_PROBLEMS}" && echo STAMP_CHANGED_REFUSED
+    mk_preset_save gpu 6-7 8G "0000:01:00.0 0000:01:00.1" >/dev/null 2>&1
+    mk_preset_delete gpu >/dev/null 2>&1
+    MK_BOOT_VMLINUZ=""; mk_boot_env_write >/dev/null 2>&1; MK_BOOT_VMLINUZ="${P}/esp/vmlinuz-9.9"; MK_BOOT_INITRD="${P}/esp/initramfs-9.9.img"
+    _sdboot_write >/dev/null 2>&1
+    [ ! -f "${DET_BLS_DIR}/mkultra-preset-gpu.conf" ] && [ -f "${DET_BLS_DIR}/mkultra-preset-big.conf" ] && echo BLS_STALE_REMOVED
+    BOOT_DEFAULT_ENTRY=preset:big; echo "DEFAULT=$(_boot_default_id)"
+    BOOT_DEFAULT_ENTRY=preset:gone; echo "DEFAULT_GONE=$(_boot_default_id 2>/dev/null)"
+    # a broken preset is left out, the menu is still written
+    printf 'CHILD_CPUS="0-3"\nCHILD_MEMORY="4G"\n' > "${MK_PRESET_DIR}/broken.conf"
+    mk_boot_env_write >/dev/null 2>&1 && ( . "${MK_BOOT_ENV}"; echo "AFTER_BROKEN=${MK_BOOT_PRESET_COUNT}" )
+    # a preset left out of the menu is never made the default
+    BOOT_DEFAULT_ENTRY=preset:broken; echo "DEFAULT_BROKEN=$(_boot_default_id 2>/dev/null)"
+) > "${W}/presets.out" 2>&1
+for m in CPUS_OK CPU0_REFUSED OFFLINE_REFUSED CPUS_SYNTAX_REFUSED MEM_OK MEM_SMALL_REFUSED MEM_SYNTAX_REFUSED DEVS_OK DEVS_DOTDOT_REFUSED \
+         BAD_NAME_REFUSED SAVE_CPU0_REFUSED EVIL_REFUSED EVIL_NOT_RUN BACKTICK_REFUSED ENV_WRITTEN GRUB_SCRIPT_RAN GRUB_PRESET_TITLE \
+         GRUB_PRESET_OWN_MOVABLECORE GRUB_PRESET_GLOBAL_MOVABLECORE GRUB_AGENT_KEPT BLS_PRESET_OPTIONS BLS_STALE_REMOVED \
+         BACKWARDS_REFUSED HUGE_RANGE_REFUSED_FAST LONG_NUMBER_REFUSED POOLED_CPUS_KNOWN STAMP_MATCH_USED STAMP_CHANGED_REFUSED; do
+    grep -qx "${m}" "${W}/presets.out" && ok "presets: ${m}" || bad "presets: ${m}" "$(tr '\n' '~' < "${W}/presets.out" | tail -c 600)"
+done
+pv() { grep "^$1=" "${W}/presets.out" | head -1 | cut -d= -f2-; }
+eq "preset names sorted"             "$(pv NAMES)" "big gpu small "
+eq "preset round trip"               "$(pv BIG)" "4-11|24G|0|32G|GPU work"
+eq "empty device list = no devices"  "$(pv SMALL)" "1|"
+eq "cmdline: preset"                 "$(pv CL1)" "4-11|24G|0|preset big|"
+eq "cmdline: memory= beats preset"   "$(pv CL2)" "6-7|12G|1|0000:01:00.0 0000:01:00.1"
+eq "cmdline: cpus/memory/devices"    "$(pv CL3)" "8-9|6G|01:00.0 0000:01:00.1"
+eq "cmdline: saved device accepted"  "$(pv CL_SAVED)" "1|03:00.0"
+eq "cmdline: unsaved device refused" "$(pv CL_UNSAVED)" "0|1"
+eq "cmdline: devices=none"           "$(pv CL4)" "1||"
+eq "cmdline: bad values ignored"     "$(pv CL5)" "||3"
+eq "cmdline: nothing chosen"         "$(pv CL6)" "|"
+eq "boot.env preset count"           "$(pv ENVCOUNT)" "3"
+eq "boot.env first preset"           "$(pv ENV1 | sed 's/@[0-9]*$/@N/')" "big|root=UUID=1 rw iommu=pt movablecore=32G mkultra.autolaunch=agent mkultra.preset=big@N"
+eq "GRUB: host + agent + 3 presets"  "$(pv MENUENTRIES)" "5"
+eq "BLS entries"                     "$(pv BLS)" "mkultra-agent.conf mkultra-host.conf mkultra-preset-big.conf mkultra-preset-gpu.conf mkultra-preset-small.conf "
+eq "default entry preset:NAME"       "$(pv DEFAULT)" "mkultra-preset-big"
+eq "default to a missing preset"     "$(pv DEFAULT_GONE)" ""
+eq "broken preset left out"          "$(pv AFTER_BROKEN)" "2"
+eq "skipped preset not the default"  "$(pv DEFAULT_BROKEN)" ""
+grep -q 'mkultra.preset' "${ROOT}/README.md" && grep -q 'mkultra.preset' "${ROOT}/docs/LAUNCH-RUNBOOK.md" && ok "boot-time choice documented" || bad "boot-time choice documented"
+"${ROOT}/bin/mkultra" help | grep -q 'preset save NAME' && ok "help lists preset save" || bad "help lists preset save"
 
 echo "== Arch specifics =="
 (

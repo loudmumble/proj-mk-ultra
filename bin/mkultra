@@ -5,15 +5,27 @@
 #   mkultra doctor                   check every assumption this tool makes about the kernel,
 #                                    kerf and this machine; says what to do next
 #   mkultra status                   pool, instances, boot entries, last autolaunch
+#   mkultra tui [--plain]            menu: status, launch (saved, custom CPUs/memory/devices,
+#                                    presets), console, stop, smoke test, doctor
 #   mkultra smoke-test               prove the child boot path (small, no devices)
 #   mkultra update-kerf              reinstall kerf to match the installed kernel (no rebuild)
 #       [--earlyprintk] [--cmdline "opts"]   debugging aids for a child that never reports
 #   mkultra launch [agent|smoke] [--console] [--no-devices | --devices "PCI ..."]
-#                                    --no-devices / --devices apply to this launch only
+#       [--cpus LIST] [--memory SIZE] [--preset NAME] [--check]
+#                                    --cpus/--memory/--preset/--devices apply to this
+#                                    launch only (saved config unchanged); memory is
+#                                    capped by the zone reserved at boot (movablecore=).
+#                                    --check: validate and show the plan, launch nothing
 #   mkultra stop [NAME|--all] [--release]
 #   mkultra console [NAME] [--log]   attach to the child console (--log: follow the captured log)
 #   mkultra pool apply [--with-devices]|release|probe [startG] [stepG]
 #   mkultra boot-entries refresh|preview|remove
+#                                    one boot entry per preset is written too
+#   mkultra preset list|show NAME|delete NAME
+#   mkultra preset save NAME [--cpus LIST] [--memory SIZE] [--devices "PCI ..." | --no-devices]
+#                            [--movablecore SIZE] [--description TEXT]
+#                                    named child resources, each its own boot entry
+#                                    (unset values come from the saved config)
 #   mkultra autolaunch --reset       clear the failed-autolaunch counter
 #   mkultra audit                    run the detection checks once
 #   mkultra rebaseline               accept current /boot as the integrity baseline
@@ -27,6 +39,11 @@
 #
 # Global flags: --dry-run  --verbose  --conf FILE
 # (autolaunch and post-update are run by systemd and the package-manager hooks)
+#
+# Boot-time choice (kernel command line, read by autolaunch; each wins over
+# the preset, which wins over the saved config):
+#   mkultra.preset=NAME  mkultra.cpus=LIST  mkultra.memory=SIZE
+#   mkultra.devices=PCI,PCI|none
 
 set -uo pipefail
 
@@ -36,15 +53,20 @@ LIB="$(cd "$(dirname "${SELF}")/../lib" && pwd)"
 . "${LIB}/common.sh"
 . "${LIB}/detect.sh"
 . "${LIB}/backend.sh"
+. "${LIB}/presets.sh"
 . "${LIB}/bootloader.sh"
+. "${LIB}/ui.sh"
+. "${LIB}/tui.sh"
 
 ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        --dry-run) MK_DRY_RUN=1 ;;
-        --verbose|-v) MK_VERBOSE=1 ;;
+        # exported: commands this one starts (the menu's actions, autolaunch's
+        # launch) must act on the same config file and stay dry
+        --dry-run) export MK_DRY_RUN=1 ;;
+        --verbose|-v) export MK_VERBOSE=1 ;;
         --conf) [ $# -ge 2 ] || { echo "--conf needs a file" >&2; exit 1; }
-                MKULTRA_CONF="$2"; MK_CONF="$2"; shift ;;
+                export MKULTRA_CONF="$2" MK_CONF="$2"; shift ;;
         *) ARGS+=("$1") ;;
     esac
     shift
@@ -63,7 +85,7 @@ cmd_status() {
     mk_step "PROJ-MK-ULTRA status"
     echo "  config          ${MK_CONF} $([ -f "${MK_CONF}" ] || echo '(missing)')"
     echo "  running kernel  $(uname -r)  multikernel=$( [ -d "${MK_SYSFS}" ] && echo yes || echo no)"
-    echo "  boot selection  $(grep -oE 'mkultra\.autolaunch=[^ ]+' /proc/cmdline || echo 'host (no autolaunch)')"
+    echo "  boot selection  $(grep -oE 'mkultra\.(autolaunch|preset|cpus|memory|devices)=[^ ]+' "${MK_PROC_CMDLINE:-/proc/cmdline}" | tr '\n' ' ' | grep . || echo 'host (no autolaunch)')"
     echo "  child plan      CPUs ${CHILD_CPUS:-?}  memory ${CHILD_MEMORY:-?}  devices $(mk_child_devices | grep . || echo none)  root ${CHILD_ROOT_MODE}"
     echo "  IOMMU           $( [ -n "$(ls /sys/kernel/iommu_groups 2>/dev/null)" ] && echo active || echo 'NOT active (devices cannot be handed over)')"
     if mountpoint -q "${MK_SYSFS}" 2>/dev/null; then
@@ -94,10 +116,25 @@ notify() {
 
 cmd_autolaunch() {
     mk_require_root; need_conf; mk_tree_trusted || return 1; mk_load_config
-    local profile fails_file="${MK_STATE}/autolaunch.failures" fails=0 max="${AUTOLAUNCH_MAX_FAILURES}" tmo="${AUTOLAUNCH_TIMEOUT}"
-    profile=$(grep -oE 'mkultra\.autolaunch=[^ ]+' /proc/cmdline | cut -d= -f2 || true)
+    local profile fails_file="${MK_STATE}/autolaunch.failures" fails=0 max="${AUTOLAUNCH_MAX_FAILURES}" tmo="${AUTOLAUNCH_TIMEOUT}" cl l what=""
+    # MK_PROC_CMDLINE: tests only
+    cl="$(cat "${MK_PROC_CMDLINE:-/proc/cmdline}" 2>/dev/null)"
+    profile=$(grep -oE 'mkultra\.autolaunch=[^ ]+' <<< "${cl}" | tail -1 | cut -d= -f2 || true)
     profile="${profile:-${1:-agent}}"
     case "${profile}" in agent|smoke) ;; *) mk_warn "unknown mkultra.autolaunch value '${profile}' - using agent"; profile=agent ;; esac
+    # resources chosen in the boot menu (preset entry, or typed by hand):
+    # this launch only, the saved configuration is not changed
+    if [ "${profile}" = agent ]; then
+        mk_detect_load
+        mk_cmdline_resources "${cl}"
+        # journal (each reason) + console/login notice (one line)
+        [ -n "${MK_SEL_PROBLEMS}" ] && while IFS= read -r l; do mk_warn "${l}"; done <<< "${MK_SEL_PROBLEMS}"
+        [ -n "${MK_SEL_PROBLEMS}" ] && notify "boot parameters not used, the preset or saved settings fill in: $(tr '\n' ';' <<< "${MK_SEL_PROBLEMS}" | sed 's/;$//; s/;/; /g')"
+        [ -n "${MK_SEL_CPUS}" ] && export MK_LAUNCH_CPUS="${MK_SEL_CPUS}"
+        [ -n "${MK_SEL_MEMORY}" ] && export MK_LAUNCH_MEMORY="${MK_SEL_MEMORY}"
+        [ "${MK_SEL_DEVICES_SET}" = 1 ] && export MK_LAUNCH_DEVICES="${MK_SEL_DEVICES}"
+        [ -n "${MK_SEL_SOURCE}" ] && { what=", ${MK_SEL_SOURCE}"; mk_info "resources for this boot: ${MK_SEL_SOURCE} (CPUs ${MK_LAUNCH_CPUS:-${CHILD_CPUS}}, memory ${MK_LAUNCH_MEMORY:-${CHILD_MEMORY}})"; }
+    fi
     [[ "${max}" =~ ^[0-9]+$ ]] || max=2
     [[ "${tmo}" =~ ^[0-9]+$ ]] || tmo=120
     mkdir -p "${MK_RUN}" "${MK_STATE}"
@@ -108,22 +145,110 @@ cmd_autolaunch() {
         notify "autolaunch skipped after ${fails} failed attempts. Fix, then: sudo mkultra autolaunch --reset && sudo mkultra launch"
         return 0
     fi
-    echo "launching (${profile})" > "${MK_RUN}/autolaunch.status"
+    # Run again while the child from an earlier run is up (service restart):
+    # leave it alone. It keeps the resources it was started with, so say
+    # plainly that this boot's choice was not applied.
+    local name=mkultra-smoke before="" n
+    [ "${profile}" = agent ] && name="${INSTANCE_NAME:-agent}"
+    if mountpoint -q "${MK_SYSFS}" 2>/dev/null; then
+        before="$(mk_instances | tr '\n' ' ')"
+        if mk_instance_exists "${name}" && [ "$(mk_instance_status "${name}")" = active ]; then
+            rm -f "${fails_file}"
+            echo "ok: ${profile} already running - left as it is${what:+ (boot choice${what#,} NOT applied: stop it and run 'sudo mkultra launch' to change resources)}" > "${MK_RUN}/autolaunch.status"
+            mk_info "instance ${name} is already running; nothing changed"
+            return 0
+        fi
+    fi
+    echo "launching (${profile}${what})" > "${MK_RUN}/autolaunch.status"
     # this runs early in boot: let udev finish creating /dev/disk/by-id
     # links (and /dev/mktty) before the child's devices are looked up
     mk_have udevadm && udevadm settle --timeout=30 2>/dev/null || true
     if MK_DEVICE_WAIT=20 timeout "${tmo}" "${SELF}" launch "${profile}"; then
         rm -f "${fails_file}"
-        echo "ok: ${profile} running since $(date '+%F %T')" > "${MK_RUN}/autolaunch.status"
+        echo "ok: ${profile}${what} running since $(date '+%F %T')" > "${MK_RUN}/autolaunch.status"
         [ "${WATCHER_ENABLE}" = true ] && systemctl start mkultra-watch.service 2>/dev/null || true
         return 0
     fi
     echo $(( fails + 1 )) > "${fails_file}"
     echo "FAILED at $(date '+%F %T') - see journalctl -u mkultra-launch" > "${MK_RUN}/autolaunch.status"
-    mk_stop_all release >/dev/null 2>&1 || true
+    # clean up what this attempt started; instances that were there before
+    # it (and the pool they run in) are not ours to stop
+    if [ -z "${before// /}" ]; then
+        mk_stop_all release >/dev/null 2>&1 || true
+    else
+        for n in $(mk_instances); do
+            case " ${before} " in *" ${n} "*) ;; *) mk_instance_stop "${n}" >/dev/null 2>&1 || true ;; esac
+        done
+        [ "$(cat "${MK_RUN}/active-instance" 2>/dev/null)" = "${name}" ] && ! mk_instance_exists "${name}" && rm -f "${MK_RUN}/active-instance"
+        mk_warn "other instances were running before this attempt (${before% }) - they and the pool were left as they are"
+    fi
     mk_boot_oneshot_host
     notify "isolated agent failed to start (attempt $(( fails + 1 ))/${max}). Host is up; devices returned. Details: sudo mkultra status; journalctl -u mkultra-launch"
     return 1
+}
+
+# --------------------------------------------------------------- presets ---
+cmd_preset() {
+    local sub="${1:-list}"; shift || true
+    case "${sub}" in
+        list)
+            mk_load_config; mk_detect_load
+            local n any=""
+            for n in $(mk_preset_names); do
+                any=1
+                if mk_preset_load "${n}" 2>/dev/null; then echo "  $(mk_preset_summary)"
+                else echo "  ${n}: NOT USABLE - ${PRESET_ERROR}"; fi
+            done
+            [ -n "${any}" ] || echo "  no presets yet (${MK_PRESET_DIR}). Add one: sudo mkultra preset save NAME --cpus LIST --memory SIZE" ;;
+        show)
+            [ -n "${1:-}" ] || mk_die "usage: mkultra preset show NAME"
+            mk_load_config; mk_detect_load
+            mk_preset_load "$1" || exit 1
+            mk_preset_summary
+            echo "  boot entry:  PROJ-MK-ULTRA - ${PRESET_NAME}${PRESET_DESCRIPTION:+: ${PRESET_DESCRIPTION}} (CPUs ${PRESET_CPUS}, ${PRESET_MEMORY})"
+            echo "  file:        $(mk_preset_file "$1")" ;;
+        save)
+            mk_require_root; need_conf; mk_load_config; mk_detect_load
+            local name="${1:-}" cpus="" mem="" devs="-" mc="" desc=""
+            [ -n "${name}" ] || mk_die "usage: mkultra preset save NAME [--cpus LIST] [--memory SIZE] [--devices \"PCI ...\" | --no-devices] [--movablecore SIZE] [--description TEXT]"
+            shift
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    --cpus|--memory|--devices|--movablecore|--description)
+                        [ $# -ge 2 ] || mk_die "$1 needs a value" ;;
+                esac
+                case "$1" in
+                    --cpus) cpus="$2"; shift ;;
+                    --memory) mem="$2"; shift ;;
+                    --devices) devs="$2"; shift ;;
+                    --no-devices) devs="" ;;
+                    --movablecore) mc="$2"; shift ;;
+                    --description) desc="$2"; shift ;;
+                    *) mk_die "unknown argument '$1'" ;;
+                esac
+                shift
+            done
+            cpus="${cpus:-${CHILD_CPUS}}"; mem="${mem:-${CHILD_MEMORY}}"
+            [ -n "${cpus}" ] && [ -n "${mem}" ] || mk_die "give --cpus and --memory (nothing saved in ${MK_CONF} to start from)"
+            mk_preset_save "${name}" "${cpus}" "${mem}" "${devs}" "${mc}" "${desc}" || exit 1
+            _preset_refresh_entries ;;
+        delete|rm)
+            mk_require_root; mk_load_config
+            [ -n "${1:-}" ] || mk_die "usage: mkultra preset delete NAME"
+            mk_preset_delete "$1" || exit 1
+            [ "${BOOT_DEFAULT_ENTRY:-}" = "preset:$1" ] && mk_warn "BOOT_DEFAULT_ENTRY still names this preset - set another: sudo mkultra config set BOOT_DEFAULT_ENTRY agent"
+            _preset_refresh_entries ;;
+        *) echo "usage: mkultra preset list|show NAME|save NAME ...|delete NAME"; return 1 ;;
+    esac
+}
+# boot entries already installed: bring the menu in line with the presets
+_preset_refresh_entries() {
+    if [ -f "${MK_BOOT_ENV}" ]; then
+        mk_detect_all >/dev/null 2>&1 || true
+        mk_boot_entries_write || { mk_warn "boot menu not updated - run: sudo mkultra boot-entries refresh"; return 1; }
+    else
+        mk_info "boot entries are not installed yet - 'sudo mkultra boot-entries refresh' adds one per preset"
+    fi
 }
 
 # ------------------------------------------------------------ smoke test ---
@@ -561,6 +686,7 @@ case "${cmd}" in
         mk_detect_all
         [ "${1:-}" = "--quiet" ] || mk_detect_report ;;
     status)        cmd_status ;;
+    tui|menu)      cmd_tui "$@" ;;
     doctor)        cmd_doctor ;;
     update-kerf)
         # reinstall kerf to match the installed kernel (no kernel rebuild, no reboot)
@@ -571,10 +697,12 @@ case "${cmd}" in
         else mk_warn "this kerf still does not ask for the message channel - is the machine online? (${MK_PREFIX}/kerf-src should be a current checkout of kerf)"; fi
         mk_info "next: sudo mkultra smoke-test   (reboot first if an earlier child did not stop cleanly: sudo mkultra doctor says so)" ;;
     profile)       cmd_profile "$@" ;;
+    preset|presets) cmd_preset "$@" ;;
     smoke-test|smoke) cmd_smoke "$@" ;;
     launch)
         mk_require_root; need_conf; mk_load_config
-        profile=agent; console=""
+        profile=agent; console=""; check=""; preset=""; o_cpus=""; o_mem=""; g_cpus=""; g_mem=""; g_preset=""
+        usage='usage: mkultra launch [agent|smoke] [--console] [--no-devices | --devices "PCI ..."] [--cpus LIST] [--memory SIZE] [--preset NAME] [--check]'
         while [ $# -gt 0 ]; do
             case "$1" in
                 --console) console=console ;;
@@ -583,15 +711,71 @@ case "${cmd}" in
                 --no-devices) export MK_LAUNCH_DEVICES="" ;;
                 --devices) [ $# -ge 2 ] || mk_die "--devices needs a quoted list of PCI addresses, e.g. --devices \"0000:01:00.0 0000:01:00.1\""
                            export MK_LAUNCH_DEVICES="$2"; shift ;;
-                *) mk_die "unknown argument '$1' (usage: mkultra launch [agent|smoke] [--console] [--no-devices | --devices \"PCI ...\"])" ;;
+                --cpus|--cpus=*) g_cpus=1
+                    if [ "$1" = --cpus ]; then [ $# -ge 2 ] || mk_die "--cpus needs a CPU list, e.g. --cpus 4-7"; o_cpus="$2"; shift; else o_cpus="${1#*=}"; fi ;;
+                --memory|--memory=*|--mem|--mem=*) g_mem=1
+                    if [[ "$1" != *=* ]]; then [ $# -ge 2 ] || mk_die "--memory needs a size, e.g. --memory 16G"; o_mem="$2"; shift; else o_mem="${1#*=}"; fi ;;
+                --preset|--preset=*) g_preset=1
+                    if [[ "$1" != *=* ]]; then [ $# -ge 2 ] || mk_die "--preset needs a name"; preset="$2"; shift; else preset="${1#*=}"; fi ;;
+                --check) check=1 ;;
+                -h|--help) echo "${usage}"; exit 0 ;;
+                *) mk_die "unknown argument '$1' (${usage})" ;;
             esac
             shift
         done
+        # an empty value (an unset variable in a script) is an error, never
+        # a silent fall back to the saved or preset value
+        [ -z "${g_cpus}" ] || [ -n "${o_cpus}" ] || mk_die "--cpus was given an empty value (use e.g. --cpus 4-7)"
+        [ -z "${g_mem}" ] || [ -n "${o_mem}" ] || mk_die "--memory was given an empty value (use e.g. --memory 16G)"
+        [ -z "${g_preset}" ] || [ -n "${preset}" ] || mk_die "--preset was given an empty name (list them: mkultra preset list)"
+        [[ "${o_cpus}" =~ ^[0-9,-]*$ ]] || mk_die "--cpus '${o_cpus}': use CPU numbers and ranges, e.g. 4-7 or 2,3,8-11"
+        [[ "${o_mem}" =~ ^[0-9A-Za-z]*$ ]] || mk_die "--memory '${o_mem}': use a size such as 16G or 4096M"
+        if [ -n "${preset}" ]; then
+            mk_name_ok "${preset}" || mk_die "invalid preset name '${preset}'"
+            PRESET_CPUS=""; PRESET_MEMORY=""; PRESET_DEVICES=""; PRESET_DEVICES_SET=0
+            mk_preset_load "${preset}" || mk_die "could not load preset '${preset}' (list them: mkultra preset list)"
+            # flags given next to --preset win over the preset's values;
+            # PRESET_DEVICES_SET=1: the preset names its devices (empty = none)
+            o_cpus="${o_cpus:-${PRESET_CPUS:-}}"; o_mem="${o_mem:-${PRESET_MEMORY:-}}"
+            if [ -z "${MK_LAUNCH_DEVICES+x}" ] && [ "${PRESET_DEVICES_SET:-0}" = 1 ]; then
+                export MK_LAUNCH_DEVICES="${PRESET_DEVICES:-}"
+            fi
+        fi
+        if [ "${profile}" = smoke ] && [ -n "${o_cpus}${o_mem}${preset}" ]; then
+            mk_die "--cpus / --memory / --preset are for the agent; the smoke test sizes itself (SMOKE_CPUS / SMOKE_MEMORY)"
+        fi
+        [ -n "${o_cpus}" ] && export MK_LAUNCH_CPUS="${o_cpus}"
+        [ -n "${o_mem}" ] && export MK_LAUNCH_MEMORY="${o_mem}"
+        if [ -n "${o_cpus}${o_mem}" ]; then
+            mk_info "for this launch only: CPUs ${MK_LAUNCH_CPUS:-${CHILD_CPUS:-?}}, memory ${MK_LAUNCH_MEMORY:-${CHILD_MEMORY:-?}}${preset:+ (preset ${preset})}  (saved setting: CPUs ${CHILD_CPUS:-none}, memory ${CHILD_MEMORY:-none})"
+        fi
         if [ -n "${MK_LAUNCH_DEVICES+x}" ]; then
             [ "${CHILD_ROOT_MODE:-disk}" = disk ] && [ -n "${CHILD_DISK:-}" ] && mk_info "the child's own disk (${CHILD_DISK}) is still handed over: it boots from it"
             mk_info "devices for this launch only: ${MK_LAUNCH_DEVICES:-none}  (saved setting: ${CHILD_DEVICES:-none})"
         fi
-        mk_launch "${profile}" "${console}" || exit 1
+        if [ -n "${check}" ]; then
+            mk_detect_load
+            c_cpus="${MK_LAUNCH_CPUS:-${CHILD_CPUS:-}}"; c_mem="${MK_LAUNCH_MEMORY:-${CHILD_MEMORY:-}}"
+            [ "${profile}" = agent ] || mk_die "--check is for the agent profile"
+            [ -n "${c_cpus}" ] && [ -n "${c_mem}" ] || mk_die "no CPUs / memory given and CHILD_CPUS / CHILD_MEMORY are not set"
+            mk_launch_validate "${c_cpus}" "${c_mem}"; rc=$?
+            # devices: the same resolution and policy checks a launch runs
+            # (read-only; nothing is handed over)
+            c_devs=""
+            if [ -n "$(mk_child_devices)" ]; then
+                if c_devs="$(MK_DEVMAP_READONLY=1 mk_devices_resolve "$(mk_child_devices)")"; then
+                    [ -z "${c_devs}" ] || mk_device_preflight "${c_devs}" || rc=1
+                else rc=1; c_devs="(unresolved: $(mk_child_devices))"; fi
+            fi
+            echo "  plan            CPUs ${c_cpus}  memory ${c_mem}  devices ${c_devs:-none}"
+            echo "  child may use   CPUs ${LIM_CPUS:-?}  memory up to $( [ "${LIM_ZONE_KNOWN}" = 1 ] && echo "$(( LIM_MEM_MAX_MIB / 1024 ))G (${LIM_MEM_MAX_MIB}M)" || echo 'unknown (no movable zone)')"
+            echo "  reserved pool   $( [ -n "${LIM_POOL_MEMORY}" ] && echo "CPUs ${LIM_POOL_CPUS}, ${LIM_POOL_MEMORY}" || echo none)"
+            [ "${rc}" = 0 ] && mk_ok "this launch fits" || mk_err "this launch would be refused"
+            exit "${rc}"
+        fi
+        # 3: a child is already running with other resources (nothing changed)
+        mk_launch "${profile}" "${console}"; rc=$?
+        [ "${rc}" = 0 ] || exit "${rc}"
         [ "${profile}" = agent ] && [ "${WATCHER_ENABLE}" = true ] && systemctl start mkultra-watch.service 2>/dev/null
         exit 0 ;;
     child-passwd)
@@ -620,7 +804,7 @@ case "${cmd}" in
             mk_name_ok "${target}" || mk_die "invalid instance name '${target}'"
             mk_mount_sysfs; rc=0
             mk_instance_stop "${target}" || rc=1
-            [ "$(cat "${MK_RUN}/active-instance" 2>/dev/null)" = "${target}" ] && rm -f "${MK_RUN}/active-instance"
+            [ "$(cat "${MK_RUN}/active-instance" 2>/dev/null)" = "${target}" ] && rm -f "${MK_RUN}/active-instance" "${MK_RUN}/active-instance.res"
             if [ -n "${rel}" ]; then mk_pool_release || rc=1; fi
             exit "${rc}"
         else mk_stop_all "${rel}"; fi ;;
