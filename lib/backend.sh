@@ -291,7 +291,20 @@ mk_pool_current() { [ -f "${MK_POOL_ENV}" ] && cat "${MK_POOL_ENV}"; }
 # 'kerf init' is idempotent: it compares the request with the live pool and
 # applies only the difference. So an early CPU+memory reservation followed
 # by a launch that adds devices keeps its (hard to get) contiguous memory.
-mk_pool_apply() {
+# Pool changes are serialised: the record (${MK_POOL_ENV}) and what kerf
+# holds must change together, or a release racing an apply could leave a
+# record for a pool that is gone.
+_mk_pool_locked() { # function args...
+    local rc
+    mkdir -p "${MK_RUN}" 2>/dev/null || true
+    if mk_have flock && [ -d "${MK_RUN}" ]; then
+        ( flock -w "${MK_POOL_LOCK_WAIT:-300}" 9 || { mk_err "another mkultra command is still changing the pool - try again when it has finished"; exit 1; }
+          "$@" ) 9> "${MK_RUN}/pool.lock"; rc=$?
+    else "$@"; rc=$?; fi
+    return "${rc}"
+}
+mk_pool_apply() { _mk_pool_locked _mk_pool_apply "$@"; }
+_mk_pool_apply() {
     local cpus="$1" mem="$2" devs="${3:-}" phys want
     mk_mount_sysfs
     [ -n "${cpus}" ] || { mk_err "no CPUs given for the pool"; return 1; }
@@ -311,6 +324,14 @@ mk_pool_apply() {
         return 0
     fi
     if [ -n "${devs}" ]; then mk_device_preflight "${devs}" || return 1; mk_devices_release_host "${devs}"; fi
+    # The movable zone as it is before the first pool of this boot takes
+    # memory out of it: the launch ceiling (mk_launch_limits) is measured
+    # against this, however the kernel accounts for pooled memory later.
+    # ${MK_RUN} is a tmpfs, so the record never outlives the boot.
+    if [ ! -f "${MK_POOL_ENV}" ] && [ ! -s "${MK_RUN}/zone-mib" ] && [ "${MK_DRY_RUN:-0}" != 1 ]; then
+        local zmib; zmib="$(mk_movable_mib)"
+        [ "${zmib:-0}" -gt 0 ] 2>/dev/null && { mkdir -p "${MK_RUN}"; echo "${zmib}" > "${MK_RUN}/zone-mib"; }
+    fi
     # The pool keeps a little of its memory for itself (CPU park area,
     # bookkeeping), so an instance can never get all of it: a 4G pool
     # refuses a 4G instance. MEMORY is what instances may use; the pool is
@@ -351,12 +372,20 @@ mk_pool_fits() {
     [ "$(mk_size_bytes "$4" 2>/dev/null || echo 0)" -gt 0 ] && [ "$(mk_size_bytes "$2" 2>/dev/null || echo 0)" -ge "$(mk_size_bytes "$4")" ]
 }
 
-mk_pool_release() {
+mk_pool_release() { _mk_pool_locked _mk_pool_release "$@"; }
+_mk_pool_release() {
+    local rec=""
     mk_mount_sysfs
     mk_info "returning pooled CPUs, memory and devices to the host"
+    # The record goes first: if this is interrupted, "no record" only makes
+    # the next launch ask kerf again (kerf init is idempotent), whereas a
+    # record for a pool that is gone would make it skip the reservation.
+    [ -f "${MK_POOL_ENV}" ] && rec="$(cat "${MK_POOL_ENV}" 2>/dev/null)"
+    [ "${MK_DRY_RUN:-0}" = 1 ] || rm -f "${MK_POOL_ENV}"
     mk_kerf init --cpus=none --memory=none --devices=none || {
+        # still reserved: keep saying so
+        [ -n "${rec}" ] && [ "${MK_DRY_RUN:-0}" != 1 ] && echo "${rec}" > "${MK_POOL_ENV}"
         mk_kerf_explain "kerf could not release the pool"; return 1; }
-    rm -f "${MK_POOL_ENV}"
     mk_devices_reclaim
     mk_ok "pool released"
 }
@@ -849,15 +878,6 @@ mk_movable_mib() {
     awk '/zone +Movable/{m=1; next} /zone /{m=0} m && $1=="present"{p+=$2; m=0} END{print int(p*4/1024)}' "${f}"
 }
 
-# CPUs this machine has (logical ids): the scan's cpu-map (taken before any
-# CPU was parked) plus whatever is online now.
-mk_cpus_known() {
-    local map="${MK_STATE}/cpu-map" out=""
-    [ -s "${map}" ] && out+="$(awk '{print $1}' "${map}" | tr '\n' ' ')"
-    out+=" $(mk_list_expand "${DET_CPU_ONLINE:-}" 2>/dev/null) $(mk_list_expand "$(cat "${MK_CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}" 2>/dev/null)" 2>/dev/null)"
-    mk_list_compress "${out}"
-}
-
 # mk_launch_limits: sets
 #   LIM_CPUS         CPUs a child may use (every known CPU except CPU 0)
 #   LIM_POOL_CPUS    CPUs of the pool reserved this boot ("" = none)
@@ -867,7 +887,7 @@ mk_cpus_known() {
 #   LIM_MOVABLE_MIB  size of the movable zone the ceiling comes from
 mk_launch_limits() {
     local POOL_CPUS="" POOL_PHYS="" POOL_MEMORY="" POOL_DEVICES="" hr zone pool_mib
-    LIM_CPUS="$(mk_list_compress "$(mk_list_expand "$(mk_cpus_known)" | tr ' ' '\n' | grep -vx 0)")"
+    LIM_CPUS="$(mk_list_compress "$(mk_cpus_known | tr ' ' '\n' | grep -vx 0)")"
     if [ -f "${MK_POOL_ENV}" ]; then
         # shellcheck disable=SC1090
         . "${MK_POOL_ENV}" 2>/dev/null || true
@@ -880,6 +900,11 @@ mk_launch_limits() {
     # least its own size (its memory may no longer be counted as present in
     # the zone while the pool holds it).
     zone="$(mk_movable_mib)"
+    # Once a pool exists the live reading may or may not still count the
+    # pooled pages; the size recorded just before the first pool of this
+    # boot (mk_pool_apply, in the per-boot ${MK_RUN}) counts them exactly once.
+    local rec; rec="$(cat "${MK_ZONE_RECORD:-${MK_RUN}/zone-mib}" 2>/dev/null)"
+    [[ "${rec}" =~ ^[0-9]+$ ]] && [ "${rec}" -gt 0 ] && zone="${rec}"
     pool_mib=0
     [ -n "${POOL_MEMORY}" ] && pool_mib=$(( $(mk_size_mib "${POOL_MEMORY}" 2>/dev/null || echo 0) + hr ))
     [ "${pool_mib}" -gt "${zone}" ] && zone="${pool_mib}"
@@ -904,10 +929,10 @@ mk_launch_validate() {
     if ! list="$(mk_list_expand "${cpus}")" || [ -z "${list}" ]; then
         mk_err "CPU list '${cpus}' is not valid (use e.g. 4-7 or 2,3,8-11)"; rc=1
     else
-        known=" $(mk_list_expand "$(mk_cpus_known)") "
+        known=" $(mk_cpus_known) "
         for c in ${list}; do
             if [ "${c}" = 0 ]; then mk_err "CPU 0 stays with the host - leave it out of the child's CPUs"; rc=1
-            elif [ "${known}" != "  " ] && [[ "${known}" != *" ${c} "* ]]; then mk_err "CPU ${c} does not exist on this machine (CPUs: $(mk_cpus_known))"; rc=1; fi
+            elif [ "${known}" != "  " ] && [[ "${known}" != *" ${c} "* ]]; then mk_err "CPU ${c} does not exist on this machine (CPUs: $(mk_list_compress "$(mk_cpus_known)"))"; rc=1; fi
         done
         if [ "${rc}" = 0 ] && [ "${known}" != "  " ]; then
             n_host=$(( $(wc -w <<< "${known}") - $(wc -w <<< "${list}") ))
@@ -934,6 +959,11 @@ mk_launch_validate() {
         mk_err "memory ${mem} is too small for a child kernel (at least 512M)"; rc=1
     elif [ "${CHILD_ROOT_MODE:-disk}" = ram ] && [ "${mib}" -lt "$(mk_ramroot_need_mib)" ]; then
         mk_err "memory ${mem} is too small for the in-memory root (${CHILD_RAMROOT_MIB:-?} MiB unpacked): give the child at least $(( ($(mk_ramroot_need_mib) + 1023) / 1024 ))G"; rc=1
+    elif [ "${LIM_ZONE_KNOWN}" = 1 ] && [ "${mib}" -gt "${LIM_MEM_MAX_MIB}" ] && [ -z "${MK_LAUNCH_MEMORY:-}" ] && [ "${mem}" = "${CHILD_MEMORY:-}" ]; then
+        # the saved memory, not a value picked for this launch: a plain
+        # 'mkultra launch' tries it, so an override of something else (CPUs,
+        # devices) must not turn the same memory into a refusal
+        mk_warn "the saved CHILD_MEMORY=${mem} is more than the movable zone leaves for a child ($(( LIM_MEM_MAX_MIB / 1024 ))G, ${LIM_MEM_MAX_MIB}M): the pool may not fit (give less with --memory, or enlarge the zone: sudo mkultra config set MOVABLECORE <size> && sudo mkultra boot-entries refresh, reboot)"
     elif [ "${LIM_ZONE_KNOWN}" = 1 ] && [ "${mib}" -gt "${LIM_MEM_MAX_MIB}" ]; then
         mk_err "memory ${mem} is more than this boot can give a child: at most $(( LIM_MEM_MAX_MIB / 1024 ))G (${LIM_MEM_MAX_MIB}M; movable zone ${LIM_MOVABLE_MIB}M minus ${POOL_HEADROOM_MB:-128}M pool overhead)."
         mk_err "For more, enlarge the zone and reboot: sudo mkultra config set MOVABLECORE <size> && sudo mkultra boot-entries refresh"
@@ -986,6 +1016,20 @@ mk_launch() {
             # the machine and the boot-time memory ceiling first
             cpus="${MK_LAUNCH_CPUS:-${CHILD_CPUS:-}}"; mem="${MK_LAUNCH_MEMORY:-${CHILD_MEMORY:-}}"
             [ -n "${cpus}" ] && [ -n "${mem}" ] || { mk_err "CHILD_CPUS / CHILD_MEMORY not set in ${MK_CONF} - run 'sudo ./install'"; return 1; }
+            # A running child keeps what it was started with. Asking for
+            # other resources while it runs changes nothing: say so with a
+            # distinct result (3) instead of reporting this launch as done.
+            if mk_instance_exists "${name}" && [ "$(mk_instance_status "${name}")" = active ]; then
+                local was want
+                was="$(cat "${MK_RUN}/active-instance.res" 2>/dev/null)"; want="${cpus}|${mem}|$(mk_child_devices)"
+                if [ -n "${MK_LAUNCH_CPUS:-}${MK_LAUNCH_MEMORY:-}${MK_LAUNCH_DEVICES+x}" ] && [ "${was}" != "${want}" ]; then
+                    mk_err "instance ${name} is already running${was:+ (CPUs ${was%%|*}, $(cut -d'|' -f2 <<< "${was}"))} - the resources asked for were NOT applied. Stop it first: sudo mkultra stop ${name}"
+                    return 3
+                fi
+                mk_ok "instance ${name} is already running${was:+ with CPUs ${was%%|*}, $(cut -d'|' -f2 <<< "${was}")} (stop it first to relaunch: sudo mkultra stop ${name})"
+                mkdir -p "${MK_RUN}"; echo "${name}" > "${MK_RUN}/active-instance"
+                return 0
+            fi
             if [ -n "${MK_LAUNCH_CPUS:-}${MK_LAUNCH_MEMORY:-}" ]; then
                 mk_launch_validate "${cpus}" "${mem}" || return 1
             fi
@@ -1074,6 +1118,7 @@ mk_launch() {
         else mk_warn "no console output from ${name} after ${MK_ALIVE_WAIT:-15}s - its kernel may not have come up. Look: sudo mkultra console --log ; sudo dmesg | tail -40"; fi
     fi
     mkdir -p "${MK_RUN}"; echo "${name}" > "${MK_RUN}/active-instance"
+    [ "${profile}" = agent ] && echo "${cpus}|${mem}|$(mk_child_devices)" > "${MK_RUN}/active-instance.res"
     mk_log INFO "launched ${profile} instance ${name} (cpus ${cpus}, ${mem}, devices '${devs}')"
     return 0
 }
@@ -1082,7 +1127,7 @@ mk_stop_all() { # [release]
     local n rc=0
     mk_mount_sysfs
     for n in $(mk_instances); do mk_instance_stop "${n}" || rc=1; done
-    rm -f "${MK_RUN}/active-instance"
+    rm -f "${MK_RUN}/active-instance" "${MK_RUN}/active-instance.res"
     # devices return to their host drivers when the pool is released
     # (mk_pool_release); while the pool is kept, it keeps them
     if [ "${1:-}" = release ]; then mk_pool_release || rc=1; fi

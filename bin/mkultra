@@ -61,11 +61,12 @@ LIB="$(cd "$(dirname "${SELF}")/../lib" && pwd)"
 ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        # exported: commands that run mkultra again (the menu) keep them
+        # exported: commands this one starts (the menu's actions, autolaunch's
+        # launch) must act on the same config file and stay dry
         --dry-run) export MK_DRY_RUN=1 ;;
         --verbose|-v) export MK_VERBOSE=1 ;;
         --conf) [ $# -ge 2 ] || { echo "--conf needs a file" >&2; exit 1; }
-                export MKULTRA_CONF="$2"; MK_CONF="$2"; shift ;;
+                export MKULTRA_CONF="$2" MK_CONF="$2"; shift ;;
         *) ARGS+=("$1") ;;
     esac
     shift
@@ -700,7 +701,7 @@ case "${cmd}" in
     smoke-test|smoke) cmd_smoke "$@" ;;
     launch)
         mk_require_root; need_conf; mk_load_config
-        profile=agent; console=""; check=""; preset=""; o_cpus=""; o_mem=""
+        profile=agent; console=""; check=""; preset=""; o_cpus=""; o_mem=""; g_cpus=""; g_mem=""; g_preset=""
         usage='usage: mkultra launch [agent|smoke] [--console] [--no-devices | --devices "PCI ..."] [--cpus LIST] [--memory SIZE] [--preset NAME] [--check]'
         while [ $# -gt 0 ]; do
             case "$1" in
@@ -710,11 +711,11 @@ case "${cmd}" in
                 --no-devices) export MK_LAUNCH_DEVICES="" ;;
                 --devices) [ $# -ge 2 ] || mk_die "--devices needs a quoted list of PCI addresses, e.g. --devices \"0000:01:00.0 0000:01:00.1\""
                            export MK_LAUNCH_DEVICES="$2"; shift ;;
-                --cpus|--cpus=*)
+                --cpus|--cpus=*) g_cpus=1
                     if [ "$1" = --cpus ]; then [ $# -ge 2 ] || mk_die "--cpus needs a CPU list, e.g. --cpus 4-7"; o_cpus="$2"; shift; else o_cpus="${1#*=}"; fi ;;
-                --memory|--memory=*|--mem|--mem=*)
+                --memory|--memory=*|--mem|--mem=*) g_mem=1
                     if [[ "$1" != *=* ]]; then [ $# -ge 2 ] || mk_die "--memory needs a size, e.g. --memory 16G"; o_mem="$2"; shift; else o_mem="${1#*=}"; fi ;;
-                --preset|--preset=*)
+                --preset|--preset=*) g_preset=1
                     if [[ "$1" != *=* ]]; then [ $# -ge 2 ] || mk_die "--preset needs a name"; preset="$2"; shift; else preset="${1#*=}"; fi ;;
                 --check) check=1 ;;
                 -h|--help) echo "${usage}"; exit 0 ;;
@@ -722,19 +723,15 @@ case "${cmd}" in
             esac
             shift
         done
+        # an empty value (an unset variable in a script) is an error, never
+        # a silent fall back to the saved or preset value
+        [ -z "${g_cpus}" ] || [ -n "${o_cpus}" ] || mk_die "--cpus was given an empty value (use e.g. --cpus 4-7)"
+        [ -z "${g_mem}" ] || [ -n "${o_mem}" ] || mk_die "--memory was given an empty value (use e.g. --memory 16G)"
+        [ -z "${g_preset}" ] || [ -n "${preset}" ] || mk_die "--preset was given an empty name (list them: mkultra preset list)"
         [[ "${o_cpus}" =~ ^[0-9,-]*$ ]] || mk_die "--cpus '${o_cpus}': use CPU numbers and ranges, e.g. 4-7 or 2,3,8-11"
         [[ "${o_mem}" =~ ^[0-9A-Za-z]*$ ]] || mk_die "--memory '${o_mem}': use a size such as 16G or 4096M"
         if [ -n "${preset}" ]; then
             mk_name_ok "${preset}" || mk_die "invalid preset name '${preset}'"
-            # loaded only when a preset is asked for, and only if root could
-            # not have been handed someone else's code through it
-            if ! declare -F mk_preset_load >/dev/null; then
-                [ -f "${LIB}/presets.sh" ] || mk_die "presets are not available in this installation (lib/presets.sh is missing)"
-                mk_conf_trusted "${LIB}/presets.sh" || mk_die "refusing ${LIB}/presets.sh: not owned by root or group/world-writable"
-                # shellcheck disable=SC1091
-                . "${LIB}/presets.sh"
-            fi
-            declare -F mk_preset_load >/dev/null || mk_die "${LIB}/presets.sh does not provide mk_preset_load"
             PRESET_CPUS=""; PRESET_MEMORY=""; PRESET_DEVICES=""; PRESET_DEVICES_SET=0
             mk_preset_load "${preset}" || mk_die "could not load preset '${preset}' (list them: mkultra preset list)"
             # flags given next to --preset win over the preset's values;
@@ -776,7 +773,9 @@ case "${cmd}" in
             [ "${rc}" = 0 ] && mk_ok "this launch fits" || mk_err "this launch would be refused"
             exit "${rc}"
         fi
-        mk_launch "${profile}" "${console}" || exit 1
+        # 3: a child is already running with other resources (nothing changed)
+        mk_launch "${profile}" "${console}"; rc=$?
+        [ "${rc}" = 0 ] || exit "${rc}"
         [ "${profile}" = agent ] && [ "${WATCHER_ENABLE}" = true ] && systemctl start mkultra-watch.service 2>/dev/null
         exit 0 ;;
     child-passwd)
@@ -805,7 +804,7 @@ case "${cmd}" in
             mk_name_ok "${target}" || mk_die "invalid instance name '${target}'"
             mk_mount_sysfs; rc=0
             mk_instance_stop "${target}" || rc=1
-            [ "$(cat "${MK_RUN}/active-instance" 2>/dev/null)" = "${target}" ] && rm -f "${MK_RUN}/active-instance"
+            [ "$(cat "${MK_RUN}/active-instance" 2>/dev/null)" = "${target}" ] && rm -f "${MK_RUN}/active-instance" "${MK_RUN}/active-instance.res"
             if [ -n "${rel}" ]; then mk_pool_release || rc=1; fi
             exit "${rc}"
         else mk_stop_all "${rel}"; fi ;;

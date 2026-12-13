@@ -36,6 +36,27 @@ hard ceiling for this boot: for more, `sudo mkultra config set MOVABLECORE <size
 reserved at boot runs inside it without shrinking it; one that needs more memory
 than that pool is warned that growing it may fail.
 
+An empty value (`--cpus ""`, e.g. an unset variable in a script) is an error,
+never a silent fall back to the saved setting. If the child is already running
+and the launch asks for other resources, nothing is changed and the command
+exits with status 3 (stop the child first). The saved `CHILD_MEMORY` is still
+tried when only CPUs or devices are overridden, with a warning if it is above
+the ceiling; a `--memory` above the ceiling is refused.
+
+### First run on real hardware: the short order
+
+Nothing below has been run on real hardware by the test suite (it uses a
+recorded machine scan and a stand-in `kerf`). Go in this order and stop at the
+first step that fails; `sudo mkultra report` collects what is needed to debug.
+
+1. `sudo bash ./install`, reboot into **host only**, `sudo bash ./install` again (smoke test).
+2. `sudo mkultra doctor`, then `sudo mkultra launch --check` (plan and limits, nothing started).
+3. `sudo mkultra launch --cpus <two CPUs> --memory 2G --no-devices --console`, then `sudo mkultra stop --all --release`.
+4. `sudo mkultra tui`: launch with picked CPUs and memory, stop, save the choice as a preset.
+5. `sudo mkultra boot-entries refresh`, reboot, pick the preset's entry: the child must be up before the desktop (`sudo mkultra status`).
+6. Reboot, on an agent entry press `e` and add `mkultra.cpus=... mkultra.memory=...`: that boot uses them.
+7. Only then hand over devices (`--devices`, or a preset with devices).
+
 ### The menu (`mkultra tui`)
 
 `sudo mkultra tui` opens a menu (whiptail, else dialog, else numbered

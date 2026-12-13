@@ -44,17 +44,6 @@ mk_plain_ok() { [[ "$1" =~ ^[A-Za-z0-9\ _=,.:/@%+~-]*$ ]]; }
 
 mk_preset_name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ ]]; }
 
-# CPUs this machine has: the scan's cpu-map (written before any CPU was
-# parked in a pool, so it still lists CPUs a running pool holds) plus the
-# CPUs online now. Empty when neither is known.
-mk_cpus_known() {
-    local map="${MK_STATE}/cpu-map" out=""
-    [ -s "${map}" ] && out="$(awk '$1 ~ /^[0-9]+$/ {print $1}' "${map}" | tr '\n' ' ')"
-    [ -n "${DET_CPU_ONLINE:-}" ] && out+=" $(mk_list_expand "${DET_CPU_ONLINE}" 2>/dev/null)"
-    # shellcheck disable=SC2086
-    [ -n "${out// /}" ] && printf '%s\n' ${out} | sort -nu | tr '\n' ' '
-}
-
 # CPU list for the child: syntax, ranges ascending and within the machine
 # (checked before anything is expanded), never CPU 0 (the host boots on
 # it), and only CPUs this machine has
