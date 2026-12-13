@@ -135,7 +135,8 @@ mk_child_devices() {
 }
 
 mk_devices_resolve() {
-    local d n pk pci out="" i
+    local d n pk pci out="" i -
+    set -f      # list words are names, never patterns
     for d in $1; do
         case "${d}" in
             /dev/*) # at boot the by-id links can lag behind this service
@@ -311,6 +312,10 @@ _mk_pool_apply() {
     [ "$(mk_size_bytes "${mem}" 2>/dev/null || echo 0)" -ge 1048576 ] 2>/dev/null || { mk_err "invalid pool memory size '${mem}' (use e.g. 8G or 4096M)"; return 1; }
     phys=$(mk_cpus_physical "${cpus}") || return 1
     [ -n "${phys}" ] || { mk_err "CPU list '${cpus}' is empty or invalid"; return 1; }
+    # the record below is sourced as root later: only plain lists and sizes
+    [[ "${cpus}" =~ ^[0-9,-]+$ && "${phys}" =~ ^[0-9,-]+$ && "${mem}" =~ ^[0-9]+[A-Za-z]*$ ]] \
+        || { mk_err "refusing pool values '${cpus}' / '${mem}'"; return 1; }
+    local _d; for _d in ${devs}; do mk_is_pci "${_d}" || { mk_err "refusing pool device '${_d}'"; return 1; }; done
     want="POOL_CPUS=\"${cpus}\" POOL_PHYS=\"${phys}\" POOL_MEMORY=\"${mem}\" POOL_DEVICES=\"${devs}\""
     # MK_POOL_REUSE="CPUS|MEMORY": keep an existing reservation - return 2
     # (nothing done) when the live record is no longer that reservation
@@ -1030,9 +1035,11 @@ mk_launch() {
                 mkdir -p "${MK_RUN}"; echo "${name}" > "${MK_RUN}/active-instance"
                 return 0
             fi
-            if [ -n "${MK_LAUNCH_CPUS:-}${MK_LAUNCH_MEMORY:-}" ]; then
-                mk_launch_validate "${cpus}" "${mem}" || return 1
-            fi
+            # the saved values too: a hand-edited CHILD_CPUS with CPU 0 or a
+            # CPU this machine does not have must be refused before kerf
+            # takes anything away from the host (a saved memory size above
+            # this boot's ceiling only warns, see mk_launch_validate)
+            mk_launch_validate "${cpus}" "${mem}" || return 1
             devs="$(mk_devices_resolve "$(mk_child_devices)")" || return 1
             kernel=$(mk_child_kernel) || { mk_err "no multikernel kernel image found (HOST_KERNEL_VERSION=${HOST_KERNEL_VERSION:-unset})"; return 1; }
             if [ "${CHILD_ROOT_MODE:-disk}" = ram ]; then

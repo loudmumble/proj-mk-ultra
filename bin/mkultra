@@ -107,7 +107,10 @@ cmd_status() {
 # Safety net: any failure stops the instance, returns the pool and devices,
 # tells you on console + SSH login, and makes the NEXT boot host-only once.
 notify() {
+    # parts of the message can come from the boot command line (typed at
+    # the boot menu): no control characters on the console, wall or motd
     local msg="PROJ-MK-ULTRA: $*"
+    msg="${msg//[[:cntrl:]]/ }"
     mk_log WARN "${msg}"
     echo "${msg}" > /dev/console 2>/dev/null || true
     mkdir -p /run/motd.d 2>/dev/null && echo "${msg}" > /run/motd.d/mkultra 2>/dev/null
@@ -443,9 +446,21 @@ cmd_report() {
         owner="${SUDO_USER}"; odir="$(getent passwd "${owner}" | cut -d: -f6)"
         [ -n "${odir}" ] && [ -d "${odir}" ] || { odir=/root; owner=""; }
     fi
+    # The archive is built in root's private temp directory. It is NOT
+    # written into the user's home as root: the name is predictable, and a
+    # link planted there would make root overwrite (and then hand to that
+    # user) any file on the system. The copy into the home directory is
+    # made AS that user, refusing to replace anything that already exists.
+    local tarball; tarball="$(dirname "${dir}")/report.tar.gz"
+    tar -C "$(dirname "${dir}")" -czf "${tarball}" "$(basename "${dir}")"
     out="${odir}/mkultra-report-${host:-host}-${ts}.tar.gz"
-    tar -C "$(dirname "${dir}")" -czf "${out}" "$(basename "${dir}")"
-    chmod 0600 "${out}"; [ -z "${owner}" ] || chown "${owner}:" "${out}" 2>/dev/null || true
+    if [ -n "${owner}" ] && ! mk_deliver_file "${tarball}" "${owner}" "${out}"; then
+        mk_warn "could not write ${out} as ${owner} - keeping the report in /root instead"
+        owner=""; out="/root/mkultra-report-${host:-host}-${ts}.tar.gz"
+    fi
+    if [ -z "${owner}" ]; then
+        mk_deliver_file "${tarball}" "" "${out}" || { rm -rf "$(dirname "${dir}")"; mk_die "could not write ${out} (does it exist already?)"; }
+    fi
     rm -rf "$(dirname "${dir}")"
     mk_ok "report: ${out}${owner:+ (owned by ${owner}, so it can be attached without sudo)}"
     mk_info "copy this one file back for review. It holds no passwords, but it does hold the hostname, disk serials, this boot's kernel log and everything the child printed on its console."

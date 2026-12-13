@@ -165,6 +165,19 @@ tui_mem_check() { # SIZE
     return 0
 }
 
+# A preset is also a boot menu entry: once the entries are installed, bring
+# the menu in line after a preset was saved or deleted (the command line's
+# 'preset save' / 'preset delete' do the same). Prints one line for the message.
+tui_boot_refresh() {
+    if [ ! -f "${MK_BOOT_ENV:-/nonexistent}" ]; then
+        echo "The boot menu is not installed yet: sudo mkultra boot-entries refresh adds one entry per preset."
+    elif "$(_tui_bin)" boot-entries refresh >/dev/null 2>&1; then
+        echo "The boot menu was updated."
+    else
+        echo "The boot menu could NOT be updated - run: sudo mkultra boot-entries refresh"
+    fi
+}
+
 _tui_devargs() { # devices -> launch arguments, one per line
     if [ -n "$1" ]; then printf '%s\n' --devices "$1"; else echo --no-devices; fi
 }
@@ -280,7 +293,7 @@ tui_preset_save() { # cpus mem devs
     desc=$(ui_input "Preset description" "Optional: one line shown in the menus." "") || desc=""
     if [ "${MK_DRY_RUN:-0}" = 1 ]; then ui_msg "Preset ${name}" "--dry-run: nothing was saved."; return 0; fi
     if (mk_preset_save "${name}" "$1" "$2" "$3" "" "${desc}") >/dev/null 2>"${MK_RUN:-/tmp}/tui.err"; then
-        ui_msg "Preset ${name}" "Saved.\n\nLaunch it from this menu, or with: sudo mkultra launch --preset ${name}\nTo add it to the boot menu: sudo mkultra boot-entries refresh"
+        ui_msg "Preset ${name}" "Saved.\n\nLaunch it from this menu, or with: sudo mkultra launch --preset ${name}\n$(tui_boot_refresh)"
     else
         ui_msg "Preset ${name}" "Could not save it:\n\n$(_tui_strip < "${MK_RUN:-/tmp}/tui.err")"
     fi
@@ -337,8 +350,9 @@ tui_presets() {
         launch)  tui_run "Launch preset ${pick}" launch --preset "${pick}" ;;
         console) tui_run "Launch preset ${pick}" launch --preset "${pick}" --console ;;
         delete)  [ "${MK_DRY_RUN:-0}" = 1 ] && { ui_msg "Presets" "--dry-run: nothing was deleted."; return 0; }
-                 ui_yesno "Delete ${pick}" "Delete preset ${pick}? Its boot entry goes at the next 'mkultra boot-entries refresh'." n \
-                     && { mk_preset_delete "${pick}" >/dev/null 2>&1 && ui_msg "Presets" "${pick} deleted." || ui_msg "Presets" "Could not delete ${pick}."; } ;;
+                 ui_yesno "Delete ${pick}" "Delete preset ${pick} and its boot menu entry?" n \
+                     && { if mk_preset_delete "${pick}" >/dev/null 2>&1; then ui_msg "Presets" "${pick} deleted.\n$(tui_boot_refresh)"
+                          else ui_msg "Presets" "Could not delete ${pick}."; fi; } ;;
     esac
     return 0
 }

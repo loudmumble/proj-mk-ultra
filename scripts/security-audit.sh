@@ -11,6 +11,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SCRIPT_DIR}/../lib/common.sh"
 QUIET=0; [ "${1:-}" = "--quiet" ] && QUIET=1
 mk_require_root
+# the checks below run as root (daily, from a timer): not from a tree that
+# someone other than root could have changed
+if ! mk_tree_trusted; then
+    echo "== installation tree: PROBLEM - checks not run (they would run code root does not control)"
+    mk_log ERROR "audit refused: ${MK_ROOT} is not root-owned or is group/world-writable"
+    exit 2      # not 1: the timer's unit counts 1 (problems found) as success
+fi
 D="${SCRIPT_DIR}/../detection"
 fails=0
 

@@ -8,6 +8,8 @@ Type=simple
 ExecStart=@PREFIX@/detection/resident-watch.sh
 Restart=on-failure
 RestartSec=5
+# 78: the installed tree failed its ownership check - restarting cannot help
+RestartPreventExitStatus=78
 # Small on purpose - it only polls. The response to a violation is started
 # as its own transient unit (mkultra-response-*), outside these limits.
 CPUQuota=10%

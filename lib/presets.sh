@@ -74,7 +74,8 @@ mk_cpus_valid() {
 mk_memory_valid() {
     local m="$1"
     [[ "${m^^}" =~ ^[0-9]+([KMGT](I?B)?)?$ ]] || { echo "'${m}' is not a memory size (use e.g. 8G or 4096M)"; return 1; }
-    [ "$(mk_size_bytes "${m}" 2>/dev/null || echo 0)" -ge 536870912 ] || { echo "memory '${m}' is below the 512M minimum"; return 1; }
+    local b; b="$(mk_size_bytes "${m}" 2>/dev/null)" || { echo "memory '${m}' is too large"; return 1; }
+    [ "${b:-0}" -ge 536870912 ] || { echo "memory '${m}' is below the 512M minimum"; return 1; }
     return 0
 }
 
@@ -82,7 +83,8 @@ mk_memory_valid() {
 # as in CHILD_DEVICES; empty = no devices. mk_devices_resolve does the rest
 # at launch time.
 mk_device_list_valid() {
-    local d
+    local d -
+    set -f      # a '*' in a list must be refused, not expanded to real paths
     for d in $1; do
         [[ "${d}" =~ ^([0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$ ]] && continue
         [[ "${d}" =~ ^/dev/[A-Za-z0-9_.:@+-][A-Za-z0-9_.:@+/-]*$ ]] && [[ "${d}" != *..* ]] && continue
@@ -218,9 +220,14 @@ mk_preset_summary() { # NAME (after mk_preset_load)
 # in MK_SEL_PROBLEMS; the preset's value (when one was chosen) or else the
 # saved configuration fills the gap.
 mk_cmdline_resources() {
-    local cl="$1" p k v why preset="" stamp="" cpus="" mem="" devs="" devs_set=0 d saved
+    local cl="$1" p k v why preset="" stamp="" cpus="" mem="" devs="" devs_set=0 d saved words=()
     MK_SEL_CPUS=""; MK_SEL_MEMORY=""; MK_SEL_DEVICES=""; MK_SEL_DEVICES_SET=0; MK_SEL_SOURCE=""; MK_SEL_PROBLEMS=""
-    for p in ${cl}; do
+    # the command line can be typed by hand at the boot menu: split it into
+    # words without pathname expansion (read -a never globs, so a word such
+    # as mkultra.devices=/dev/* stays text and is refused below), and
+    # without control characters (the reasons end up on the console)
+    read -r -a words <<< "${cl//[[:cntrl:]]/ }"
+    for p in "${words[@]}"; do
         case "${p}" in mkultra.preset=*|mkultra.cpus=*|mkultra.memory=*|mkultra.devices=*) ;; *) continue ;; esac
         k="${p%%=*}"; v="${p#*=}"
         case "${k}" in

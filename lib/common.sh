@@ -288,14 +288,15 @@ mk_size_bytes() {
     local s="${1^^}" n
     s="${s%IB}"; s="${s%B}"
     n="${s%[KMGT]}"
-    [[ "${n}" =~ ^[0-9]+$ ]] || { echo 0; return 1; }
-    case "${s}" in
-        *K) echo $(( n * 1024 )) ;;
-        *M) echo $(( n * 1024 * 1024 )) ;;
-        *G) echo $(( n * 1024 * 1024 * 1024 )) ;;
-        *T) echo $(( n * 1024 * 1024 * 1024 * 1024 )) ;;
-        *)  echo "${n}" ;;
-    esac
+    # at most 15 digits, and never more than 2^50 bytes (1 PiB): sizes come
+    # from boot parameters and presets, and bash arithmetic wraps silently on
+    # overflow (a huge number could come out as a small, "valid" size)
+    [[ "${n}" =~ ^[0-9]{1,15}$ ]] || { echo 0; return 1; }
+    n=$(( 10#${n} ))
+    local shift=0
+    case "${s}" in *K) shift=10 ;; *M) shift=20 ;; *G) shift=30 ;; *T) shift=40 ;; esac
+    [ "${n}" -le $(( (1 << 50) >> shift )) ] || { echo 0; return 1; }
+    echo $(( n << shift ))
 }
 mk_size_mib() { echo $(( $(mk_size_bytes "$1") / 1048576 )); }
 mk_size_gib() { echo $(( $(mk_size_bytes "$1") / 1073741824 )); }
@@ -560,6 +561,22 @@ mk_child_mount() { # device expected-fs mountpoint [extra-options]
         return 1
     fi
     mount -t "${want}" -o "nosuid,nodev${extra:+,${extra}}" "${dev}" "${mnt}"
+}
+
+# Copy SRC to DEST for OWNER (a user name; "" = root), never following or
+# replacing anything already at DEST. With an OWNER the copy is made AS
+# that user, so a link planted at a predictable name in their home only
+# ever reaches files that user could write anyway.
+mk_deliver_file() { # SRC OWNER DEST
+    local src="$1" owner="$2" dest="$3"
+    [ -f "${src}" ] || return 1
+    if [ -n "${owner}" ]; then
+        mk_have runuser || return 1
+        runuser -u "${owner}" -- sh -c '[ ! -e "$1" ] && [ ! -L "$1" ] && umask 077 && set -C && cat > "$1"' _ "${dest}" < "${src}" 2>/dev/null
+    else
+        [ ! -e "${dest}" ] && [ ! -L "${dest}" ] || return 1
+        ( umask 077; set -C; cat > "${dest}" ) < "${src}" 2>/dev/null
+    fi
 }
 
 # Is a device mounted anywhere? (by-id paths are symlinks: compare the real node)
