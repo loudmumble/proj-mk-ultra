@@ -298,6 +298,13 @@ mk_pool_apply() {
     phys=$(mk_cpus_physical "${cpus}") || return 1
     [ -n "${phys}" ] || { mk_err "CPU list '${cpus}' is empty or invalid"; return 1; }
     want="POOL_CPUS=\"${cpus}\" POOL_PHYS=\"${phys}\" POOL_MEMORY=\"${mem}\" POOL_DEVICES=\"${devs}\""
+    # MK_POOL_REUSE="CPUS|MEMORY": keep an existing reservation - return 2
+    # (nothing done) when the live record is no longer that reservation
+    if [ -n "${MK_POOL_REUSE:-}" ]; then
+        local live
+        live="$( [ -f "${MK_POOL_ENV}" ] && . "${MK_POOL_ENV}" 2>/dev/null && echo "${POOL_CPUS:-}|${POOL_MEMORY:-}")"
+        [ "${live}" = "${MK_POOL_REUSE}" ] || return 2
+    fi
     if [ -f "${MK_POOL_ENV}" ] && [ "$(cat "${MK_POOL_ENV}")" = "${want}" ]; then
         mk_ok "pool already holds CPUs ${cpus}, ${mem}${devs:+, devices ${devs}}"
         return 0
@@ -1034,7 +1041,14 @@ mk_launch() {
             # a new child: its devices are checked against today's policy
             # even when the pool already holds them
             if [ -n "${devs}" ]; then mk_device_preflight "${devs}" || return 1; fi
-            mk_pool_apply "${pc}" "${pm}" "${devs}" || return 1
+            # only while that reservation is still the live one: if it was
+            # released meanwhile, ask for this launch's own size, not the old one
+            local rc=0
+            MK_POOL_REUSE="${pc}|${pm}" mk_pool_apply "${pc}" "${pm}" "${devs}" || rc=$?
+            if [ "${rc}" = 2 ]; then
+                mk_info "the reserved pool changed meanwhile - reserving this launch's own size"
+                mk_pool_apply "${cpus}" "${mem}" "${devs}" || return 1
+            elif [ "${rc}" != 0 ]; then return 1; fi
         else
             mk_pool_apply "${cpus}" "${mem}" "${devs}" || return 1
         fi

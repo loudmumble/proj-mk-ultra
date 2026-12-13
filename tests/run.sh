@@ -420,6 +420,10 @@ if [ "$(id -u)" = 0 ] && mkdir -p "${W}/mkfs" && mount -t tmpfs none "${W}/mkfs"
     ( . "${ROOT}/lib/common.sh"; . "${ROOT}/lib/detect.sh"; . "${ROOT}/lib/backend.sh"; mk_load_config; ALLOW_DEVICES_WITHOUT_IOMMU=true mk_pool_apply 4-7 8G "0000:09:00.0" ) >/dev/null 2>&1; : > "${FAKE_KERF_LOG}"
     "${ROOT}/bin/mkultra" launch --cpus 6-7 --memory 2G --devices 0000:09:00.0 > "${W}/ov7.out" 2>&1 && bad "reused pool still runs the device checks" || { ! grep -q ' create ' "${FAKE_KERF_LOG}" && grep -q 'not behind an active IOMMU' "${W}/ov7.out" && ok "reused pool still runs the device checks" || bad "device preflight on reuse" "$(cat "${W}/ov7.out")"; }
     "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1; : > "${FAKE_KERF_LOG}"
+    ( . "${ROOT}/lib/common.sh"; . "${ROOT}/lib/detect.sh"; . "${ROOT}/lib/backend.sh"; mk_load_config; MK_POOL_REUSE="4-7|8G" mk_pool_apply 4-7 8G "" ) >/dev/null 2>&1
+    eq "reuse of a pool released meanwhile is not re-created" "$?:$(wc -l < "${FAKE_KERF_LOG}")" "2:0"
+    "${ROOT}/bin/mkultra" launch --cpus 6-7 --memory 2G --devices 0000:09:00.0 --check > "${W}/ck3.out" 2>&1 && bad "--check applies the device policy" || { grep -q 'not behind an active IOMMU' "${W}/ck3.out" && ok "--check applies the device policy" || bad "--check devices" "$(cat "${W}/ck3.out")"; }
+    eq "--check with devices runs no kerf command" "$(wc -l < "${FAKE_KERF_LOG}")" "0"
     "${ROOT}/bin/mkultra" launch --cpus 0-3 > "${W}/ov3.out" 2>&1 && bad "launch --cpus with CPU 0 refused" || ok "launch --cpus with CPU 0 refused"
     "${ROOT}/bin/mkultra" launch --memory 64G > "${W}/ov4.out" 2>&1 && bad "launch --memory over the ceiling refused" || ok "launch --memory over the ceiling refused"
     "${ROOT}/bin/mkultra" launch --cpus '4;reboot' > "${W}/ov5.out" 2>&1 && bad "odd characters in --cpus refused" || ok "odd characters in --cpus refused"

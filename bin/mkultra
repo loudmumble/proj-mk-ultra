@@ -640,7 +640,15 @@ case "${cmd}" in
             [ "${profile}" = agent ] || mk_die "--check is for the agent profile"
             [ -n "${c_cpus}" ] && [ -n "${c_mem}" ] || mk_die "no CPUs / memory given and CHILD_CPUS / CHILD_MEMORY are not set"
             mk_launch_validate "${c_cpus}" "${c_mem}"; rc=$?
-            echo "  plan            CPUs ${c_cpus}  memory ${c_mem}  devices $(mk_child_devices | grep . || echo none)"
+            # devices: the same resolution and policy checks a launch runs
+            # (read-only; nothing is handed over)
+            c_devs=""
+            if [ -n "$(mk_child_devices)" ]; then
+                if c_devs="$(mk_devices_resolve "$(mk_child_devices)")"; then
+                    [ -z "${c_devs}" ] || mk_device_preflight "${c_devs}" || rc=1
+                else rc=1; c_devs="(unresolved: $(mk_child_devices))"; fi
+            fi
+            echo "  plan            CPUs ${c_cpus}  memory ${c_mem}  devices ${c_devs:-none}"
             echo "  child may use   CPUs ${LIM_CPUS:-?}  memory up to $( [ "${LIM_ZONE_KNOWN}" = 1 ] && echo "$(( LIM_MEM_MAX_MIB / 1024 ))G (${LIM_MEM_MAX_MIB}M)" || echo 'unknown (no movable zone)')"
             echo "  reserved pool   $( [ -n "${LIM_POOL_MEMORY}" ] && echo "CPUs ${LIM_POOL_CPUS}, ${LIM_POOL_MEMORY}" || echo none)"
             [ "${rc}" = 0 ] && mk_ok "this launch fits" || mk_err "this launch would be refused"
