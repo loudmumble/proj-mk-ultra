@@ -303,6 +303,7 @@ mk_list_expand() {
         if [[ "${part}" == *-* ]]; then
             a="${part%-*}"; b="${part#*-}"
             [[ "${a}" =~ ^[0-9]+$ && "${b}" =~ ^[0-9]+$ ]] || return 1
+            [ "${a}" -le "${b}" ] || return 1   # 9-8: malformed, not empty
             while [ "${a}" -le "${b}" ]; do out+="${a} "; a=$((a + 1)); done
         else
             [[ "${part}" =~ ^[0-9]+$ ]] || return 1

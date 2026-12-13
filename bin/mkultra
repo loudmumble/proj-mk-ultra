@@ -41,8 +41,6 @@ LIB="$(cd "$(dirname "${SELF}")/../lib" && pwd)"
 . "${LIB}/detect.sh"
 . "${LIB}/backend.sh"
 . "${LIB}/bootloader.sh"
-# shellcheck disable=SC1091
-[ -f "${LIB}/presets.sh" ] && . "${LIB}/presets.sh"
 
 ARGS=()
 while [ $# -gt 0 ]; do
@@ -606,7 +604,15 @@ case "${cmd}" in
         [[ "${o_mem}" =~ ^[0-9A-Za-z]*$ ]] || mk_die "--memory '${o_mem}': use a size such as 16G or 4096M"
         if [ -n "${preset}" ]; then
             mk_name_ok "${preset}" || mk_die "invalid preset name '${preset}'"
-            declare -F mk_preset_load >/dev/null || mk_die "presets are not available in this installation (lib/presets.sh is missing)"
+            # loaded only when a preset is asked for, and only if root could
+            # not have been handed someone else's code through it
+            if ! declare -F mk_preset_load >/dev/null; then
+                [ -f "${LIB}/presets.sh" ] || mk_die "presets are not available in this installation (lib/presets.sh is missing)"
+                mk_conf_trusted "${LIB}/presets.sh" || mk_die "refusing ${LIB}/presets.sh: not owned by root or group/world-writable"
+                # shellcheck disable=SC1091
+                . "${LIB}/presets.sh"
+            fi
+            declare -F mk_preset_load >/dev/null || mk_die "${LIB}/presets.sh does not provide mk_preset_load"
             PRESET_CPUS=""; PRESET_MEMORY=""; PRESET_DEVICES=""; PRESET_DEVICES_SET=0
             mk_preset_load "${preset}" || mk_die "could not load preset '${preset}' (list them: mkultra preset list)"
             # flags given next to --preset win over the preset's values;
@@ -635,7 +641,7 @@ case "${cmd}" in
             [ -n "${c_cpus}" ] && [ -n "${c_mem}" ] || mk_die "no CPUs / memory given and CHILD_CPUS / CHILD_MEMORY are not set"
             mk_launch_validate "${c_cpus}" "${c_mem}"; rc=$?
             echo "  plan            CPUs ${c_cpus}  memory ${c_mem}  devices $(mk_child_devices | grep . || echo none)"
-            echo "  child may use   CPUs ${LIM_CPUS:-?}  memory up to $( [ "${LIM_MEM_MAX_MIB}" -gt 0 ] && echo "$(( LIM_MEM_MAX_MIB / 1024 ))G (${LIM_MEM_MAX_MIB}M)" || echo 'unknown (no movable zone)')"
+            echo "  child may use   CPUs ${LIM_CPUS:-?}  memory up to $( [ "${LIM_ZONE_KNOWN}" = 1 ] && echo "$(( LIM_MEM_MAX_MIB / 1024 ))G (${LIM_MEM_MAX_MIB}M)" || echo 'unknown (no movable zone)')"
             echo "  reserved pool   $( [ -n "${LIM_POOL_MEMORY}" ] && echo "CPUs ${LIM_POOL_CPUS}, ${LIM_POOL_MEMORY}" || echo none)"
             [ "${rc}" = 0 ] && mk_ok "this launch fits" || mk_err "this launch would be refused"
             exit "${rc}"

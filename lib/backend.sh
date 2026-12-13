@@ -327,14 +327,20 @@ mk_pool_apply() {
 # Does the pool recorded for this boot already contain these CPUs and at
 # least this much memory?
 mk_pool_covers() { # CPUS MEMORY
-    local POOL_CPUS="" POOL_PHYS="" POOL_MEMORY="" POOL_DEVICES="" c have
+    local POOL_CPUS="" POOL_PHYS="" POOL_MEMORY="" POOL_DEVICES=""
     [ -f "${MK_POOL_ENV}" ] || return 1
     # shellcheck disable=SC1090
     . "${MK_POOL_ENV}" 2>/dev/null || return 1
-    have=" $(mk_list_expand "${POOL_CPUS}") "
-    [ -n "$1" ] || return 1
-    for c in $(mk_list_expand "$1"); do case "${have}" in *" ${c} "*) ;; *) return 1 ;; esac; done
-    [ "$(mk_size_bytes "$2" 2>/dev/null || echo 0)" -gt 0 ] && [ "$(mk_size_bytes "${POOL_MEMORY}" 2>/dev/null || echo 0)" -ge "$(mk_size_bytes "$2")" ]
+    mk_pool_fits "${POOL_CPUS}" "${POOL_MEMORY}" "$1" "$2"
+}
+# mk_pool_fits POOL_CPUS POOL_MEMORY CPUS MEMORY - the same test on values
+# already read (so a decision and what it acts on come from one read)
+mk_pool_fits() {
+    local c have
+    [ -n "$3" ] && [ -n "$1" ] || return 1
+    have=" $(mk_list_expand "$1") "
+    for c in $(mk_list_expand "$3"); do case "${have}" in *" ${c} "*) ;; *) return 1 ;; esac; done
+    [ "$(mk_size_bytes "$4" 2>/dev/null || echo 0)" -gt 0 ] && [ "$(mk_size_bytes "$2" 2>/dev/null || echo 0)" -ge "$(mk_size_bytes "$4")" ]
 }
 
 mk_pool_release() {
@@ -824,6 +830,10 @@ EOF
 # get more than that zone minus the pool's own overhead. Going higher needs
 # a larger MOVABLECORE, refreshed boot entries and a reboot.
 
+# Memory an in-memory child root needs (MiB): the unpacked image lives on a
+# tmpfs limited to half of the child's memory, plus room to run.
+mk_ramroot_need_mib() { echo $(( ${CHILD_RAMROOT_MIB:-0} * 5 / 2 + 512 )); }
+
 # Size of the movable zone right now (MiB), 0 when there is none / unknown.
 mk_movable_mib() {
     local f="${MK_ZONEINFO:-/proc/zoneinfo}"
@@ -844,7 +854,8 @@ mk_cpus_known() {
 #   LIM_CPUS         CPUs a child may use (every known CPU except CPU 0)
 #   LIM_POOL_CPUS    CPUs of the pool reserved this boot ("" = none)
 #   LIM_POOL_MEMORY  memory of that pool ("" = none)
-#   LIM_MEM_MAX_MIB  largest instance memory this boot allows (0 = unknown)
+#   LIM_MEM_MAX_MIB  largest instance memory this boot allows
+#   LIM_ZONE_KNOWN   1 when there is a movable zone (else LIM_MEM_MAX_MIB=0 means unknown)
 #   LIM_MOVABLE_MIB  size of the movable zone the ceiling comes from
 mk_launch_limits() {
     local POOL_CPUS="" POOL_PHYS="" POOL_MEMORY="" POOL_DEVICES="" hr zone pool_mib
@@ -855,15 +866,20 @@ mk_launch_limits() {
     fi
     LIM_POOL_CPUS="${POOL_CPUS}"; LIM_POOL_MEMORY="${POOL_MEMORY}"
     hr="${POOL_HEADROOM_MB:-128}"; [[ "${hr}" =~ ^[0-9]+$ ]] || hr=128
-    # The zone as seen now, as the scan saw it, or as the reserved pool
-    # proves it: whichever is largest (pool memory may no longer be counted
-    # as present in the zone while the pool holds it).
-    zone="$(mk_movable_mib)"
-    [ "${DET_ZONE_MOVABLE_MIB:-0}" -gt "${zone}" ] 2>/dev/null && zone="${DET_ZONE_MOVABLE_MIB}"
+    # The zone of THIS boot, read live. The scan's DET_ZONE_MOVABLE_MIB may
+    # come from an earlier boot with another movablecore=, so it is used
+    # only when the live value cannot be read. A pool reserved this boot
+    # proves at least its own size (its memory may no longer be counted as
+    # present in the zone while the pool holds it).
+    if [ -r "${MK_ZONEINFO:-/proc/zoneinfo}" ]; then zone="$(mk_movable_mib)"
+    else zone="${DET_ZONE_MOVABLE_MIB:-0}"; [[ "${zone}" =~ ^[0-9]+$ ]] || zone=0; fi
     pool_mib=0
     [ -n "${POOL_MEMORY}" ] && pool_mib=$(( $(mk_size_mib "${POOL_MEMORY}" 2>/dev/null || echo 0) + hr ))
     [ "${pool_mib}" -gt "${zone}" ] && zone="${pool_mib}"
     LIM_MOVABLE_MIB="${zone}"
+    # known zone with no room left (e.g. smaller than the headroom) is a
+    # real ceiling of 0, not "unknown"
+    if [ "${zone}" -gt 0 ]; then LIM_ZONE_KNOWN=1; else LIM_ZONE_KNOWN=0; fi
     if [ "${zone}" -gt "${hr}" ]; then LIM_MEM_MAX_MIB=$(( zone - hr )); else LIM_MEM_MAX_MIB=0; fi
 }
 
@@ -904,14 +920,16 @@ mk_launch_validate() {
         mk_err "memory size '${mem}' is not valid (use e.g. 8G or 4096M)"; rc=1
     elif [ "${mib}" -lt 512 ]; then
         mk_err "memory ${mem} is too small for a child kernel (at least 512M)"; rc=1
-    elif [ "${LIM_MEM_MAX_MIB}" -gt 0 ] && [ "${mib}" -gt "${LIM_MEM_MAX_MIB}" ]; then
+    elif [ "${CHILD_ROOT_MODE:-disk}" = ram ] && [ "${mib}" -lt "$(mk_ramroot_need_mib)" ]; then
+        mk_err "memory ${mem} is too small for the in-memory root (${CHILD_RAMROOT_MIB:-?} MiB unpacked): give the child at least $(( ($(mk_ramroot_need_mib) + 1023) / 1024 ))G"; rc=1
+    elif [ "${LIM_ZONE_KNOWN}" = 1 ] && [ "${mib}" -gt "${LIM_MEM_MAX_MIB}" ]; then
         mk_err "memory ${mem} is more than this boot can give a child: at most $(( LIM_MEM_MAX_MIB / 1024 ))G (${LIM_MEM_MAX_MIB}M; movable zone ${LIM_MOVABLE_MIB}M minus ${POOL_HEADROOM_MB:-128}M pool overhead)."
         mk_err "For more, enlarge the zone and reboot: sudo mkultra config set MOVABLECORE <size> && sudo mkultra boot-entries refresh"
         rc=1
-    elif [ "${LIM_MEM_MAX_MIB}" -eq 0 ] && [ -n "${DET_MEM_TOTAL_MIB:-}" ] && [ "${mib}" -ge "${DET_MEM_TOTAL_MIB}" ]; then
+    elif [ "${LIM_ZONE_KNOWN}" = 0 ] && [ -n "${DET_MEM_TOTAL_MIB:-}" ] && [ "${mib}" -ge "${DET_MEM_TOTAL_MIB}" ]; then
         mk_err "memory ${mem} is more than the machine has (${DET_MEM_TOTAL_MIB}M)"; rc=1
     else
-        [ "${LIM_MEM_MAX_MIB}" -eq 0 ] && mk_warn "no movable zone found (movablecore= not set?): the pool may not find ${mem} of contiguous memory"
+        [ "${LIM_ZONE_KNOWN}" = 0 ] && mk_warn "no movable zone found (movablecore= not set?): the pool may not find ${mem} of contiguous memory"
         if [ -n "${LIM_POOL_MEMORY}" ] && [ "${mib}" -gt "$(mk_size_mib "${LIM_POOL_MEMORY}" 2>/dev/null || echo 0)" ]; then
             mk_warn "memory ${mem} is more than the pool reserved this boot (${LIM_POOL_MEMORY}); growing it may fail once the desktop has fragmented memory"
         fi
@@ -964,7 +982,7 @@ mk_launch() {
                 initrd="${CHILD_INITRD_PATH:-$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}")}"
                 [ -f "${initrd}" ] || { mk_err "no in-memory child root image (${initrd}) - build it: sudo bash ${MK_ROOT}/pre-install/install-child-kernel.sh --ram  (or the installer, child disk step: 'in memory')"; return 1; }
                 # no root= : the kernel then keeps the unpacked image on a tmpfs, limited to half of the child's memory
-                local rneed=$(( ${CHILD_RAMROOT_MIB:-0} * 5 / 2 + 512 ))
+                local rneed; rneed="$(mk_ramroot_need_mib)"
                 [ "$(mk_size_mib "${mem}" 2>/dev/null || echo 0)" -ge "${rneed}" ] || { mk_err "CHILD_MEMORY=${mem} is too small for the in-memory root (${CHILD_RAMROOT_MIB:-?} MiB unpacked): give the child at least $(( (rneed + 1023) / 1024 ))G"; return 1; }
                 cmdline="$(echo "console=mktty0 rdinit=/init rw $(mk_child_hardening) ${CHILD_CMDLINE_EXTRA:-}" | tr -s ' ' | sed 's/ $//')"
             elif [ "${CHILD_ROOT_MODE:-disk}" = initramfs ]; then
@@ -1010,9 +1028,16 @@ mk_launch() {
         # (e.g. a smaller one-off launch): keep its CPUs and memory, only
         # the devices change
         local pc pm
-        pc="$(. "${MK_POOL_ENV}" 2>/dev/null; echo "${POOL_CPUS:-}")"; pm="$(. "${MK_POOL_ENV}" 2>/dev/null; echo "${POOL_MEMORY:-}")"
-        [ "${pc}/${pm}" = "${cpus}/${mem}" ] || mk_info "running inside the reserved pool (CPUs ${pc}, ${pm})"
-        mk_pool_apply "${pc}" "${pm}" "${devs}" || return 1
+        pc="$(. "${MK_POOL_ENV}" 2>/dev/null; echo "${POOL_CPUS:-}|${POOL_MEMORY:-}")"; pm="${pc#*|}"; pc="${pc%%|*}"
+        if mk_pool_fits "${pc}" "${pm}" "${cpus}" "${mem}"; then
+            [ "${pc}/${pm}" = "${cpus}/${mem}" ] || mk_info "running inside the reserved pool (CPUs ${pc}, ${pm})"
+            # a new child: its devices are checked against today's policy
+            # even when the pool already holds them
+            if [ -n "${devs}" ]; then mk_device_preflight "${devs}" || return 1; fi
+            mk_pool_apply "${pc}" "${pm}" "${devs}" || return 1
+        else
+            mk_pool_apply "${cpus}" "${mem}" "${devs}" || return 1
+        fi
     else
         mk_pool_apply "${cpus}" "${mem}" "${devs}" || return 1
     fi
