@@ -874,13 +874,12 @@ mk_launch_limits() {
     fi
     LIM_POOL_CPUS="${POOL_CPUS}"; LIM_POOL_MEMORY="${POOL_MEMORY}"
     hr="${POOL_HEADROOM_MB:-128}"; [[ "${hr}" =~ ^[0-9]+$ ]] || hr=128
-    # The zone of THIS boot, read live. The scan's DET_ZONE_MOVABLE_MIB may
-    # come from an earlier boot with another movablecore=, so it is used
-    # only when the live value cannot be read. A pool reserved this boot
-    # proves at least its own size (its memory may no longer be counted as
-    # present in the zone while the pool holds it).
-    if [ -r "${MK_ZONEINFO:-/proc/zoneinfo}" ]; then zone="$(mk_movable_mib)"
-    else zone="${DET_ZONE_MOVABLE_MIB:-0}"; [[ "${zone}" =~ ^[0-9]+$ ]] || zone=0; fi
+    # The zone of THIS boot, read live (0 = unknown when unreadable). The
+    # scan's DET_ZONE_MOVABLE_MIB is never used: it may come from an earlier
+    # boot with another movablecore=. A pool reserved this boot proves at
+    # least its own size (its memory may no longer be counted as present in
+    # the zone while the pool holds it).
+    zone="$(mk_movable_mib)"
     pool_mib=0
     [ -n "${POOL_MEMORY}" ] && pool_mib=$(( $(mk_size_mib "${POOL_MEMORY}" 2>/dev/null || echo 0) + hr ))
     [ "${pool_mib}" -gt "${zone}" ] && zone="${pool_mib}"

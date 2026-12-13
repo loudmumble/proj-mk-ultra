@@ -95,6 +95,8 @@ v 4-7,9-8 8G && bad "descending CPU range refused" || ok "descending CPU range r
 eq "descending range is an error" "$(mk_list_expand 9-8 >/dev/null 2>&1; echo $?)" "1"
 ( export MK_ZONEINFO="${W}/zoneinfo0"; MK_POOL_ENV=/nonexistent; DET_ZONE_MOVABLE_MIB=65536; DET_MEM_TOTAL_MIB=64000; mk_launch_validate 4-7 8G ) > "${W}/v.out" 2>&1 \
     && grep -q 'no movable zone' "${W}/v.out" && ok "a scan from an earlier boot does not raise this boot's ceiling" || bad "stale scan ceiling" "$(cat "${W}/v.out")"
+( export MK_ZONEINFO="${W}/no-such-zoneinfo"; MK_POOL_ENV=/nonexistent; DET_ZONE_MOVABLE_MIB=65536; DET_MEM_TOTAL_MIB=64000; mk_launch_limits; echo "${LIM_ZONE_KNOWN}/${LIM_MEM_MAX_MIB}" ) > "${W}/v.out" 2>&1
+eq "unreadable zoneinfo: the scan's zone is not trusted (unknown)" "$(cat "${W}/v.out")" "0/0"
 printf 'Node 0, zone  Movable\n        present  25600\n' > "${W}/zoneinfo100m"
 MK_ZONEINFO_T="${W}/zoneinfo100m" v 4-7 1G && bad "known zone smaller than the headroom refuses (not 'unknown')" || { grep -q 'at most 0G' "${W}/v.out" && ok "known zone smaller than the headroom refuses (not 'unknown')" || bad "zero-capacity zone message" "$(cat "${W}/v.out")"; }
 ( export MK_ZONEINFO="${W}/zoneinfo16"; MK_POOL_ENV=/nonexistent; DET_ZONE_MOVABLE_MIB=0; CHILD_ROOT_MODE=ram; CHILD_RAMROOT_MIB=4000; mk_launch_validate 4-7 2G ) > "${W}/v.out" 2>&1 \
