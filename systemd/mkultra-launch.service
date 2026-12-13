@@ -12,6 +12,8 @@ RequiresMountsFor=/var/lib/mkultra /var/log/mkultra @PREFIX@
 After=local-fs.target systemd-modules-load.service systemd-udev-trigger.service
 Wants=systemd-udev-trigger.service
 Before=display-manager.service multi-user.target shutdown.target
+# "choose at boot" shows its menu on tty1: no login prompt competing for it
+Before=getty@tty1.service
 Conflicts=shutdown.target
 
 [Service]
@@ -20,7 +22,8 @@ RemainAfterExit=yes
 ExecStart=@PREFIX@/bin/mkultra autolaunch
 # no --release at shutdown: see mkultra-pool.service
 ExecStop=@PREFIX@/bin/mkultra stop --all --quiet
-TimeoutStartSec=300
+# the "choose at boot" menu (at most 60s countdown + 2 min) + the launch
+TimeoutStartSec=480
 TimeoutStopSec=90
 
 [Install]

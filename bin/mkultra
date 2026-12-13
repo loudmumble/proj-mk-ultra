@@ -27,6 +27,7 @@
 #                                    named child resources, each its own boot entry
 #                                    (unset values come from the saved config)
 #   mkultra autolaunch --reset       clear the failed-autolaunch counter
+#   mkultra boot-pick --out FILE     the "choose at boot" menu (run by autolaunch on tty1)
 #   mkultra audit                    run the detection checks once
 #   mkultra rebaseline               accept current /boot as the integrity baseline
 #   mkultra report                   bundle diagnostics into one file to bring back
@@ -44,11 +45,30 @@
 # the preset, which wins over the saved config):
 #   mkultra.preset=NAME  mkultra.cpus=LIST  mkultra.memory=SIZE
 #   mkultra.devices=PCI,PCI|none
+#   mkultra.autolaunch=pick          (boot entry "choose at boot"): a menu on the
+#                                    console before the desktop; BOOT_PICK_TIMEOUT
+#                                    seconds, then BOOT_PICK_DEFAULT (saved|host|preset:NAME)
 
 set -uo pipefail
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 LIB="$(cd "$(dirname "${SELF}")/../lib" && pwd)"
+# Commands that systemd and the package hooks run as root (autolaunch,
+# boot-pick, post-update) check the tree BEFORE sourcing anything from it:
+# the check in lib/common.sh could be replaced by the very file it guards.
+case " $* " in
+    *" autolaunch "*|*" boot-pick "*|*" post-update "*)
+        case " $* " in *" --reset "*) ;; *)
+            _mk_tree="$(cd "${LIB}/.." && pwd)"
+            _mk_bad="$(find "${_mk_tree}" -path "${_mk_tree}/.git" -prune -o \( ! -user root -o -perm /022 \) ! -type l -print -quit 2>/dev/null)"
+            if [ -n "${_mk_bad}" ]; then
+                echo "  ✗ refusing to run as a service: ${_mk_bad} is not root-owned or is group/world-writable (reinstall: sudo bash ./install)" >&2
+                # post-update runs from package hooks: never fail the package transaction
+                case " $* " in *" post-update "*) exit 0 ;; esac
+                exit 1
+            fi ;;
+        esac ;;
+esac
 # shellcheck source=../lib/common.sh
 . "${LIB}/common.sh"
 . "${LIB}/detect.sh"
@@ -107,11 +127,39 @@ cmd_status() {
 # Safety net: any failure stops the instance, returns the pool and devices,
 # tells you on console + SSH login, and makes the NEXT boot host-only once.
 notify() {
+    # parts of the message can come from the boot command line (typed at
+    # the boot menu): no control characters on the console, wall or motd
     local msg="PROJ-MK-ULTRA: $*"
+    msg="${msg//[[:cntrl:]]/ }"
     mk_log WARN "${msg}"
     echo "${msg}" > /dev/console 2>/dev/null || true
     mkdir -p /run/motd.d 2>/dev/null && echo "${msg}" > /run/motd.d/mkultra 2>/dev/null
     mk_have wall && wall "${msg}" 2>/dev/null || true
+}
+
+# Show 'mkultra boot-pick' on the console (tty1) and print its answer: ""
+# (saved settings), "host", or mkultra.* words. Anything unexpected, or no
+# console, gives BOOT_PICK_DEFAULT.
+boot_pick_run() {
+    local tty="${MK_PICK_TTY:-/dev/tty1}" ans="${MK_RUN}/boot-pick.answer" t words
+    mkdir -p "${MK_RUN}"; rm -f "${ans}"
+    t="${BOOT_PICK_TIMEOUT:-15}"; [[ "${t}" =~ ^[0-9]+$ ]] || t=15; [ "${t}" -gt 60 ] && t=60
+    if [ -c "${tty}" ] && mk_have setsid; then
+        # the boot splash would hide the menu; show the console it is on
+        mk_have plymouth && plymouth quit 2>/dev/null
+        [ "${tty}" = /dev/tty1 ] && mk_have chvt && chvt 1 2>/dev/null
+        # a time limit for the whole menu: the desktop waits for this service
+        # (the menu ends itself after the countdown + 2 minutes; this is the backstop)
+        TERM="${TERM:-linux}" timeout -k 5 $(( t + 130 )) \
+            setsid -w --ctty "${SELF}" boot-pick --out "${ans}" <"${tty}" >"${tty}" 2>&1
+        stty sane <"${tty}" 2>/dev/null; printf '\033[H\033[2J' >"${tty}" 2>/dev/null
+    fi
+    if [ -f "${ans}" ]; then
+        words="$(head -n 1 "${ans}")"
+        [[ "${words}" =~ ^(host|(mkultra\.(preset|cpus|memory|devices)=[A-Za-z0-9,._@:/-]*( |$))*)$ ]] || words="$(tui_pick_default)"
+    else words="$(tui_pick_default)"; fi
+    rm -f "${ans}"
+    echo "${words}"
 }
 
 cmd_autolaunch() {
@@ -121,7 +169,24 @@ cmd_autolaunch() {
     cl="$(cat "${MK_PROC_CMDLINE:-/proc/cmdline}" 2>/dev/null)"
     profile=$(grep -oE 'mkultra\.autolaunch=[^ ]+' <<< "${cl}" | tail -1 | cut -d= -f2 || true)
     profile="${profile:-${1:-agent}}"
-    case "${profile}" in agent|smoke) ;; *) mk_warn "unknown mkultra.autolaunch value '${profile}' - using agent"; profile=agent ;; esac
+    case "${profile}" in agent|smoke|pick) ;; *) mk_warn "unknown mkultra.autolaunch value '${profile}' - using agent"; profile=agent ;; esac
+    # "choose at boot": a menu on the console picks the resources; its answer
+    # stands in for the command line words below and is checked the same way
+    if [ "${profile}" = pick ]; then
+        local picked pf
+        # autolaunch is paused after failures: no menu whose choice would be
+        # ignored (the check below says so on the console)
+        pf="$(cat "${MK_STATE}/autolaunch.failures" 2>/dev/null)"; [[ "${pf}" =~ ^[0-9]+$ ]] || pf=0
+        [[ "${max}" =~ ^[0-9]+$ ]] || max=2
+        if [ "${pf}" -ge "${max}" ]; then picked=""; else picked="$(boot_pick_run)"; fi
+        if [ "${picked}" = host ]; then
+            mkdir -p "${MK_RUN}"
+            echo "host only (chosen at boot) - no child started" > "${MK_RUN}/autolaunch.status"
+            mk_info "host only was chosen at boot: no child this time (start one later: sudo mkultra launch / sudo mkultra tui)"
+            return 0
+        fi
+        profile=agent; cl="${picked}"
+    fi
     # resources chosen in the boot menu (preset entry, or typed by hand):
     # this launch only, the saved configuration is not changed
     if [ "${profile}" = agent ]; then
@@ -243,7 +308,10 @@ cmd_preset() {
 }
 # boot entries already installed: bring the menu in line with the presets
 _preset_refresh_entries() {
-    if [ -f "${MK_BOOT_ENV}" ]; then
+    if [ -f "${MK_BOOT_ENV}" ] && ! mk_conf_is_system; then
+        mk_warn "boot menu not changed: --conf ${MK_CONF} is not the system configuration (${MK_ETC}/mkultra.conf), which the boot entries and mkultra-launch.service use"
+        mk_info "to publish this preset there: sudo mkultra boot-entries refresh   (without --conf)"
+    elif [ -f "${MK_BOOT_ENV}" ]; then
         mk_detect_all >/dev/null 2>&1 || true
         mk_boot_entries_write || { mk_warn "boot menu not updated - run: sudo mkultra boot-entries refresh"; return 1; }
     else
@@ -443,9 +511,21 @@ cmd_report() {
         owner="${SUDO_USER}"; odir="$(getent passwd "${owner}" | cut -d: -f6)"
         [ -n "${odir}" ] && [ -d "${odir}" ] || { odir=/root; owner=""; }
     fi
+    # The archive is built in root's private temp directory. It is NOT
+    # written into the user's home as root: the name is predictable, and a
+    # link planted there would make root overwrite (and then hand to that
+    # user) any file on the system. The copy into the home directory is
+    # made AS that user, refusing to replace anything that already exists.
+    local tarball; tarball="$(dirname "${dir}")/report.tar.gz"
+    tar -C "$(dirname "${dir}")" -czf "${tarball}" "$(basename "${dir}")"
     out="${odir}/mkultra-report-${host:-host}-${ts}.tar.gz"
-    tar -C "$(dirname "${dir}")" -czf "${out}" "$(basename "${dir}")"
-    chmod 0600 "${out}"; [ -z "${owner}" ] || chown "${owner}:" "${out}" 2>/dev/null || true
+    if [ -n "${owner}" ] && ! mk_deliver_file "${tarball}" "${owner}" "${out}"; then
+        mk_warn "could not write ${out} as ${owner} - keeping the report in /root instead"
+        owner=""; out="/root/mkultra-report-${host:-host}-${ts}.tar.gz"
+    fi
+    if [ -z "${owner}" ]; then
+        mk_deliver_file "${tarball}" "" "${out}" || { rm -rf "$(dirname "${dir}")"; mk_die "could not write ${out} (does it exist already?)"; }
+    fi
     rm -rf "$(dirname "${dir}")"
     mk_ok "report: ${out}${owner:+ (owned by ${owner}, so it can be attached without sudo)}"
     mk_info "copy this one file back for review. It holds no passwords, but it does hold the hostname, disk serials, this boot's kernel log and everything the child printed on its console."
@@ -793,6 +873,7 @@ case "${cmd}" in
         printf '%s' "${p1}" | mk_child_set_password "${R}" || { unset p1 p2; mk_die "could not update the child's passwords"; }
         unset p1 p2
         mk_ok "child passwords updated" ;;
+    boot-pick)     cmd_boot_pick "$@" ;;
     autolaunch)
         if [ "${1:-}" = "--reset" ]; then mk_require_root; rm -f "${MK_STATE}/autolaunch.failures" /run/motd.d/mkultra; mk_ok "autolaunch failure counter reset"; exit 0; fi
         cmd_autolaunch "$@" ;;

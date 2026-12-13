@@ -8,6 +8,18 @@
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Before ANY file of the installation is sourced: refuse a tree that
+# someone other than root could have changed. Inline on purpose - a check
+# defined in lib/common.sh could be replaced by the very file it guards.
+_mk_tree="$(cd "${SCRIPT_DIR}/.." && pwd)"
+_mk_bad="$(find "${_mk_tree}" -path "${_mk_tree}/.git" -prune -o \( ! -user root -o -perm /022 \) ! -type l -print -quit 2>/dev/null)"
+# the checks run as root (daily, from a timer). Exit 2, not 1: the timer's
+# unit counts 1 (problems found) as success.
+if [ -n "${_mk_bad}" ]; then
+    echo "== installation tree: PROBLEM - checks not run (${_mk_bad} is not root-owned or is group/world-writable)"
+    logger -t mkultra "ERROR: audit refused: ${_mk_bad} is not root-owned or is group/world-writable" 2>/dev/null || true
+    exit 2
+fi
 . "${SCRIPT_DIR}/../lib/common.sh"
 QUIET=0; [ "${1:-}" = "--quiet" ] && QUIET=1
 mk_require_root

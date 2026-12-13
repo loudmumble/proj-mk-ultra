@@ -571,6 +571,7 @@ step_security() {
     v=$(ui_menu "$(T 9 'Default boot entry')" "Which entry the boot menu starts when you don't choose.\n\nFor testing keep your current default: you pick PROJ-MK-ULTRA by hand, and if anything goes wrong the next normal boot is your usual system." \
         unchanged "Keep my current default (recommended for testing)" \
         agent "PROJ-MK-ULTRA - isolated agent (child starts at every boot)" \
+        pick "PROJ-MK-ULTRA - choose at boot (a menu before the desktop picks the resources)" \
         host "PROJ-MK-ULTRA - host only") || ui_cancelled
     set_conf BOOT_DEFAULT_ENTRY "${v}"
     mark security
@@ -656,7 +657,7 @@ step_bootentries() {
     BOOT_CMDLINE_BASE="${BOOT_CMDLINE_BASE:-${DET_CMDLINE_BASE}}"
     set_conf BOOT_CMDLINE_BASE "${BOOT_CMDLINE_BASE}"
     local prev; prev=$(mktemp)
-    { echo "Two entries are added to your boot menu. The kernel options are your CURRENT ones"
+    { echo "Three entries are added to your boot menu (host only, isolated agent, choose at boot). The kernel options are your CURRENT ones"
       echo "(so your disk/encryption setup keeps working) plus the PROJ-MK-ULTRA options."
       echo; mk_boot_preview; } > "${prev}"
     ui_text "$(T 11 'Boot menu entries (preview)')" "${prev}"; rm -f "${prev}"
@@ -665,7 +666,7 @@ step_bootentries() {
         mk_boot_preview > "${MK_STATE}/boot-preview.txt" 2>&1
         mark bootentries; return
     fi
-    ui_yesno "$(T 11 'Boot menu')" "Write these two boot entries now?\n\nYour existing entries are not changed." y || { mk_warn "boot entries not written - later: sudo mkultra boot-entries refresh"; mark bootentries; return; }
+    ui_yesno "$(T 11 'Boot menu')" "Write these boot entries now?\n\nYour existing entries are not changed." y || { mk_warn "boot entries not written - later: sudo mkultra boot-entries refresh"; mark bootentries; return; }
     if [ "${DET_BOOT_MENU}" = hidden ]; then
         if ui_yesno "$(T 11 'Your boot menu is hidden')" "This machine currently boots straight into the default entry without showing a menu (${DET_BOOTLOADER} timeout 0 / hidden), so you could not pick PROJ-MK-ULTRA.\n\nShow the menu for 5 seconds at every boot? (The old setting is backed up and restored by 'mkultra uninstall'.)\n\nIf you say No: hold Space (systemd-boot) or Shift/Esc (GRUB) while the machine starts to get the menu." y; then
             mk_boot_menu_show 5

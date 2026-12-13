@@ -19,6 +19,17 @@
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Before ANY file of the installation is sourced: refuse a tree that
+# someone other than root could have changed. Inline on purpose - a check
+# defined in lib/common.sh could be replaced by the very file it guards.
+_mk_tree="$(cd "${SCRIPT_DIR}/.." && pwd)"
+_mk_bad="$(find "${_mk_tree}" -path "${_mk_tree}/.git" -prune -o \( ! -user root -o -perm /022 \) ! -type l -print -quit 2>/dev/null)"
+# Exit 78 is RestartPreventExitStatus in mkultra-watch.service: no restart loop.
+if [ -n "${_mk_bad}" ]; then
+    echo "  ✗ refusing to run as a service: ${_mk_bad} is not root-owned or is group/world-writable (reinstall: sudo bash ./install)" >&2
+    echo "PROJ-MK-ULTRA watcher NOT running: ${_mk_tree} is not root-owned or is group/world-writable (reinstall: sudo bash ./install)" > /dev/console 2>/dev/null || true
+    exit 78
+fi
 # shellcheck source=../scripts/lib-hardware.sh
 . "${SCRIPT_DIR}/../scripts/lib-hardware.sh"
 mk_load_config

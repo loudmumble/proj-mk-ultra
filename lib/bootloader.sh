@@ -6,6 +6,9 @@
 #   "PROJ-MK-ULTRA - isolated agent"  same + mkultra.autolaunch=agent, which
 #                                     mkultra-launch.service turns into a
 #                                     running child kernel at boot
+#   "PROJ-MK-ULTRA - choose at boot"  same + mkultra.autolaunch=pick: a menu
+#                                     on the console, before the desktop,
+#                                     picks the resources (or host only)
 #   "PROJ-MK-ULTRA - NAME (...)"      one per preset in /etc/mkultra/presets.d
 #                                     (lib/presets.sh): the agent entry +
 #                                     mkultra.preset=NAME, and the preset's own
@@ -36,6 +39,7 @@ mk_boot_cmdline_host() {
     echo "${base} ${extra}" | tr -s ' '
 }
 mk_boot_cmdline_agent() { local h; h="$(mk_boot_cmdline_host)" || return 1; echo "${h} mkultra.autolaunch=agent"; }
+mk_boot_cmdline_pick() { local h; h="$(mk_boot_cmdline_host)" || return 1; echo "${h} mkultra.autolaunch=pick"; }
 
 # Boot entries for presets. Sets MK_BOOT_PRESET_COUNT and, for i = 1..count,
 # MK_BOOT_PRESET_<i>_NAME / _TITLE / _CMDLINE. A preset that does not load is
@@ -43,12 +47,18 @@ mk_boot_cmdline_agent() { local h; h="$(mk_boot_cmdline_host)" || return 1; echo
 mk_boot_presets_collect() {
     local name n=0 cl title
     MK_BOOT_PRESET_COUNT=0
+    local snap stamp
     for name in $(mk_preset_names); do
-        mk_preset_load "${name}" || { mk_warn "preset ${name} left out of the boot menu (see above)"; continue; }
+        # the entry (title, movablecore=) and its stamp from ONE copy of the
+        # preset: a preset replaced meanwhile cannot mix two revisions
+        snap="$(mk_preset_snapshot "${name}")" || { mk_warn "preset ${name} left out of the boot menu (not readable, or not root's)"; continue; }
+        stamp="$(mk_preset_stamp "${name}" "${snap}")"
+        if ! mk_preset_load "${name}" "${snap}"; then rm -f "${snap}"; mk_warn "preset ${name} left out of the boot menu (see above)"; continue; fi
+        rm -f "${snap}"
         # a preset that needs a bigger child memory zone brings its own
         if [ -n "${PRESET_MOVABLECORE}" ]; then cl="$(MOVABLECORE="${PRESET_MOVABLECORE}" mk_boot_cmdline_host)" || return 1
         else cl="$(mk_boot_cmdline_host)" || return 1; fi
-        cl+=" mkultra.autolaunch=agent mkultra.preset=${name}@$(mk_preset_stamp "${name}")"
+        cl+=" mkultra.autolaunch=agent mkultra.preset=${name}@${stamp}"
         title="PROJ-MK-ULTRA - ${name}${PRESET_DESCRIPTION:+: ${PRESET_DESCRIPTION}} (CPUs ${PRESET_CPUS}, ${PRESET_MEMORY})"
         n=$(( n + 1 ))
         printf -v "MK_BOOT_PRESET_${n}_NAME" '%s' "${name}"
@@ -63,7 +73,7 @@ mk_boot_presets_collect() {
 # (mk_boot_presets_collect / boot.env), not merely when its file exists.
 _boot_default_id() {
     case "${BOOT_DEFAULT_ENTRY:-unchanged}" in
-        host|agent) echo "mkultra-${BOOT_DEFAULT_ENTRY}" ;;
+        host|agent|pick) echo "mkultra-${BOOT_DEFAULT_ENTRY}" ;;
         preset:*)
             local p="${BOOT_DEFAULT_ENTRY#preset:}" i nv
             for (( i=1; i<=${MK_BOOT_PRESET_COUNT:-0}; i++ )); do
@@ -84,6 +94,7 @@ mk_boot_env_write() {
     MK_BOOT_UCODE="${DET_UCODE_IMAGES:-}"
     MK_BOOT_CMDLINE_HOST="$(mk_boot_cmdline_host)" || return 1
     MK_BOOT_CMDLINE_AGENT="${MK_BOOT_CMDLINE_HOST} mkultra.autolaunch=agent"
+    MK_BOOT_CMDLINE_PICK="${MK_BOOT_CMDLINE_HOST} mkultra.autolaunch=pick"
     # These strings are written into a file that root later sources, and
     # into GRUB/BLS entries: allow only characters that are inert in all
     # three (no quotes, $, backticks, ;, braces, newlines).
@@ -109,6 +120,7 @@ MK_BOOT_INITRD="${initrd}"
 MK_BOOT_UCODE="${MK_BOOT_UCODE}"
 MK_BOOT_CMDLINE_HOST="${MK_BOOT_CMDLINE_HOST}"
 MK_BOOT_CMDLINE_AGENT="${MK_BOOT_CMDLINE_AGENT}"
+MK_BOOT_CMDLINE_PICK="${MK_BOOT_CMDLINE_PICK}"
 MK_BOOT_PRESET_COUNT="${MK_BOOT_PRESET_COUNT}"
 ${presets%$'\n'}
 EOF
@@ -127,6 +139,9 @@ Entry "PROJ-MK-ULTRA - host only":
 
 Entry "PROJ-MK-ULTRA - isolated agent":
   $(mk_boot_cmdline_agent 2>&1)
+
+Entry "PROJ-MK-ULTRA - choose at boot" (a menu on the screen before the desktop):
+  $(mk_boot_cmdline_pick 2>&1)
 EOF
     local i t c
     mk_boot_presets_collect 2>&1 | sed 's/^/  /'
@@ -206,8 +221,17 @@ linux   ${lk}
 ${lines}
 options ${MK_BOOT_CMDLINE_AGENT}
 EOF
+    mk_write_file "${DET_BLS_DIR}/mkultra-pick.conf" 0644 <<EOF
+title   PROJ-MK-ULTRA - choose at boot
+version ${MK_BOOT_KVER}
+sort-key mkultra-2-pick
+linux   ${lk}
+${lines}
+options ${MK_BOOT_CMDLINE_PICK:-${MK_BOOT_CMDLINE_HOST} mkultra.autolaunch=pick}
+EOF
     mk_manifest bootentry "${DET_BLS_DIR}/mkultra-host.conf"
     mk_manifest bootentry "${DET_BLS_DIR}/mkultra-agent.conf"
+    mk_manifest bootentry "${DET_BLS_DIR}/mkultra-pick.conf"
     local i f keep=" " nv tv cv
     for (( i=1; i<=${MK_BOOT_PRESET_COUNT:-0}; i++ )); do
         nv="MK_BOOT_PRESET_${i}_NAME"; tv="MK_BOOT_PRESET_${i}_TITLE"; cv="MK_BOOT_PRESET_${i}_CMDLINE"
@@ -277,6 +301,8 @@ ENTRY
 }
 entry mkultra-host "PROJ-MK-ULTRA - host only" "${MK_BOOT_CMDLINE_HOST}"
 entry mkultra-agent "PROJ-MK-ULTRA - isolated agent" "${MK_BOOT_CMDLINE_AGENT}"
+# a boot.env written by an older version has no pick line
+[ -z "${MK_BOOT_CMDLINE_PICK:-}" ] || entry mkultra-pick "PROJ-MK-ULTRA - choose at boot" "${MK_BOOT_CMDLINE_PICK}"
 # one entry per preset (/etc/mkultra/presets.d)
 i=1
 while [ "${i}" -le "${MK_BOOT_PRESET_COUNT:-0}" ]; do
@@ -341,11 +367,27 @@ mk_boot_entries_write() {
             mkdir -p "${MK_RUN}" 2>/dev/null
             exec 9> "${MK_RUN}/boot-entries.lock" && flock -w 60 9 || { mk_err "another boot entry refresh is still running"; exit 1; }
         fi
+        # The watcher compares the boot files with a baseline. When they
+        # matched it before this write, every difference afterwards is this
+        # write (refreshes are serialised by the lock above): record exactly
+        # that. When they did NOT match, the earlier drift stays reported -
+        # it is not accepted on the back of a preset change.
+        local integ="${MK_ROOT}/detection/monitor-boot-integrity.sh" clean=0 rc=0
+        if [ "${MK_DRY_RUN:-0}" != 1 ] && [ -s "${MK_STATE}/boot-baseline.sha256" ] && [ -x "${integ}" ]; then
+            "${integ}" --verify --quiet >/dev/null 2>&1 && clean=1
+        fi
         mk_boot_env_write || exit 1
         case "${DET_BOOTLOADER}" in
             systemd-boot) _sdboot_write ;;
             grub)         _grub_write ;;
         esac
+        rc=$?
+        if [ "${clean}" = 1 ]; then
+            "${integ}" --baseline --quiet --reason boot-entries >/dev/null 2>&1 || mk_warn "boot integrity baseline not updated - run: sudo mkultra rebaseline"
+        elif [ -s "${MK_STATE}/boot-baseline.sha256" ] && [ "${MK_DRY_RUN:-0}" != 1 ]; then
+            mk_warn "the boot files already differed from the integrity baseline before this refresh - the watcher keeps reporting it. Check: sudo mkultra audit; if all of it is yours: sudo mkultra rebaseline"
+        fi
+        exit "${rc}"
     )
 }
 
@@ -353,11 +395,11 @@ mk_boot_entries_remove() {
     mk_detect_load
     case "${DET_BLS_DIR:-}" in
         /*/loader/entries)
-            mk_run rm -f "${DET_BLS_DIR}/mkultra-host.conf" "${DET_BLS_DIR}/mkultra-agent.conf"
+            mk_run rm -f "${DET_BLS_DIR}/mkultra-host.conf" "${DET_BLS_DIR}/mkultra-agent.conf" "${DET_BLS_DIR}/mkultra-pick.conf"
             local f; for f in "${DET_BLS_DIR}"/mkultra-preset-*.conf; do [ -f "${f}" ] && mk_run rm -f "${f}"; done
             [ -d "$(_sdboot_root)/mkultra" ] && mk_run rm -rf "$(_sdboot_root)/mkultra"
             # a default that pointed at our entries would now point nowhere
-            case "${BOOT_DEFAULT_ENTRY:-unchanged}" in host|agent|preset:*) mk_have bootctl && mk_run bootctl set-default "" 2>/dev/null || true ;; esac ;;
+            case "${BOOT_DEFAULT_ENTRY:-unchanged}" in host|agent|pick|preset:*) mk_have bootctl && mk_run bootctl set-default "" 2>/dev/null || true ;; esac ;;
     esac
     if [ -f "${MK_GRUB_SCRIPT}" ]; then
         mk_run rm -f "${MK_GRUB_SCRIPT}"
