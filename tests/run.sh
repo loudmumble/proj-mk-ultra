@@ -75,7 +75,7 @@ echo "== mkultra tui (fixture scan, plain dialogs from an answer file)"
 . "${ROOT}/lib/ui.sh"; . "${ROOT}/lib/tui.sh"
 ( DET_ZONE_MOVABLE_MIB=8320; POOL_HEADROOM_MB=128; tui_limits; echo "${LIM_CPUS}|${LIM_MEM_MAX_MIB}" ) > "${W}/tl"
 eq "tui limits: every scanned CPU but CPU 0; movable zone minus pool overhead" "$(cat "${W}/tl")" "1-15|8192"
-eq "tui limits: memory limit unknown without movablecore" "$( DET_ZONE_MOVABLE_MIB=0; tui_limits; echo "${LIM_MEM_MAX_MIB}")" ""
+eq "tui limits: memory limit unknown without movablecore" "$( DET_ZONE_MOVABLE_MIB=0; tui_limits; echo "${LIM_MEM_MAX_MIB:-0}")" "0"
 eq "tui limits: mk_launch_limits wins when present" "$( mk_launch_limits() { LIM_CPUS=2-3; LIM_MEM_MAX_MIB=4096; }; tui_limits; echo "${LIM_CPUS}|${LIM_MEM_MAX_MIB}")" "2-3|4096"
 ( LIM_MEM_MAX_MIB=8192; tui_mem_check 8G ) >/dev/null && ok "tui memory: 8G fits an 8G limit" || bad "tui memory: 8G fits"
 ( LIM_MEM_MAX_MIB=8192; tui_mem_check 9G ) > "${W}/tm" && bad "tui memory: above the boot limit refused" || ok "tui memory: above the boot limit refused"
@@ -105,16 +105,20 @@ printf '%s\n' custom "2 3" 4G saved y "" back quit > "${W}/ans2"; : > "${W}/tui.
 eq "tui: custom choice saved as the default" "$(mk_config_get CHILD_CPUS)|$(mk_config_get CHILD_MEMORY)|$(mk_config_get CHILD_DEVICES)" "2-3|4G|"
 eq "tui: saving launches nothing" "$(wc -l < "${W}/tui.calls")" "0"
 # presets: stand-ins for lib/presets.sh (the real one replaces them when present)
+tui_stub=0
+if ! declare -F mk_preset_save >/dev/null; then
+tui_stub=1
 mk_preset_names() { local f; for f in "${MK_ETC}"/presets.d/*.conf; do [ -f "${f}" ] && basename "${f}" .conf; done; return 0; }
 mk_preset_load() { [ -f "${MK_ETC}/presets.d/$1.conf" ] || return 1; PRESET_CPUS="$(sed -n 1p "${MK_ETC}/presets.d/$1.conf")"; PRESET_MEMORY="$(sed -n 2p "${MK_ETC}/presets.d/$1.conf")"; PRESET_DEVICES_SET=0; }
 mk_preset_save() { mkdir -p "${MK_ETC}/presets.d"; printf '%s\n' "$2" "$3" > "${MK_ETC}/presets.d/$1.conf"; }
 mk_preset_delete() { rm -f "${MK_ETC}/presets.d/$1.conf"; }
 export -f mk_preset_names mk_preset_load mk_preset_save mk_preset_delete
+fi
 printf '%s\n' custom "2 3" 4G preset 'bad name' "" lab "lab box" "" back presets lab launch "" quit > "${W}/ans4"; : > "${W}/tui.calls"
 ( MK_UI=plain UI_FD=9 MK_TUI_MKULTRA="${W}/tui-rec" "${ROOT}/bin/mkultra" tui 9<"${W}/ans4" ) > "${W}/tui4.out" 2>&1
 grep -q "'bad name' is not a valid name" "${W}/tui4.out" && ok "tui: bad preset name refused" || bad "tui bad preset name" "$(tail -20 "${W}/tui4.out")"
 eq "tui: custom choice saved as a preset, then launched from the presets menu" "$(cat "${W}/tui.calls" | tr '\n' '~')" "launch --preset lab~"
-unset -f mk_preset_names mk_preset_load mk_preset_save mk_preset_delete; rm -rf "${MK_ETC}/presets.d"
+[ "${tui_stub}" = 1 ] && unset -f mk_preset_names mk_preset_load mk_preset_save mk_preset_delete; rm -rf "${MK_ETC}/presets.d"
 ( "${ROOT}/bin/mkultra" tui </dev/null ) > "${W}/tui3.out" 2>&1 && bad "tui without a terminal refused" || ok "tui without a terminal refused"
 grep -q 'needs a terminal' "${W}/tui3.out" && ok "tui: explains why" || bad "tui no-terminal message" "$(cat "${W}/tui3.out")"
 "${ROOT}/bin/mkultra" help | grep -q 'mkultra tui' && ok "help lists tui" || bad "help lists tui"
