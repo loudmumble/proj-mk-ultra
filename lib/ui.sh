@@ -5,6 +5,11 @@
 # Force one with MK_UI=whiptail|dialog|plain (./install --plain sets plain).
 # Every function returns the user's answer on stdout and 0 on OK / 1 on
 # Cancel/Esc, so callers can do:  v=$(ui_input ...) || ui_cancelled
+#
+# Callers other than the installer set UI_BACKTITLE and UI_LOG before
+# ui_init. Tests drive the plain backend without a terminal by opening a
+# file of answers on a descriptor and setting UI_FD to it (one answer per
+# line, read in order).
 
 [ -n "${MK_UI_LOADED:-}" ] && return 0
 MK_UI_LOADED=1
@@ -18,7 +23,23 @@ ui_init() {
     if [ "${MK_UI}" != "plain" ] && ! mk_is_tty; then MK_UI=plain; fi
     UI_H=$(( $(tput lines 2>/dev/null || echo 24) - 4 )); [ "${UI_H}" -lt 18 ] && UI_H=18
     UI_W=$(( $(tput cols 2>/dev/null || echo 80) - 8 )); [ "${UI_W}" -gt 100 ] && UI_W=100; [ "${UI_W}" -lt 60 ] && UI_W=60
-    UI_BACKTITLE="PROJ-MK-ULTRA ${MK_VERSION} installer"
+    UI_BACKTITLE="${UI_BACKTITLE:-PROJ-MK-ULTRA ${MK_VERSION} installer}"
+    UI_LOG="${UI_LOG:-${MK_LOG_DIR}/install.log}"
+}
+
+# Is there someone to answer? (a terminal, or a scripted answer file)
+_ui_tty() { [ -n "${UI_FD:-}" ] || mk_is_tty; }
+_ui_read() { # read options... (one line from the terminal or the answer file)
+    if [ -n "${UI_FD:-}" ]; then
+        local _p="" ; [ "${1:-}" = -p ] && { _p="$2"; shift 2; printf '%s' "${_p}" >&2; }
+        read -r -u "${UI_FD}" "$@" || { echo >&2; return 1; }
+        echo >&2
+    else read -r "$@" </dev/tty; fi
+}
+
+ui_pause() { # [text] - wait for Enter so output stays readable before the next dialog
+    _ui_tty || return 0
+    _ui_read -p "  ${1:-[Enter] to continue} " _ || true
 }
 
 _ui_box() { # whiptail/dialog wrapper, swaps stdout/stderr
@@ -37,7 +58,7 @@ _plain_header() { echo >&2; echo "${C_BLD}--- $1 ---${C_OFF}" >&2; echo -e "$2" 
 ui_msg() { # title text
     if [ "${MK_UI}" = "plain" ]; then
         _plain_header "$1" "$2"
-        mk_is_tty && read -r -p "  [Enter] to continue " _ </dev/tty
+        ui_pause
         return 0
     fi
     _ui_box --title "$1" --msgbox "$2" "${UI_H}" "${UI_W}" >/dev/null
@@ -47,7 +68,7 @@ ui_msg() { # title text
 ui_text() { # title file - scrollable text
     if [ "${MK_UI}" = "plain" ]; then
         _plain_header "$1" ""; cat "$2" >&2
-        mk_is_tty && read -r -p "  [Enter] to continue " _ </dev/tty
+        ui_pause
         return 0
     fi
     _ui_box --title "$1" --scrolltext --textbox "$2" "${UI_H}" "${UI_W}" >/dev/null
@@ -58,7 +79,9 @@ ui_yesno() { # title text [default y|n]
     local def="${3:-y}"
     if [ "${MK_UI}" = "plain" ]; then
         _plain_header "$1" "$2"
-        mk_confirm "Continue?" "${def}"
+        if [ -z "${UI_FD:-}" ]; then mk_confirm "Continue?" "${def}"; return; fi
+        local a; _ui_read -p "  Continue? [y/n] " a || a=""
+        [[ "${a:-${def}}" =~ ^[Yy] ]]
         return
     fi
     local extra=()
@@ -70,8 +93,8 @@ ui_input() { # title text default
     if [ "${MK_UI}" = "plain" ]; then
         _plain_header "$1" "$2"
         local v
-        mk_is_tty || { printf '%s' "$3"; return 0; }
-        read -r -p "  [${3}] > " v </dev/tty
+        _ui_tty || { printf '%s' "$3"; return 0; }
+        _ui_read -p "  [${3}] > " v || return 1
         printf '%s' "${v:-$3}"
         return 0
     fi
@@ -84,10 +107,10 @@ ui_password() { # title text -> password (asked twice)
         if [ "${MK_UI}" = "plain" ]; then
             # no terminal: there is nobody to type one (callers treat this
             # as "no password given")
-            mk_is_tty || return 1
+            _ui_tty || return 1
             _plain_header "$1" "$2"
-            read -r -s -p "  password: " a </dev/tty; echo >&2
-            read -r -s -p "  again:    " b </dev/tty; echo >&2
+            _ui_read -s -p "  password: " a || return 1; [ -n "${UI_FD:-}" ] || echo >&2
+            _ui_read -s -p "  again:    " b || return 1; [ -n "${UI_FD:-}" ] || echo >&2
         else
             a=$(_ui_box --title "$1" --passwordbox "$2" 10 "${UI_W}") || return 1
             b=$(_ui_box --title "$1" --passwordbox "Type it again:" 10 "${UI_W}") || return 1
@@ -103,9 +126,11 @@ ui_menu() { # title text tag item [tag item ...] ; default = first tag
         _plain_header "${title}" "${text}"
         local -a tags=() ; local i=1 v
         while [ $# -gt 0 ]; do tags+=("$1"); printf '   %2d) %s\n' "${i}" "$2" >&2; shift 2; i=$((i + 1)); done
-        mk_is_tty || { printf '%s' "${tags[0]}"; return 0; }
+        _ui_tty || { printf '%s' "${tags[0]}"; return 0; }
         while :; do
-            read -r -p "  choice [1] > " v </dev/tty; v="${v:-1}"
+            _ui_read -p "  choice [1] > " v || return 1; v="${v:-1}"
+            # the tag itself (e.g. "quit") works as well as its number
+            for i in "${!tags[@]}"; do [ "${tags[$i]}" = "${v}" ] && v=$((i + 1)) && break; done
             [[ "${v}" =~ ^[0-9]+$ ]] && [ "${v}" -ge 1 ] && [ "${v}" -le "${#tags[@]}" ] && break
         done
         printf '%s' "${tags[$((v - 1))]}"
@@ -126,8 +151,8 @@ ui_checklist() { # title text tag item on|off [...] -> space-separated tags
             shift 3; i=$((i + 1))
         done
         for i in "${!tags[@]}"; do [ "${states[$i]}" = on ] && sel+="${tags[$i]} "; done
-        mk_is_tty || { printf '%s' "${sel% }"; return 0; }
-        read -r -p "  numbers to select (space-separated, Enter keeps [x] marks, 0 = none) > " v </dev/tty
+        _ui_tty || { printf '%s' "${sel% }"; return 0; }
+        _ui_read -p "  numbers to select (space-separated, Enter keeps [x] marks, 0 = none) > " v || return 1
         if [ -n "${v}" ]; then
             sel=""
             for i in ${v}; do
@@ -166,9 +191,9 @@ ui_run() { # title cmd...
     # 'script' keeps a real terminal (menuconfig, prompts) while logging
     if mk_is_tty && mk_have script; then
         local q; q=$(printf '%q ' "$@")
-        SHELL=/bin/bash script -qefa -c "${q}" "${MK_LOG_DIR}/install.log"
+        SHELL=/bin/bash script -qefa -c "${q}" "${UI_LOG}"
     else
-        "$@" 2>&1 | tee -a "${MK_LOG_DIR}/install.log"
+        "$@" 2>&1 | tee -a "${UI_LOG}"
         return "${PIPESTATUS[0]}"
     fi
 }

@@ -76,6 +76,7 @@ If any step fails: `sudo mkultra report` writes one `.tar.gz` under `/root/` wit
 | Task | Command |
 |---|---|
 | Start the agent with the machine | choose **PROJ-MK-ULTRA - isolated agent** in the boot menu |
+| Menu for all of the below | `sudo mkultra tui` (see [the menu](docs/LAUNCH-RUNBOOK.md#the-menu-mkultra-tui)) |
 | Start it from a host-only boot | `sudo mkultra launch` (`--console` to attach) |
 | Status | `sudo mkultra status` |
 | Check the whole setup | `sudo mkultra doctor` |

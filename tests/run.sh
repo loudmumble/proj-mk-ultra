@@ -71,6 +71,53 @@ eq "cpu-map lines" "$(wc -l < "${MK_STATE}/cpu-map")" "16"
 echo "== APIC translation"
 eq "logical->apic" "$(mk_cpus_physical 4-7)" "8,10,12,14"
 eq "logical mode"  "$(KERF_CPU_IDS=logical mk_cpus_physical 4-7)" "4-7"
+echo "== mkultra tui (fixture scan, plain dialogs from an answer file)"
+. "${ROOT}/lib/ui.sh"; . "${ROOT}/lib/tui.sh"
+( DET_ZONE_MOVABLE_MIB=8320; POOL_HEADROOM_MB=128; tui_limits; echo "${LIM_CPUS}|${LIM_MEM_MAX_MIB}" ) > "${W}/tl"
+eq "tui limits: every scanned CPU but CPU 0; movable zone minus pool overhead" "$(cat "${W}/tl")" "1-15|8192"
+eq "tui limits: memory limit unknown without movablecore" "$( DET_ZONE_MOVABLE_MIB=0; tui_limits; echo "${LIM_MEM_MAX_MIB}")" ""
+eq "tui limits: mk_launch_limits wins when present" "$( mk_launch_limits() { LIM_CPUS=2-3; LIM_MEM_MAX_MIB=4096; }; tui_limits; echo "${LIM_CPUS}|${LIM_MEM_MAX_MIB}")" "2-3|4096"
+( LIM_MEM_MAX_MIB=8192; tui_mem_check 8G ) >/dev/null && ok "tui memory: 8G fits an 8G limit" || bad "tui memory: 8G fits"
+( LIM_MEM_MAX_MIB=8192; tui_mem_check 9G ) > "${W}/tm" && bad "tui memory: above the boot limit refused" || ok "tui memory: above the boot limit refused"
+grep -q 'MOVABLECORE' "${W}/tm" && ok "tui memory: says how to get a larger limit" || bad "tui memory hint" "$(cat "${W}/tm")"
+( LIM_MEM_MAX_MIB=0; tui_mem_check 64G ) >/dev/null && ok "tui memory: limit 0 means unknown" || bad "tui memory: limit 0"
+( LIM_MEM_MAX_MIB=""; tui_mem_check 256M ) >/dev/null && bad "tui memory: tiny size refused" || ok "tui memory: tiny size refused"
+( LIM_MEM_MAX_MIB=""; tui_mem_check '8G;id' ) >/dev/null && bad "tui memory: junk refused" || ok "tui memory: junk refused"
+( LIM_MEM_MAX_MIB=""; tui_mem_check 6144M ) >/dev/null && ok "tui memory: MiB sizes accepted" || bad "tui memory: 6144M"
+( LIM_CPUS=1-15; tui_cpu_items 4-7; echo "${#TUI_ITEMS[@]}|${TUI_ITEMS[2]}|${TUI_ITEMS[11]}|${TUI_ITEMS[1]}|${TUI_ITEMS[22]}" ) > "${W}/tc"
+eq "tui CPU list: one entry per usable CPU, saved ones ticked" "$(cut -d'|' -f1-3 "${W}/tc")" "45|off|on"
+grep -q '^.*|CPU 1  P-core 1, node 0|' "${W}/tc" && ok "tui CPU list: core type from the scan" || bad "tui CPU type" "$(cat "${W}/tc")"
+grep -q 'CPU 8  E-core 8, node 0  (scan: better left to the host)' "${W}/tc" && ok "tui CPU list: marks CPUs the scan keeps for the host" || bad "tui CPU host hint" "$(cat "${W}/tc")"
+( DET_GPUS="0000:01:00.0|nvidia|12||GPU One"$'\n'"0000:00:02.0|i915|2|boot-display|iGPU"; DET_NICS="0000:05:00.0|igc|none|default-network|NIC"
+  DET_STORAGE_CONTROLLERS="0000:04:00.0|nvme|9|host-root-disk|Root NVMe"; DET_USB_CONTROLLERS=""
+  tui_device_items "0000:01:00.0"; printf '%s\n' "${TUI_ITEMS[@]}" ) > "${W}/td"
+eq "tui devices: host root disk controller never offered" "$(grep -c '0000:04:00.0' "${W}/td")" "0"
+eq "tui devices: saved device ticked" "$(sed -n 3p "${W}/td")" "on"
+grep -q 'host loses its boot-display' "${W}/td" && grep -q 'NIC \[igc\] (no IOMMU) - host loses its default-network' "${W}/td" && ok "tui devices: says what the host loses" || bad "tui device text" "$(cat "${W}/td")"
+printf '#!/bin/sh\necho "$*" >> "%s"\necho "recorder: $*"\n' "${W}/tui.calls" > "${W}/tui-rec"; chmod 755 "${W}/tui-rec"; : > "${W}/tui.calls"
+# menus take the item's tag or its number; checklists take numbers (CPU n is number n here)
+printf '%s\n' 1 "" custom "4 5 6 7" 6G launch "" quit > "${W}/ans1"
+( MK_UI=plain UI_FD=9 MK_TUI_MKULTRA="${W}/tui-rec" "${ROOT}/bin/mkultra" tui 9<"${W}/ans1" ) > "${W}/tui1.out" 2>&1 && ok "tui: scripted session ends cleanly" || bad "tui scripted session" "$(tail -5 "${W}/tui1.out")"
+eq "tui: status, then a custom launch" "$(cat "${W}/tui.calls" | tr '\n' '~')" "status~launch --cpus 4-7 --memory 6G --no-devices~"
+grep -q 'Launch (custom): done' "${W}/tui1.out" && ok "tui: reports the result of an action" || bad "tui result line" "$(tail -5 "${W}/tui1.out")"
+printf '%s\n' custom "2 3" 4G saved y "" back quit > "${W}/ans2"; : > "${W}/tui.calls"
+( MK_UI=plain UI_FD=9 MK_TUI_MKULTRA="${W}/tui-rec" "${ROOT}/bin/mkultra" tui 9<"${W}/ans2" ) > "${W}/tui2.out" 2>&1
+eq "tui: custom choice saved as the default" "$(mk_config_get CHILD_CPUS)|$(mk_config_get CHILD_MEMORY)|$(mk_config_get CHILD_DEVICES)" "2-3|4G|"
+eq "tui: saving launches nothing" "$(wc -l < "${W}/tui.calls")" "0"
+# presets: stand-ins for lib/presets.sh (the real one replaces them when present)
+mk_preset_names() { local f; for f in "${MK_ETC}"/presets.d/*.conf; do [ -f "${f}" ] && basename "${f}" .conf; done; return 0; }
+mk_preset_load() { [ -f "${MK_ETC}/presets.d/$1.conf" ] || return 1; PRESET_CPUS="$(sed -n 1p "${MK_ETC}/presets.d/$1.conf")"; PRESET_MEMORY="$(sed -n 2p "${MK_ETC}/presets.d/$1.conf")"; PRESET_DEVICES_SET=0; }
+mk_preset_save() { mkdir -p "${MK_ETC}/presets.d"; printf '%s\n' "$2" "$3" > "${MK_ETC}/presets.d/$1.conf"; }
+mk_preset_delete() { rm -f "${MK_ETC}/presets.d/$1.conf"; }
+export -f mk_preset_names mk_preset_load mk_preset_save mk_preset_delete
+printf '%s\n' custom "2 3" 4G preset 'bad name' "" lab "lab box" "" back presets lab launch "" quit > "${W}/ans4"; : > "${W}/tui.calls"
+( MK_UI=plain UI_FD=9 MK_TUI_MKULTRA="${W}/tui-rec" "${ROOT}/bin/mkultra" tui 9<"${W}/ans4" ) > "${W}/tui4.out" 2>&1
+grep -q "'bad name' is not a valid name" "${W}/tui4.out" && ok "tui: bad preset name refused" || bad "tui bad preset name" "$(tail -20 "${W}/tui4.out")"
+eq "tui: custom choice saved as a preset, then launched from the presets menu" "$(cat "${W}/tui.calls" | tr '\n' '~')" "launch --preset lab~"
+unset -f mk_preset_names mk_preset_load mk_preset_save mk_preset_delete; rm -rf "${MK_ETC}/presets.d"
+( "${ROOT}/bin/mkultra" tui </dev/null ) > "${W}/tui3.out" 2>&1 && bad "tui without a terminal refused" || ok "tui without a terminal refused"
+grep -q 'needs a terminal' "${W}/tui3.out" && ok "tui: explains why" || bad "tui no-terminal message" "$(cat "${W}/tui3.out")"
+"${ROOT}/bin/mkultra" help | grep -q 'mkultra tui' && ok "help lists tui" || bad "help lists tui"
 echo "== boot entry command lines"
 DET_CMDLINE_BASE="root=UUID=1 rw"; DET_IOMMU_PARAM="amd_iommu=on iommu=pt"; MOVABLECORE=24G; MODULE_SIGNING_ENFORCE=false
 eq "host entry"  "$(mk_boot_cmdline_host)" "root=UUID=1 rw amd_iommu=on iommu=pt movablecore=24G"
