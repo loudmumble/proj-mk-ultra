@@ -23,6 +23,15 @@ the multikernel kernel. Fail = `sudo mkultra report`, bring back the file.
 |---|---|
 | Boot menu: **PROJ-MK-ULTRA - isolated agent** | `mkultra-launch.service` launches the child before the desktop starts |
 | Host-only boot, then `sudo mkultra launch` | same steps, on demand (`--console` attaches the child console) |
+| `sudo mkultra launch --cpus LIST --memory SIZE` | same, with other resources for this launch only (`--preset NAME` takes them from a preset; flags win over it; `--check` validates and prints the plan without launching) |
+
+Per-launch resources are checked before anything is touched: CPU 0 stays with
+the host, every CPU must exist in the scan, and memory must fit in the movable
+zone set at boot (`movablecore=`, minus `POOL_HEADROOM_MB`). That zone is the
+hard ceiling for this boot: for more, `sudo mkultra config set MOVABLECORE <size>`,
+`sudo mkultra boot-entries refresh`, reboot. A launch that fits inside the pool
+reserved at boot runs inside it without shrinking it; one that needs more memory
+than that pool is warned that growing it may fail.
 
 Steps inside a launch (logged to `/var/log/mkultra/kerf.log`):
 

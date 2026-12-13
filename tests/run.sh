@@ -71,6 +71,31 @@ eq "cpu-map lines" "$(wc -l < "${MK_STATE}/cpu-map")" "16"
 echo "== APIC translation"
 eq "logical->apic" "$(mk_cpus_physical 4-7)" "8,10,12,14"
 eq "logical mode"  "$(KERF_CPU_IDS=logical mk_cpus_physical 4-7)" "4-7"
+echo "== per-launch CPU / memory overrides: limits and validation"
+export MK_CPU_ONLINE_FILE="${W}/sysroot/sys/devices/system/cpu/online"
+printf 'Node 0, zone   Normal\n        present  1000\nNode 0, zone  Movable\n  pages free 5\n        present  4194304\n' > "${W}/zoneinfo16"
+printf 'Node 0, zone   Normal\n        present  1000\nNode 0, zone  Movable\n        present  0\n' > "${W}/zoneinfo0"
+eq "movable zone size" "$(MK_ZONEINFO="${W}/zoneinfo16" mk_movable_mib)" "16384"
+eq "no movable zone" "$(MK_ZONEINFO="${W}/zoneinfo0" mk_movable_mib)" "0"
+eq "known CPUs" "$(mk_cpus_known)" "0-15"
+eq "limits" "$(MK_ZONEINFO="${W}/zoneinfo16" MK_POOL_ENV=/nonexistent; DET_ZONE_MOVABLE_MIB=0; mk_launch_limits; echo "${LIM_CPUS}|${LIM_MEM_MAX_MIB}|${LIM_POOL_MEMORY}")" "1-15|16256|"
+v() { ( export MK_ZONEINFO="${MK_ZONEINFO_T:-${W}/zoneinfo16}"; MK_POOL_ENV="${MK_POOL_ENV_T:-/nonexistent}"; DET_ZONE_MOVABLE_MIB=0; DET_MEM_TOTAL_MIB=64000; mk_launch_validate "$1" "$2" ) > "${W}/v.out" 2>&1; }
+v 4-7 8G && ok "4-7 / 8G accepted" || bad "4-7 / 8G accepted" "$(cat "${W}/v.out")"
+v 1-15 15G && ok "every CPU but 0, 15G accepted" || bad "1-15 / 15G" "$(cat "${W}/v.out")"
+v 0-3 8G && bad "CPU 0 refused" || { grep -q 'CPU 0 stays with the host' "${W}/v.out" && ok "CPU 0 refused" || bad "CPU 0 message" "$(cat "${W}/v.out")"; }
+v 4,16 8G && bad "unknown CPU refused" || { grep -q 'CPU 16 does not exist' "${W}/v.out" && ok "unknown CPU refused" || bad "unknown CPU message" "$(cat "${W}/v.out")"; }
+v x-y 8G && bad "malformed CPU list refused" || ok "malformed CPU list refused"
+v "" 8G && bad "empty CPU list refused" || ok "empty CPU list refused"
+v 4-7 lots && bad "malformed size refused" || ok "malformed size refused"
+v 4-7 256M && bad "tiny memory refused" || ok "tiny memory refused"
+v 4-7 16G && bad "memory over the boot ceiling refused" || { grep -q 'at most 15G (16256M' "${W}/v.out" && grep -q 'MOVABLECORE' "${W}/v.out" && ok "memory over the boot ceiling refused, with the way out" || bad "ceiling message" "$(cat "${W}/v.out")"; }
+MK_ZONEINFO_T="${W}/zoneinfo0" v 4-7 8G && grep -q 'no movable zone' "${W}/v.out" && ok "no movable zone: allowed with a warning" || bad "no zone warning" "$(cat "${W}/v.out")"
+MK_ZONEINFO_T="${W}/zoneinfo0" v 4-7 100G && bad "no zone: more than the machine refused" || ok "no zone: more than the machine refused"
+echo 'POOL_CPUS="4-7" POOL_PHYS="8,10,12,14" POOL_MEMORY="8G" POOL_DEVICES=""' > "${W}/pool.env.t"
+MK_POOL_ENV_T="${W}/pool.env.t" MK_ZONEINFO_T="${W}/zoneinfo0" v 4-5 8G && ! grep -q 'no movable zone' "${W}/v.out" && ok "reserved pool proves the ceiling" || bad "pool as ceiling" "$(cat "${W}/v.out")"
+MK_POOL_ENV_T="${W}/pool.env.t" MK_ZONEINFO_T="${W}/zoneinfo0" v 4-5 9G && bad "no zone: above the reserved pool refused" || ok "no zone: above the reserved pool refused"
+MK_POOL_ENV_T="${W}/pool.env.t" v 4-5 12G && grep -q 'more than the pool reserved this boot' "${W}/v.out" && ok "larger than the reserved pool: warned" || bad "pool grow warning" "$(cat "${W}/v.out")"
+MK_POOL_ENV_T="${W}/pool.env.t" v 2-5 4G && grep -q 'not all in the pool reserved' "${W}/v.out" && ok "CPUs outside the reserved pool: noted" || bad "pool cpu note" "$(cat "${W}/v.out")"
 echo "== boot entry command lines"
 DET_CMDLINE_BASE="root=UUID=1 rw"; DET_IOMMU_PARAM="amd_iommu=on iommu=pt"; MOVABLECORE=24G; MODULE_SIGNING_ENFORCE=false
 eq "host entry"  "$(mk_boot_cmdline_host)" "root=UUID=1 rw amd_iommu=on iommu=pt movablecore=24G"
@@ -368,6 +393,53 @@ if [ "$(id -u)" = 0 ] && mkdir -p "${W}/mkfs" && mount -t tmpfs none "${W}/mkfs"
     "${ROOT}/bin/mkultra" launch agent --devices 'x;reboot' > "${W}/nd2.out" 2>&1 && bad "launch --devices validates its list" "$(cat "${W}/nd2.out")" || ok "launch --devices validates its list"
     "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
     ( . "${ROOT}/lib/common.sh"; MK_CONF="${MK_CONF}" mk_config_set CHILD_DEVICES "" ) >/dev/null 2>&1
+    echo "== launch --cpus / --memory / --preset / --check"
+    export MK_ZONEINFO="${W}/zoneinfo16"
+    : > "${FAKE_KERF_LOG}"; "${ROOT}/bin/mkultra" launch --cpus 4-5 --memory 4G > "${W}/ov.out" 2>&1
+    grep -q -- 'init --cpus=8,10 --memory=4224MB' "${FAKE_KERF_LOG}" && grep -q -- 'create agent --cpus=8,10 --memory=4GB' "${FAKE_KERF_LOG}" \
+        && ok "launch --cpus/--memory sizes pool and instance" || bad "launch overrides" "$(cat "${W}/ov.out"; cat "${FAKE_KERF_LOG}")"
+    grep -q 'CHILD_CPUS="4-7"' "${MK_CONF}" && grep -q 'CHILD_MEMORY="8G"' "${MK_CONF}" && ok "overrides leave the saved config alone" || bad "saved config changed"
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
+    ( . "${ROOT}/lib/common.sh"; . "${ROOT}/lib/detect.sh"; . "${ROOT}/lib/backend.sh"; mk_load_config; mk_pool_apply 4-7 8G "" ) >/dev/null 2>&1; : > "${FAKE_KERF_LOG}"
+    "${ROOT}/bin/mkultra" launch --cpus=6-7 --memory=2G > "${W}/ov2.out" 2>&1
+    ! grep -q ' init ' "${FAKE_KERF_LOG}" && grep -q -- 'create agent --cpus=12,14 --memory=2GB' "${FAKE_KERF_LOG}" \
+        && ok "a smaller launch runs inside the reserved pool without shrinking it" || bad "inside reserved pool" "$(cat "${W}/ov2.out"; cat "${FAKE_KERF_LOG}")"
+    grep -q 'POOL_MEMORY="8G"' "${MK_RUN}/pool.env" && ok "reserved pool record unchanged" || bad "pool record" "$(cat "${MK_RUN}/pool.env")"
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1; : > "${FAKE_KERF_LOG}"
+    "${ROOT}/bin/mkultra" launch --cpus 0-3 > "${W}/ov3.out" 2>&1 && bad "launch --cpus with CPU 0 refused" || ok "launch --cpus with CPU 0 refused"
+    "${ROOT}/bin/mkultra" launch --memory 64G > "${W}/ov4.out" 2>&1 && bad "launch --memory over the ceiling refused" || ok "launch --memory over the ceiling refused"
+    "${ROOT}/bin/mkultra" launch --cpus '4;reboot' > "${W}/ov5.out" 2>&1 && bad "odd characters in --cpus refused" || ok "odd characters in --cpus refused"
+    eq "refused launches run no kerf command" "$(wc -l < "${FAKE_KERF_LOG}")" "0"
+    "${ROOT}/bin/mkultra" launch smoke --cpus 4-5 > "${W}/ov6.out" 2>&1 && bad "smoke refuses --cpus" || ok "smoke refuses --cpus"
+    "${ROOT}/bin/mkultra" launch --cpus 4-5 --memory 12G --check > "${W}/ck.out" 2>&1 && grep -q 'plan            CPUs 4-5  memory 12G' "${W}/ck.out" && grep -q 'memory up to 15G' "${W}/ck.out" \
+        && ok "--check validates and shows the plan" || bad "--check" "$(cat "${W}/ck.out")"
+    "${ROOT}/bin/mkultra" launch --memory 20G --check > "${W}/ck2.out" 2>&1 && bad "--check fails for a launch that would be refused" || ok "--check fails for a launch that would be refused"
+    eq "--check runs no kerf command" "$(wc -l < "${FAKE_KERF_LOG}")" "0"
+    "${ROOT}/bin/mkultra" launch --preset small > "${W}/pr0.out" 2>&1
+    if [ -f "${ROOT}/lib/presets.sh" ]; then ok "presets library present (preset fixtures tested with it)"
+    else grep -q 'presets are not available' "${W}/pr0.out" && ok "--preset without the presets library is explained" || bad "--preset without library" "$(cat "${W}/pr0.out")"; fi
+    # --preset with a stand-in mk_preset_load (the real one lives in lib/presets.sh)
+    PT="${W}/tree"; mkdir -p "${PT}"; cp -a "${ROOT}/bin" "${ROOT}/lib" "${PT}/"
+    cat > "${PT}/lib/presets.sh" <<'PRE'
+mk_preset_load() {
+    case "$1" in
+        small)  PRESET_CPUS="4-5"; PRESET_MEMORY="2G"; PRESET_DEVICES=""; PRESET_DEVICES_SET=1 ;;
+        keepdev) PRESET_CPUS="6-7"; PRESET_MEMORY="3G"; PRESET_DEVICES=""; PRESET_DEVICES_SET=0 ;;
+        *) return 1 ;;
+    esac
+}
+PRE
+    ( . "${ROOT}/lib/common.sh"; MK_CONF="${MK_CONF}" mk_config_set CHILD_DEVICES "0000:aa:00.0" ) >/dev/null 2>&1
+    : > "${FAKE_KERF_LOG}"; "${PT}/bin/mkultra" launch --preset small > "${W}/pr1.out" 2>&1
+    grep -q -- 'init --cpus=8,10 --memory=2176MB --devices=none' "${FAKE_KERF_LOG}" && grep -q -- 'create agent --cpus=8,10 --memory=2GB' "${FAKE_KERF_LOG}" && ok "--preset sets CPUs, memory and (no) devices" || bad "--preset" "$(cat "${W}/pr1.out" "${FAKE_KERF_LOG}" | tr "\n" "~")"
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1; : > "${FAKE_KERF_LOG}"
+    "${PT}/bin/mkultra" launch --preset small --memory 3G --check > "${W}/pr2.out" 2>&1; grep -q 'plan            CPUs 4-5  memory 3G  devices none' "${W}/pr2.out" && ok "flags win over the preset" || bad "flags over preset" "$(cat "${W}/pr2.out")"
+    "${PT}/bin/mkultra" launch --preset keepdev --check > "${W}/pr3.out" 2>&1; grep -q 'memory 3G  devices 0000:aa:00.0' "${W}/pr3.out" && ok "a preset without devices keeps the saved ones" || bad "preset keeps devices" "$(cat "${W}/pr3.out")"
+    "${PT}/bin/mkultra" launch --preset nosuch > "${W}/pr4.out" 2>&1 && bad "unknown preset refused" || ok "unknown preset refused"
+    "${PT}/bin/mkultra" launch --preset '../x' > "${W}/pr5.out" 2>&1 && bad "path-like preset name refused" || ok "path-like preset name refused"
+    ( . "${ROOT}/lib/common.sh"; MK_CONF="${MK_CONF}" mk_config_set CHILD_DEVICES "" ) >/dev/null 2>&1
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
+    unset MK_ZONEINFO
     umount "${W}/mkfs"
 else
     echo "  skip (needs root and tmpfs)"

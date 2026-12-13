@@ -9,7 +9,11 @@
 #   mkultra update-kerf              reinstall kerf to match the installed kernel (no rebuild)
 #       [--earlyprintk] [--cmdline "opts"]   debugging aids for a child that never reports
 #   mkultra launch [agent|smoke] [--console] [--no-devices | --devices "PCI ..."]
-#                                    --no-devices / --devices apply to this launch only
+#       [--cpus LIST] [--memory SIZE] [--preset NAME] [--check]
+#                                    --cpus/--memory/--preset/--devices apply to this
+#                                    launch only (saved config unchanged); memory is
+#                                    capped by the zone reserved at boot (movablecore=).
+#                                    --check: validate and show the plan, launch nothing
 #   mkultra stop [NAME|--all] [--release]
 #   mkultra console [NAME] [--log]   attach to the child console (--log: follow the captured log)
 #   mkultra pool apply [--with-devices]|release|probe [startG] [stepG]
@@ -37,6 +41,8 @@ LIB="$(cd "$(dirname "${SELF}")/../lib" && pwd)"
 . "${LIB}/detect.sh"
 . "${LIB}/backend.sh"
 . "${LIB}/bootloader.sh"
+# shellcheck disable=SC1091
+[ -f "${LIB}/presets.sh" ] && . "${LIB}/presets.sh"
 
 ARGS=()
 while [ $# -gt 0 ]; do
@@ -574,7 +580,8 @@ case "${cmd}" in
     smoke-test|smoke) cmd_smoke "$@" ;;
     launch)
         mk_require_root; need_conf; mk_load_config
-        profile=agent; console=""
+        profile=agent; console=""; check=""; preset=""; o_cpus=""; o_mem=""
+        usage='usage: mkultra launch [agent|smoke] [--console] [--no-devices | --devices "PCI ..."] [--cpus LIST] [--memory SIZE] [--preset NAME] [--check]'
         while [ $# -gt 0 ]; do
             case "$1" in
                 --console) console=console ;;
@@ -583,13 +590,55 @@ case "${cmd}" in
                 --no-devices) export MK_LAUNCH_DEVICES="" ;;
                 --devices) [ $# -ge 2 ] || mk_die "--devices needs a quoted list of PCI addresses, e.g. --devices \"0000:01:00.0 0000:01:00.1\""
                            export MK_LAUNCH_DEVICES="$2"; shift ;;
-                *) mk_die "unknown argument '$1' (usage: mkultra launch [agent|smoke] [--console] [--no-devices | --devices \"PCI ...\"])" ;;
+                --cpus|--cpus=*)
+                    if [ "$1" = --cpus ]; then [ $# -ge 2 ] || mk_die "--cpus needs a CPU list, e.g. --cpus 4-7"; o_cpus="$2"; shift; else o_cpus="${1#*=}"; fi ;;
+                --memory|--memory=*|--mem|--mem=*)
+                    if [[ "$1" != *=* ]]; then [ $# -ge 2 ] || mk_die "--memory needs a size, e.g. --memory 16G"; o_mem="$2"; shift; else o_mem="${1#*=}"; fi ;;
+                --preset|--preset=*)
+                    if [[ "$1" != *=* ]]; then [ $# -ge 2 ] || mk_die "--preset needs a name"; preset="$2"; shift; else preset="${1#*=}"; fi ;;
+                --check) check=1 ;;
+                -h|--help) echo "${usage}"; exit 0 ;;
+                *) mk_die "unknown argument '$1' (${usage})" ;;
             esac
             shift
         done
+        [[ "${o_cpus}" =~ ^[0-9,-]*$ ]] || mk_die "--cpus '${o_cpus}': use CPU numbers and ranges, e.g. 4-7 or 2,3,8-11"
+        [[ "${o_mem}" =~ ^[0-9A-Za-z]*$ ]] || mk_die "--memory '${o_mem}': use a size such as 16G or 4096M"
+        if [ -n "${preset}" ]; then
+            mk_name_ok "${preset}" || mk_die "invalid preset name '${preset}'"
+            declare -F mk_preset_load >/dev/null || mk_die "presets are not available in this installation (lib/presets.sh is missing)"
+            PRESET_CPUS=""; PRESET_MEMORY=""; PRESET_DEVICES=""; PRESET_DEVICES_SET=0
+            mk_preset_load "${preset}" || mk_die "could not load preset '${preset}' (list them: mkultra preset list)"
+            # flags given next to --preset win over the preset's values;
+            # PRESET_DEVICES_SET=1: the preset names its devices (empty = none)
+            o_cpus="${o_cpus:-${PRESET_CPUS:-}}"; o_mem="${o_mem:-${PRESET_MEMORY:-}}"
+            if [ -z "${MK_LAUNCH_DEVICES+x}" ] && [ "${PRESET_DEVICES_SET:-0}" = 1 ]; then
+                export MK_LAUNCH_DEVICES="${PRESET_DEVICES:-}"
+            fi
+        fi
+        if [ "${profile}" = smoke ] && [ -n "${o_cpus}${o_mem}${preset}" ]; then
+            mk_die "--cpus / --memory / --preset are for the agent; the smoke test sizes itself (SMOKE_CPUS / SMOKE_MEMORY)"
+        fi
+        [ -n "${o_cpus}" ] && export MK_LAUNCH_CPUS="${o_cpus}"
+        [ -n "${o_mem}" ] && export MK_LAUNCH_MEMORY="${o_mem}"
+        if [ -n "${o_cpus}${o_mem}" ]; then
+            mk_info "for this launch only: CPUs ${MK_LAUNCH_CPUS:-${CHILD_CPUS:-?}}, memory ${MK_LAUNCH_MEMORY:-${CHILD_MEMORY:-?}}${preset:+ (preset ${preset})}  (saved setting: CPUs ${CHILD_CPUS:-none}, memory ${CHILD_MEMORY:-none})"
+        fi
         if [ -n "${MK_LAUNCH_DEVICES+x}" ]; then
             [ "${CHILD_ROOT_MODE:-disk}" = disk ] && [ -n "${CHILD_DISK:-}" ] && mk_info "the child's own disk (${CHILD_DISK}) is still handed over: it boots from it"
             mk_info "devices for this launch only: ${MK_LAUNCH_DEVICES:-none}  (saved setting: ${CHILD_DEVICES:-none})"
+        fi
+        if [ -n "${check}" ]; then
+            mk_detect_load
+            c_cpus="${MK_LAUNCH_CPUS:-${CHILD_CPUS:-}}"; c_mem="${MK_LAUNCH_MEMORY:-${CHILD_MEMORY:-}}"
+            [ "${profile}" = agent ] || mk_die "--check is for the agent profile"
+            [ -n "${c_cpus}" ] && [ -n "${c_mem}" ] || mk_die "no CPUs / memory given and CHILD_CPUS / CHILD_MEMORY are not set"
+            mk_launch_validate "${c_cpus}" "${c_mem}"; rc=$?
+            echo "  plan            CPUs ${c_cpus}  memory ${c_mem}  devices $(mk_child_devices | grep . || echo none)"
+            echo "  child may use   CPUs ${LIM_CPUS:-?}  memory up to $( [ "${LIM_MEM_MAX_MIB}" -gt 0 ] && echo "$(( LIM_MEM_MAX_MIB / 1024 ))G (${LIM_MEM_MAX_MIB}M)" || echo 'unknown (no movable zone)')"
+            echo "  reserved pool   $( [ -n "${LIM_POOL_MEMORY}" ] && echo "CPUs ${LIM_POOL_CPUS}, ${LIM_POOL_MEMORY}" || echo none)"
+            [ "${rc}" = 0 ] && mk_ok "this launch fits" || mk_err "this launch would be refused"
+            exit "${rc}"
         fi
         mk_launch "${profile}" "${console}" || exit 1
         [ "${profile}" = agent ] && [ "${WATCHER_ENABLE}" = true ] && systemctl start mkultra-watch.service 2>/dev/null

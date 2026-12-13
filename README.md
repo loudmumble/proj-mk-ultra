@@ -77,6 +77,7 @@ If any step fails: `sudo mkultra report` writes one `.tar.gz` under `/root/` wit
 |---|---|
 | Start the agent with the machine | choose **PROJ-MK-ULTRA - isolated agent** in the boot menu |
 | Start it from a host-only boot | `sudo mkultra launch` (`--console` to attach) |
+| One launch with other CPUs / memory | `sudo mkultra launch --cpus 4-7 --memory 16G` (or `--preset NAME`; add `--check` to only validate). Saved config is unchanged; memory is capped by the zone reserved at boot |
 | Status | `sudo mkultra status` |
 | Check the whole setup | `sudo mkultra doctor` |
 | Bring-up vs. normal protection | `sudo mkultra profile test` / `sudo mkultra profile hardened` |

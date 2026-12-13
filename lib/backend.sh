@@ -813,6 +813,112 @@ EOF
     mk_ok "smoke initramfs: ${out}"
 }
 
+# ------------------------------------------------- per-launch resources ---
+# One launch with other CPUs / memory than the saved CHILD_CPUS /
+# CHILD_MEMORY: MK_LAUNCH_CPUS / MK_LAUNCH_MEMORY (set by 'mkultra launch
+# --cpus/--memory/--preset' or by autolaunch). The saved config is not
+# changed.
+#
+# Memory has a hard ceiling fixed at boot: the pool is carved out of
+# ZONE_MOVABLE (movablecore= on the host command line), so no launch can
+# get more than that zone minus the pool's own overhead. Going higher needs
+# a larger MOVABLECORE, refreshed boot entries and a reboot.
+
+# Size of the movable zone right now (MiB), 0 when there is none / unknown.
+mk_movable_mib() {
+    local f="${MK_ZONEINFO:-/proc/zoneinfo}"
+    [ -r "${f}" ] || { echo 0; return 0; }
+    awk '/zone +Movable/{m=1; next} /zone /{m=0} m && $1=="present"{p+=$2; m=0} END{print int(p*4/1024)}' "${f}"
+}
+
+# CPUs this machine has (logical ids): the scan's cpu-map (taken before any
+# CPU was parked) plus whatever is online now.
+mk_cpus_known() {
+    local map="${MK_STATE}/cpu-map" out=""
+    [ -s "${map}" ] && out+="$(awk '{print $1}' "${map}" | tr '\n' ' ')"
+    out+=" $(mk_list_expand "${DET_CPU_ONLINE:-}" 2>/dev/null) $(mk_list_expand "$(cat "${MK_CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}" 2>/dev/null)" 2>/dev/null)"
+    mk_list_compress "${out}"
+}
+
+# mk_launch_limits: sets
+#   LIM_CPUS         CPUs a child may use (every known CPU except CPU 0)
+#   LIM_POOL_CPUS    CPUs of the pool reserved this boot ("" = none)
+#   LIM_POOL_MEMORY  memory of that pool ("" = none)
+#   LIM_MEM_MAX_MIB  largest instance memory this boot allows (0 = unknown)
+#   LIM_MOVABLE_MIB  size of the movable zone the ceiling comes from
+mk_launch_limits() {
+    local POOL_CPUS="" POOL_PHYS="" POOL_MEMORY="" POOL_DEVICES="" hr zone pool_mib
+    LIM_CPUS="$(mk_list_compress "$(mk_list_expand "$(mk_cpus_known)" | tr ' ' '\n' | grep -vx 0)")"
+    if [ -f "${MK_POOL_ENV}" ]; then
+        # shellcheck disable=SC1090
+        . "${MK_POOL_ENV}" 2>/dev/null || true
+    fi
+    LIM_POOL_CPUS="${POOL_CPUS}"; LIM_POOL_MEMORY="${POOL_MEMORY}"
+    hr="${POOL_HEADROOM_MB:-128}"; [[ "${hr}" =~ ^[0-9]+$ ]] || hr=128
+    # The zone as seen now, as the scan saw it, or as the reserved pool
+    # proves it: whichever is largest (pool memory may no longer be counted
+    # as present in the zone while the pool holds it).
+    zone="$(mk_movable_mib)"
+    [ "${DET_ZONE_MOVABLE_MIB:-0}" -gt "${zone}" ] 2>/dev/null && zone="${DET_ZONE_MOVABLE_MIB}"
+    pool_mib=0
+    [ -n "${POOL_MEMORY}" ] && pool_mib=$(( $(mk_size_mib "${POOL_MEMORY}" 2>/dev/null || echo 0) + hr ))
+    [ "${pool_mib}" -gt "${zone}" ] && zone="${pool_mib}"
+    LIM_MOVABLE_MIB="${zone}"
+    if [ "${zone}" -gt "${hr}" ]; then LIM_MEM_MAX_MIB=$(( zone - hr )); else LIM_MEM_MAX_MIB=0; fi
+}
+
+# mk_launch_validate CPUS MEMORY - errors on stderr, return 1 when the
+# request cannot work; warnings when it may.
+mk_launch_validate() {
+    local cpus="$1" mem="$2" rc=0 list c known mib n_host
+    mk_launch_limits
+    # --- CPUs
+    if ! list="$(mk_list_expand "${cpus}")" || [ -z "${list}" ]; then
+        mk_err "CPU list '${cpus}' is not valid (use e.g. 4-7 or 2,3,8-11)"; rc=1
+    else
+        known=" $(mk_list_expand "$(mk_cpus_known)") "
+        for c in ${list}; do
+            if [ "${c}" = 0 ]; then mk_err "CPU 0 stays with the host - leave it out of the child's CPUs"; rc=1
+            elif [ "${known}" != "  " ] && [[ "${known}" != *" ${c} "* ]]; then mk_err "CPU ${c} does not exist on this machine (CPUs: $(mk_cpus_known))"; rc=1; fi
+        done
+        if [ "${rc}" = 0 ] && [ "${known}" != "  " ]; then
+            n_host=$(( $(wc -w <<< "${known}") - $(wc -w <<< "${list}") ))
+            [ "${n_host}" -lt 2 ] && mk_warn "the host keeps only ${n_host} CPU(s) while the child runs"
+            # SMT siblings split between host and child share a core's caches
+            local sib s split=""
+            for c in ${list}; do
+                sib=$(awk -v c="${c}" '$1==c{print $6}' "${MK_STATE}/cpu-map" 2>/dev/null)
+                for s in $(mk_list_expand "${sib:-${c}}" 2>/dev/null); do
+                    [[ " ${list} " == *" ${s} "* ]] || split+="${s} "
+                done
+            done
+            [ -n "${split}" ] && mk_warn "CPU(s) $(mk_list_compress "${split}") share a core with the child's CPUs but stay with the host (give whole cores for better isolation)"
+            if [ -n "${LIM_POOL_CPUS}" ] && ! mk_pool_covers "${cpus}" 1M; then
+                mk_info "CPUs ${cpus} are not all in the pool reserved this boot (${LIM_POOL_CPUS}); the pool will be changed for this launch"
+            fi
+        fi
+    fi
+    # --- memory
+    mib="$(mk_size_mib "${mem}" 2>/dev/null || echo 0)"
+    if [ "$(mk_size_bytes "${mem}" 2>/dev/null || echo 0)" -eq 0 ] 2>/dev/null; then
+        mk_err "memory size '${mem}' is not valid (use e.g. 8G or 4096M)"; rc=1
+    elif [ "${mib}" -lt 512 ]; then
+        mk_err "memory ${mem} is too small for a child kernel (at least 512M)"; rc=1
+    elif [ "${LIM_MEM_MAX_MIB}" -gt 0 ] && [ "${mib}" -gt "${LIM_MEM_MAX_MIB}" ]; then
+        mk_err "memory ${mem} is more than this boot can give a child: at most $(( LIM_MEM_MAX_MIB / 1024 ))G (${LIM_MEM_MAX_MIB}M; movable zone ${LIM_MOVABLE_MIB}M minus ${POOL_HEADROOM_MB:-128}M pool overhead)."
+        mk_err "For more, enlarge the zone and reboot: sudo mkultra config set MOVABLECORE <size> && sudo mkultra boot-entries refresh"
+        rc=1
+    elif [ "${LIM_MEM_MAX_MIB}" -eq 0 ] && [ -n "${DET_MEM_TOTAL_MIB:-}" ] && [ "${mib}" -ge "${DET_MEM_TOTAL_MIB}" ]; then
+        mk_err "memory ${mem} is more than the machine has (${DET_MEM_TOTAL_MIB}M)"; rc=1
+    else
+        [ "${LIM_MEM_MAX_MIB}" -eq 0 ] && mk_warn "no movable zone found (movablecore= not set?): the pool may not find ${mem} of contiguous memory"
+        if [ -n "${LIM_POOL_MEMORY}" ] && [ "${mib}" -gt "$(mk_size_mib "${LIM_POOL_MEMORY}" 2>/dev/null || echo 0)" ]; then
+            mk_warn "memory ${mem} is more than the pool reserved this boot (${LIM_POOL_MEMORY}); growing it may fail once the desktop has fragmented memory"
+        fi
+    fi
+    return "${rc}"
+}
+
 # ---------------------------------------------------------------- launch ---
 # mk_launch agent|smoke [console]
 mk_launch() {
@@ -844,9 +950,14 @@ mk_launch() {
             ;;
         agent)
             name="${INSTANCE_NAME:-agent}"
-            cpus="${CHILD_CPUS:-}"; mem="${CHILD_MEMORY:-}"
-            devs="$(mk_devices_resolve "$(mk_child_devices)")" || return 1
+            # this launch only (mkultra launch --cpus/--memory/--preset): checked
+            # against the machine and the boot-time memory ceiling first
+            cpus="${MK_LAUNCH_CPUS:-${CHILD_CPUS:-}}"; mem="${MK_LAUNCH_MEMORY:-${CHILD_MEMORY:-}}"
             [ -n "${cpus}" ] && [ -n "${mem}" ] || { mk_err "CHILD_CPUS / CHILD_MEMORY not set in ${MK_CONF} - run 'sudo ./install'"; return 1; }
+            if [ -n "${MK_LAUNCH_CPUS:-}${MK_LAUNCH_MEMORY:-}" ]; then
+                mk_launch_validate "${cpus}" "${mem}" || return 1
+            fi
+            devs="$(mk_devices_resolve "$(mk_child_devices)")" || return 1
             kernel=$(mk_child_kernel) || { mk_err "no multikernel kernel image found (HOST_KERNEL_VERSION=${HOST_KERNEL_VERSION:-unset})"; return 1; }
             if [ "${CHILD_ROOT_MODE:-disk}" = ram ]; then
                 # the whole child OS as an initramfs (install-child-kernel.sh --ram)
@@ -894,6 +1005,14 @@ mk_launch() {
     # cannot be had again after the desktop has started.
     if [ "${profile}" = smoke ] && mk_pool_covers "${cpus}" "${mem}"; then
         mk_info "using the existing pool for the smoke test"
+    elif [ "${profile}" = agent ] && mk_pool_covers "${cpus}" "${mem}"; then
+        # the same for an agent that fits inside the pool reserved at boot
+        # (e.g. a smaller one-off launch): keep its CPUs and memory, only
+        # the devices change
+        local pc pm
+        pc="$(. "${MK_POOL_ENV}" 2>/dev/null; echo "${POOL_CPUS:-}")"; pm="$(. "${MK_POOL_ENV}" 2>/dev/null; echo "${POOL_MEMORY:-}")"
+        [ "${pc}/${pm}" = "${cpus}/${mem}" ] || mk_info "running inside the reserved pool (CPUs ${pc}, ${pm})"
+        mk_pool_apply "${pc}" "${pm}" "${devs}" || return 1
     else
         mk_pool_apply "${cpus}" "${mem}" "${devs}" || return 1
     fi
