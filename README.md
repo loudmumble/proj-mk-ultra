@@ -76,6 +76,7 @@ If any step fails: `sudo mkultra report` writes one `.tar.gz` under `/root/` wit
 | Task | Command |
 |---|---|
 | Start the agent with the machine | choose **PROJ-MK-ULTRA - isolated agent** in the boot menu |
+| Start it with other resources at boot | choose a preset's entry, e.g. **PROJ-MK-ULTRA - big (CPUs 4-11, 24G)** (see [Choosing resources at boot](#choosing-resources-at-boot)) |
 | Start it from a host-only boot | `sudo mkultra launch` (`--console` to attach) |
 | Status | `sudo mkultra status` |
 | Check the whole setup | `sudo mkultra doctor` |
@@ -86,6 +87,7 @@ If any step fails: `sudo mkultra report` writes one `.tar.gz` under `/root/` wit
 | Security audit | `sudo mkultra audit` |
 | Accept /boot after your own update | `sudo mkultra rebaseline` (hooks do this after package updates) |
 | Change a setting | `sudo mkultra config set KEY VALUE` |
+| Save named resources as a boot entry | `sudo mkultra preset save NAME --cpus 4-11 --memory 24G` (`preset list`, `preset delete NAME`) |
 | Re-render boot entries | `sudo mkultra boot-entries refresh` |
 | Child password | `sudo mkultra child-passwd` (disk child; an in-memory child is rebuilt: `pre-install/install-child-kernel.sh --ram`) |
 | Diagnostics bundle | `sudo mkultra report` |
@@ -107,6 +109,30 @@ boot menu: "isolated agent"  ->  kernel cmdline has mkultra.autolaunch=agent
 The child's initramfs is built by PROJ-MK-ULTRA itself (static busybox + only the drivers its disk and filesystem need, root mounted by filesystem UUID), so it does not depend on the host's mkinitcpio/dracut/initramfs-tools setup or inherit the host's disk-encryption configuration. Set `CHILD_INITRD_BUILDER=distro` to use the distro tool instead.
 
 Supported distribution families (validated by the automated tests, not yet on real hardware): Arch (pacman, mkinitcpio, systemd-boot or GRUB), Debian/Kali/Ubuntu (apt, initramfs-tools, GRUB; Kali children bootstrap from http.kali.org), Fedora (dnf, dracut). Intel and AMD CPUs: Intel entries get `intel_iommu=on iommu=pt`, AMD entries `iommu=pt` (AMD-Vi is on by default once enabled in firmware).
+
+### Choosing resources at boot
+
+Each preset is a named set of child resources in `/etc/mkultra/presets.d/NAME.conf`, and each one gets its own boot menu entry next to "host only" and "isolated agent":
+
+```bash
+sudo mkultra preset save big   --cpus 4-11 --memory 24G --movablecore 32G --description "GPU work"
+sudo mkultra preset save small --cpus 4-5  --memory 4G  --no-devices
+sudo mkultra preset list
+sudo mkultra boot-entries preview          # shows every entry and its kernel command line
+```
+
+`preset save` and `preset delete` refresh the boot entries when they are installed. Values you leave out (`--cpus`, `--memory`) come from the saved config; without `--devices` / `--no-devices` the preset uses the saved device list. `--movablecore` is only needed when the preset wants more memory than the global `MOVABLECORE` reserves; that entry then carries its own `movablecore=`.
+
+The preset entries boot with `mkultra.autolaunch=agent mkultra.preset=NAME`. `mkultra-launch.service` reads these kernel parameters, which you can also type yourself for one boot (GRUB: press `e` on the "isolated agent" entry and append them to the `linux` line):
+
+| Parameter | Example | Meaning |
+|---|---|---|
+| `mkultra.preset=NAME` | `mkultra.preset=big` | use that preset |
+| `mkultra.cpus=LIST` | `mkultra.cpus=4-7,12` | child CPUs (never CPU 0) |
+| `mkultra.memory=SIZE` | `mkultra.memory=12G` | child memory |
+| `mkultra.devices=LIST` | `mkultra.devices=01:00.0,01:00.1` or `none` | devices handed to the child, comma-separated |
+
+Single parameters win over the preset, and the preset wins over `mkultra.conf`. The choice applies to that boot only, and the saved config is not changed. A parameter that is invalid (unknown preset, CPU 0, an offline CPU, a malformed size or address) is ignored with a console and login message, and the saved setting fills in. Memory is still limited by the `movablecore=` of the entry you booted. `BOOT_DEFAULT_ENTRY=preset:NAME` makes a preset entry the default.
 
 **Safety net:** if the launch fails or times out, the instance is stopped, the pool and devices are returned to the host, a message goes to the console and the SSH login banner, and the next boot is set to "host only" once. After `AUTOLAUNCH_MAX_FAILURES` (2) consecutive failures autolaunch pauses until `sudo mkultra autolaunch --reset`.
 

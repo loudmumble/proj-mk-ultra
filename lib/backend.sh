@@ -844,7 +844,9 @@ mk_launch() {
             ;;
         agent)
             name="${INSTANCE_NAME:-agent}"
-            cpus="${CHILD_CPUS:-}"; mem="${CHILD_MEMORY:-}"
+            # MK_LAUNCH_CPUS / MK_LAUNCH_MEMORY: this launch only (boot-time
+            # choice via mkultra.preset= / mkultra.cpus= / mkultra.memory=)
+            cpus="${MK_LAUNCH_CPUS:-${CHILD_CPUS:-}}"; mem="${MK_LAUNCH_MEMORY:-${CHILD_MEMORY:-}}"
             devs="$(mk_devices_resolve "$(mk_child_devices)")" || return 1
             [ -n "${cpus}" ] && [ -n "${mem}" ] || { mk_err "CHILD_CPUS / CHILD_MEMORY not set in ${MK_CONF} - run 'sudo ./install'"; return 1; }
             kernel=$(mk_child_kernel) || { mk_err "no multikernel kernel image found (HOST_KERNEL_VERSION=${HOST_KERNEL_VERSION:-unset})"; return 1; }

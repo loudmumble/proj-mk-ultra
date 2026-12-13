@@ -49,7 +49,7 @@ SMOKE_MEMORY=""           # smoke test memory (default: 4G, or 2G on small machi
 HOST_KERNEL_VERSION=""    # multikernel kver, e.g. 6.x.y-mkultra
 BOOT_CMDLINE_BASE=""      # captured at install from /proc/cmdline (root=, LUKS, ...)
 HOST_CMDLINE_EXTRA=""     # extra options for both PROJ-MK-ULTRA entries
-BOOT_DEFAULT_ENTRY="unchanged"   # unchanged | host | agent
+BOOT_DEFAULT_ENTRY="unchanged"   # unchanged | host | agent | preset:NAME (presets: mkultra preset save)
 AUTOLAUNCH_TIMEOUT="120"
 AUTOLAUNCH_MAX_FAILURES="2"      # then autolaunch pauses until: mkultra autolaunch --reset
 
