@@ -162,7 +162,7 @@ mk_config_defaults() {
     : "${KERNEL_MENUCONFIG:=false}"
     : "${KERF_VERSION:=}"               # recorded by the installer
     : "${KERF_VERSION_PIN:=}"           # force a PyPI version, e.g. 0.5.0
-    : "${BOOT_DEFAULT_ENTRY:=unchanged}" # unchanged | host | agent
+    : "${BOOT_DEFAULT_ENTRY:=unchanged}" # unchanged | host | agent | preset:NAME
     : "${AUTOLAUNCH_TIMEOUT:=120}"
     : "${AUTOLAUNCH_MAX_FAILURES:=2}"
     : "${SECURITY_LEVEL:=basic}"

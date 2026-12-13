@@ -22,6 +22,8 @@ the multikernel kernel. Fail = `sudo mkultra report`, bring back the file.
 | Way | What happens |
 |---|---|
 | Boot menu: **PROJ-MK-ULTRA - isolated agent** | `mkultra-launch.service` launches the child before the desktop starts |
+| Boot menu: **PROJ-MK-ULTRA - NAME (CPUs ..., ...G)** | same, with that preset's CPUs, memory and devices (`mkultra.preset=NAME`) |
+| Any agent entry + `mkultra.cpus=` / `mkultra.memory=` / `mkultra.devices=` typed at the boot menu | same, with those values for this boot only |
 | Host-only boot, then `sudo mkultra launch` | same steps, on demand (`--console` attaches the child console) |
 | `sudo mkultra launch --cpus LIST --memory SIZE` | same, with other resources for this launch only (`--preset NAME` takes them from a preset; flags win over it; `--check` validates and prints the plan without launching) |
 
@@ -63,6 +65,7 @@ sudo mkultra stop --all --release         # kill -> unload -> delete -> pool rel
 | `kerf load` fails | kernel/initrd path in the message; `CONFIG_KEXEC_FILE` in the kernel; Secure Boot (kernel must be signed: `kerf sign`) |
 | starts, then error status | child console log `/var/log/mkultra/console-agent.log`; child cmdline root=UUID matches `lsblk -o NAME,UUID` of the child root partition; "ROOT NOT FOUND" means the child cannot see its disk |
 | autolaunch failed at boot | `journalctl -u mkultra-launch`; host is up, devices returned, next boot is host-only once |
+| "boot parameters not used" message | an `mkultra.preset=` / `cpus=` / `memory=` / `devices=` value was invalid; the saved setting was used. `journalctl -u mkultra-launch` names each one; `sudo mkultra preset list` shows broken presets |
 | autolaunch "skipped" | 2 failures in a row; fix, then `sudo mkultra autolaunch --reset` |
 | keyboard/display gone | expected if those PCI devices were handed over - use SSH; `sudo mkultra stop --all --release` returns them |
 
@@ -73,6 +76,9 @@ Always attach: `sudo mkultra report`.
 ```bash
 sudo mkultra config set CHILD_MEMORY 48G
 sudo mkultra config set MOVABLECORE 64G && sudo mkultra boot-entries refresh   # reboot to apply
+sudo mkultra preset save big --cpus 4-11 --memory 24G   # new boot entry "PROJ-MK-ULTRA - big (...)"
+sudo mkultra preset delete big                          # entry removed
+sudo mkultra config set BOOT_DEFAULT_ENTRY preset:big && sudo mkultra boot-entries refresh
 sudo bash ./install            # menu -> "Change settings" to walk the screens again
 ```
 

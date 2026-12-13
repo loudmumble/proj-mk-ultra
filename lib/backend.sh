@@ -980,8 +980,10 @@ mk_launch() {
             ;;
         agent)
             name="${INSTANCE_NAME:-agent}"
-            # this launch only (mkultra launch --cpus/--memory/--preset): checked
-            # against the machine and the boot-time memory ceiling first
+            # MK_LAUNCH_CPUS / MK_LAUNCH_MEMORY: this launch only (mkultra launch
+            # --cpus/--memory/--preset, the TUI, or the boot-time choice via
+            # mkultra.preset= / mkultra.cpus= / mkultra.memory=): checked against
+            # the machine and the boot-time memory ceiling first
             cpus="${MK_LAUNCH_CPUS:-${CHILD_CPUS:-}}"; mem="${MK_LAUNCH_MEMORY:-${CHILD_MEMORY:-}}"
             [ -n "${cpus}" ] && [ -n "${mem}" ] || { mk_err "CHILD_CPUS / CHILD_MEMORY not set in ${MK_CONF} - run 'sudo ./install'"; return 1; }
             if [ -n "${MK_LAUNCH_CPUS:-}${MK_LAUNCH_MEMORY:-}" ]; then
