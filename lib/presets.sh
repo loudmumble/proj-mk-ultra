@@ -19,11 +19,16 @@
 #
 # Kernel command line parameters understood by `mkultra autolaunch` (each one
 # wins over the preset, which wins over mkultra.conf):
-#   mkultra.preset=NAME
+#   mkultra.preset=NAME[@STAMP]  (boot entries add @STAMP, a checksum of the
+#                             preset file when the menu was written: a preset
+#                             changed or deleted since then is not used)
 #   mkultra.cpus=LIST         e.g. 4-7,12
 #   mkultra.memory=SIZE       e.g. 8G, 4096M
 #   mkultra.devices=LIST      comma-separated PCI addresses / /dev/disk/by-id
-#                             paths, or "none"
+#                             paths, or "none". Only devices already saved by
+#                             root (CHILD_DEVICES, the child disk, or a preset)
+#                             are accepted: the boot menu cannot hand over
+#                             anything new.
 # They can also be typed by hand at the boot menu (GRUB: 'e' on the
 # "isolated agent" entry), for one boot.
 
@@ -39,18 +44,39 @@ mk_plain_ok() { [[ "$1" =~ ^[A-Za-z0-9\ _=,.:/@%+~-]*$ ]]; }
 
 mk_preset_name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ ]]; }
 
-# CPU list for the child: syntax, never CPU 0 (the host boots on it), and
-# only CPUs this machine has online (when the scan knows them)
+# CPUs this machine has: the scan's cpu-map (written before any CPU was
+# parked in a pool, so it still lists CPUs a running pool holds) plus the
+# CPUs online now. Empty when neither is known.
+mk_cpus_known() {
+    local map="${MK_STATE}/cpu-map" out=""
+    [ -s "${map}" ] && out="$(awk '$1 ~ /^[0-9]+$/ {print $1}' "${map}" | tr '\n' ' ')"
+    [ -n "${DET_CPU_ONLINE:-}" ] && out+=" $(mk_list_expand "${DET_CPU_ONLINE}" 2>/dev/null)"
+    # shellcheck disable=SC2086
+    [ -n "${out// /}" ] && printf '%s\n' ${out} | sort -nu | tr '\n' ' '
+}
+
+# CPU list for the child: syntax, ranges ascending and within the machine
+# (checked before anything is expanded), never CPU 0 (the host boots on
+# it), and only CPUs this machine has
 mk_cpus_valid() {
-    local list="$1" c online
+    local list="$1" c known max part a b parts
     [[ "${list}" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || { echo "'${list}' is not a CPU list (use e.g. 4-7,12)"; return 1; }
+    known=" $(mk_cpus_known) "
+    if [ -n "${known// /}" ]; then max="$(echo ${known} | tr ' ' '\n' | tail -1)"; else max=8191; fi
+    IFS=',' read -r -a parts <<< "${list}"
+    for part in "${parts[@]}"; do
+        a="${part%-*}"; b="${part#*-}"
+        # 10# : no octal surprises from leading zeros; length cap: no overflow
+        [ "${#a}" -le 5 ] && [ "${#b}" -le 5 ] || { echo "CPU ${part} is beyond this machine's CPUs (0-${max})"; return 1; }
+        [ $((10#${a})) -le $((10#${b})) ] || { echo "CPU range ${part} runs backwards"; return 1; }
+        [ $((10#${b})) -le "${max}" ] || { echo "CPU ${part} is beyond this machine's CPUs (0-${max})"; return 1; }
+    done
     list="$(mk_list_expand "${list}")" || { echo "'$1' is not a CPU list"; return 1; }
     [ -n "${list}" ] || { echo "empty CPU list"; return 1; }
-    online="${DET_CPU_ONLINE:+ $(mk_list_expand "${DET_CPU_ONLINE}") }"
     for c in ${list}; do
-        [ "${c}" = 0 ] && { echo "CPU 0 always stays with the host"; return 1; }
-        if [ -n "${online}" ]; then
-            case "${online}" in *" ${c} "*) ;; *) echo "CPU ${c} is not online on this machine (online: ${DET_CPU_ONLINE})"; return 1 ;; esac
+        [ "$((10#${c}))" = 0 ] && { echo "CPU 0 always stays with the host"; return 1; }
+        if [ -n "${known// /}" ]; then
+            case "${known}" in *" $((10#${c})) "*) ;; *) echo "CPU ${c} does not exist on this machine (CPUs: $(mk_list_compress "${known}"))"; return 1 ;; esac
         fi
     done
     return 0
@@ -78,6 +104,21 @@ mk_device_list_valid() {
 
 # ---------------------------------------------------------------- files ---
 mk_preset_file() { echo "${MK_PRESET_DIR}/$1.conf"; }
+
+# checksum of a preset file: boot entries carry it so that autolaunch only
+# uses the preset version the entry (and its movablecore=) was written for
+mk_preset_stamp() { local f; f="$(mk_preset_file "$1")"; [ -f "${f}" ] && cksum < "${f}" | cut -d' ' -f1; }
+
+# every device root has saved for the child: CHILD_DEVICES, the child disk
+# and the device lists of all presets (normalised, one per line)
+_dev_norm() { case "$1" in /dev/*) echo "$1" ;; *) mk_pci_full "$1" | tr 'A-F' 'a-f' ;; esac; }
+mk_devices_saved() {
+    local d n
+    for d in ${CHILD_DEVICES:-} ${CHILD_DISK:-}; do _dev_norm "${d}"; done
+    for n in $(mk_preset_names); do
+        ( mk_preset_load "${n}" >/dev/null 2>&1 && for d in ${PRESET_DEVICES}; do _dev_norm "${d}"; done )
+    done
+}
 
 mk_preset_names() {
     local f n
@@ -185,9 +226,10 @@ mk_preset_summary() { # NAME (after mk_preset_load)
 # and sets MK_SEL_CPUS, MK_SEL_MEMORY, MK_SEL_DEVICES (+ MK_SEL_DEVICES_SET=1
 # when the devices were chosen) and MK_SEL_SOURCE (what was used, for the
 # status line). Values that are not valid are left out, each with a line
-# in MK_SEL_PROBLEMS; the saved configuration then fills the gap.
+# in MK_SEL_PROBLEMS; the preset's value (when one was chosen) or else the
+# saved configuration fills the gap.
 mk_cmdline_resources() {
-    local cl="$1" p k v why preset="" cpus="" mem="" devs="" devs_set=0
+    local cl="$1" p k v why preset="" stamp="" cpus="" mem="" devs="" devs_set=0 d saved
     MK_SEL_CPUS=""; MK_SEL_MEMORY=""; MK_SEL_DEVICES=""; MK_SEL_DEVICES_SET=0; MK_SEL_SOURCE=""; MK_SEL_PROBLEMS=""
     for p in ${cl}; do
         case "${p}" in mkultra.preset=*|mkultra.cpus=*|mkultra.memory=*|mkultra.devices=*) ;; *) continue ;; esac
@@ -199,8 +241,13 @@ mk_cmdline_resources() {
             mkultra.devices) devs="${v}"; devs_set=1 ;;
         esac
     done
+    case "${preset}" in *@*) stamp="${preset##*@}"; preset="${preset%@*}" ;; esac
     if [ -n "${preset}" ]; then
-        if mk_preset_load "${preset}" 2>/dev/null; then
+        if [ -n "${stamp}" ] && mk_preset_name_ok "${preset}" && [ "$(mk_preset_stamp "${preset}")" != "${stamp}" ]; then
+            if [ -f "$(mk_preset_file "${preset}")" ]; then PRESET_ERROR="the preset was changed after the boot menu was written - run: sudo mkultra boot-entries refresh"
+            else PRESET_ERROR="the preset was deleted after the boot menu was written - run: sudo mkultra boot-entries refresh"; fi
+            MK_SEL_PROBLEMS+="mkultra.preset=${preset} ignored: ${PRESET_ERROR}"$'\n'
+        elif mk_preset_load "${preset}" 2>/dev/null; then
             MK_SEL_CPUS="${PRESET_CPUS}"; MK_SEL_MEMORY="${PRESET_MEMORY}"
             if [ "${PRESET_DEVICES_SET}" = 1 ]; then MK_SEL_DEVICES="${PRESET_DEVICES}"; MK_SEL_DEVICES_SET=1; fi
             MK_SEL_SOURCE="preset ${preset}"
@@ -219,7 +266,15 @@ mk_cmdline_resources() {
     if [ "${devs_set}" = 1 ]; then
         [ "${devs}" = none ] && devs=""
         devs="${devs//,/ }"
-        if why="$(mk_device_list_valid "${devs}")"; then
+        why="$(mk_device_list_valid "${devs}")"
+        if [ -z "${why}" ] && [ -n "${devs}" ]; then
+            # the boot menu may choose among devices root saved, never add one
+            saved=" $(mk_devices_saved | tr '\n' ' ') "
+            for d in ${devs}; do
+                case "${saved}" in *" $(_dev_norm "${d}") "*) ;; *) why="${d} is not one of the saved child devices (CHILD_DEVICES or a preset) - save it first, e.g. sudo mkultra preset save NAME --devices \"${d}\""; break ;; esac
+            done
+        fi
+        if [ -z "${why}" ]; then
             MK_SEL_DEVICES="${devs}"; MK_SEL_DEVICES_SET=1; MK_SEL_SOURCE+="${MK_SEL_SOURCE:+, }devices=${devs:-none}"
         else MK_SEL_PROBLEMS+="mkultra.devices ignored: ${why}"$'\n'; fi
     fi

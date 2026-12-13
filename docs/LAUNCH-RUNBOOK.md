@@ -106,7 +106,7 @@ sudo mkultra stop --all --release         # kill -> unload -> delete -> pool rel
 | `kerf load` fails | kernel/initrd path in the message; `CONFIG_KEXEC_FILE` in the kernel; Secure Boot (kernel must be signed: `kerf sign`) |
 | starts, then error status | child console log `/var/log/mkultra/console-agent.log`; child cmdline root=UUID matches `lsblk -o NAME,UUID` of the child root partition; "ROOT NOT FOUND" means the child cannot see its disk |
 | autolaunch failed at boot | `journalctl -u mkultra-launch`; host is up, devices returned, next boot is host-only once |
-| "boot parameters not used" message | an `mkultra.preset=` / `cpus=` / `memory=` / `devices=` value was invalid; the saved setting was used. `journalctl -u mkultra-launch` names each one; `sudo mkultra preset list` shows broken presets |
+| "boot parameters not used" message | an `mkultra.preset=` / `cpus=` / `memory=` / `devices=` value was invalid, a device was not one already saved, or the preset changed since the boot menu was written (`sudo mkultra boot-entries refresh`); the preset's value or the saved setting was used. `journalctl -u mkultra-launch` names each one; `sudo mkultra preset list` shows broken presets |
 | autolaunch "skipped" | 2 failures in a row; fix, then `sudo mkultra autolaunch --reset` |
 | keyboard/display gone | expected if those PCI devices were handed over - use SSH; `sudo mkultra stop --all --release` returns them |
 
@@ -118,8 +118,8 @@ Always attach: `sudo mkultra report`.
 sudo mkultra config set CHILD_MEMORY 48G
 sudo mkultra config set MOVABLECORE 64G && sudo mkultra boot-entries refresh   # reboot to apply
 sudo mkultra preset save big --cpus 4-11 --memory 24G   # new boot entry "PROJ-MK-ULTRA - big (...)"
-sudo mkultra preset delete big                          # entry removed
 sudo mkultra config set BOOT_DEFAULT_ENTRY preset:big && sudo mkultra boot-entries refresh
+sudo mkultra preset delete old                          # entry "PROJ-MK-ULTRA - old (...)" removed
 sudo bash ./install            # menu -> "Change settings" to walk the screens again
 ```
 

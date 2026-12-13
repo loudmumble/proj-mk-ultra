@@ -430,6 +430,18 @@ if [ "$(id -u)" = 0 ] && mkdir -p "${W}/mkfs" && mount -t tmpfs none "${W}/mkfs"
     grep -q -- 'create agent --cpus=8,10,12,14 --memory=8GB' "${FAKE_KERF_LOG}" && ok "fallback uses CHILD_CPUS / CHILD_MEMORY" || bad "fallback resources" "$(cat "${FAKE_KERF_LOG}")"
     grep -q 'CPU 0 always stays with the host' "${W}/al3.out" && grep -q "no preset 'nosuch'" "${W}/al3.out" && ok "ignored parameters are reported" || bad "ignored parameters reported" "$(cat "${W}/al3.out")"
     "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
+    # run again while the agent is up: left alone, choice reported as not applied
+    "${ROOT}/bin/mkultra" launch agent >/dev/null 2>&1
+    echo "root=UUID=x rw mkultra.autolaunch=agent mkultra.preset=small" > "${W}/cmdline"; : > "${FAKE_KERF_LOG}"
+    MK_PROC_CMDLINE="${W}/cmdline" "${ROOT}/bin/mkultra" autolaunch > "${W}/al4.out" 2>&1
+    [ ! -s "${FAKE_KERF_LOG}" ] && grep -q 'already running.*NOT applied' "${MK_RUN}/autolaunch.status" && ok "autolaunch leaves a running agent alone and says the choice was not applied" || bad "running agent" "$(cat "${MK_RUN}/autolaunch.status"; cat "${FAKE_KERF_LOG}")"
+    "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
+    # a failed attempt stops only what it started
+    mkdir -p "${MK_SYSFS}/instances/other"; echo active > "${MK_SYSFS}/instances/other/status"; echo 9 > "${MK_SYSFS}/instances/other/id"
+    rm -f "${MK_STATE}/autolaunch.failures"
+    FAKE_FAIL=load MK_PROC_CMDLINE="${W}/cmdline" "${ROOT}/bin/mkultra" autolaunch > "${W}/al5.out" 2>&1
+    [ -d "${MK_SYSFS}/instances/other" ] && [ ! -d "${MK_SYSFS}/instances/agent" ] && ok "failed autolaunch leaves instances it did not start" || bad "failure cleanup scope" "$(ls "${MK_SYSFS}/instances"; tail -3 "${W}/al5.out")"
+    rm -rf "${MK_SYSFS}/instances/other"; rm -f "${MK_STATE}/autolaunch.failures"; "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
     "${ROOT}/bin/mkultra" preset list > "${W}/pl.out" 2>&1; grep -q '^  small: CPUs 4-5, 4G, devices none - test' "${W}/pl.out" && ok "preset list" || bad "preset list" "$(cat "${W}/pl.out")"
     "${ROOT}/bin/mkultra" preset save wide --memory 6G --description "six gigs" > "${W}/ps.out" 2>&1
     grep -q '^CHILD_CPUS="4-7"$' "${MK_ETC}/presets.d/wide.conf" && grep -q '^CHILD_MEMORY="6G"$' "${MK_ETC}/presets.d/wide.conf" && ! grep -q CHILD_DEVICES "${MK_ETC}/presets.d/wide.conf" \
@@ -591,8 +603,21 @@ echo "== presets and boot-time resources"
     echo "CL1=${MK_SEL_CPUS}|${MK_SEL_MEMORY}|${MK_SEL_DEVICES_SET}|${MK_SEL_SOURCE}|${MK_SEL_PROBLEMS}"
     mk_cmdline_resources "mkultra.preset=gpu mkultra.memory=12G"
     echo "CL2=${MK_SEL_CPUS}|${MK_SEL_MEMORY}|${MK_SEL_DEVICES_SET}|${MK_SEL_DEVICES}"
-    mk_cmdline_resources "mkultra.cpus=8-9 mkultra.memory=6G mkultra.devices=01:00.0,0000:02:00.0"
+    mk_cmdline_resources "mkultra.cpus=8-9 mkultra.memory=6G mkultra.devices=01:00.0,0000:01:00.1"
     echo "CL3=${MK_SEL_CPUS}|${MK_SEL_MEMORY}|${MK_SEL_DEVICES}"
+    # the boot menu may not hand over a device root never saved
+    CHILD_DEVICES="0000:03:00.0"
+    mk_cmdline_resources "mkultra.devices=03:00.0"; echo "CL_SAVED=${MK_SEL_DEVICES_SET}|${MK_SEL_DEVICES}"
+    mk_cmdline_resources "mkultra.devices=0000:09:00.0"; echo "CL_UNSAVED=${MK_SEL_DEVICES_SET}|$(grep -c 'not one of the saved' <<< "${MK_SEL_PROBLEMS}")"
+    CHILD_DEVICES=""
+    # ranges: backwards, beyond the machine (refused before expansion)
+    mk_cpus_valid 4,7-5 >/dev/null || echo BACKWARDS_REFUSED
+    timeout 5 bash -c '. "$1/lib/common.sh"; . "$1/lib/presets.sh"; DET_CPU_ONLINE=0-15; mk_cpus_valid 4-999999 >/dev/null' _ "${ROOT}"; [ $? = 1 ] && echo HUGE_RANGE_REFUSED_FAST
+    mk_cpus_valid 4-0999999999999 >/dev/null || echo LONG_NUMBER_REFUSED
+    # CPUs held by a pool (offline now) still count: the scan's cpu-map has them
+    printf '%s\n' "0 0" "1 2" "2 4" "3 6" "4 8" "5 10" > "${MK_STATE}/cpu-map"
+    ( DET_CPU_ONLINE="0-1"; mk_cpus_valid 4-5 >/dev/null ) && echo POOLED_CPUS_KNOWN
+    rm -f "${MK_STATE}/cpu-map"
     mk_cmdline_resources "mkultra.devices=none"
     echo "CL4=${MK_SEL_DEVICES_SET}|${MK_SEL_DEVICES}|${MK_SEL_CPUS}"
     mk_cmdline_resources "mkultra.preset=nosuch mkultra.cpus=0-3 mkultra.memory=lots"
@@ -615,15 +640,21 @@ echo "== presets and boot-time resources"
     PATH="${P}/bin:${PATH}" sh "${P}/41_test" > "${P}/grub.out" 2>/dev/null && echo GRUB_SCRIPT_RAN
     echo "MENUENTRIES=$(grep -c '^menuentry' "${P}/grub.out")"
     grep -q "^menuentry 'PROJ-MK-ULTRA - big: GPU work (CPUs 4-11, 24G)' --class gnu-linux --id 'mkultra-preset-big'" "${P}/grub.out" && echo GRUB_PRESET_TITLE
-    grep -q "linux ${P}/boot/vmlinuz-9.9 root=UUID=1 rw iommu=pt movablecore=32G mkultra.autolaunch=agent mkultra.preset=big$" "${P}/grub.out" && echo GRUB_PRESET_OWN_MOVABLECORE
-    grep -q "movablecore=16G mkultra.autolaunch=agent mkultra.preset=small$" "${P}/grub.out" && echo GRUB_PRESET_GLOBAL_MOVABLECORE
+    grep -q "linux ${P}/boot/vmlinuz-9.9 root=UUID=1 rw iommu=pt movablecore=32G mkultra.autolaunch=agent mkultra.preset=big@$(mk_preset_stamp big)$" "${P}/grub.out" && echo GRUB_PRESET_OWN_MOVABLECORE
+    grep -q "movablecore=16G mkultra.autolaunch=agent mkultra.preset=small@[0-9]*$" "${P}/grub.out" && echo GRUB_PRESET_GLOBAL_MOVABLECORE
     grep -q "mkultra.autolaunch=agent$" "${P}/grub.out" && echo GRUB_AGENT_KEPT
     # systemd-boot: one file per preset; a deleted preset's entry goes away
     DET_BLS_DIR="${P}/esp/loader/entries"; MK_BOOT_VMLINUZ="${P}/esp/vmlinuz-9.9"; MK_BOOT_INITRD="${P}/esp/initramfs-9.9.img"
     cp "${P}/boot/vmlinuz-9.9" "${P}/boot/initramfs-9.9.img" "${P}/esp/"
     _sdboot_write >/dev/null 2>&1
     ls "${DET_BLS_DIR}" | tr '\n' ' ' | sed 's/^/BLS=/'; echo
-    grep -qx 'options root=UUID=1 rw iommu=pt movablecore=16G mkultra.autolaunch=agent mkultra.preset=gpu' "${DET_BLS_DIR}/mkultra-preset-gpu.conf" && echo BLS_PRESET_OPTIONS
+    grep -qx "options root=UUID=1 rw iommu=pt movablecore=16G mkultra.autolaunch=agent mkultra.preset=gpu@$(mk_preset_stamp gpu)" "${DET_BLS_DIR}/mkultra-preset-gpu.conf" && echo BLS_PRESET_OPTIONS
+    # the entry's stamp pins the preset version: a changed preset is not used
+    st="$(mk_preset_stamp gpu)"
+    mk_cmdline_resources "mkultra.preset=gpu@${st}"; [ "${MK_SEL_CPUS}" = 6-7 ] && echo STAMP_MATCH_USED
+    mk_preset_save gpu 8-9 8G >/dev/null 2>&1
+    mk_cmdline_resources "mkultra.preset=gpu@${st}"; [ -z "${MK_SEL_CPUS}" ] && grep -q 'changed after the boot menu' <<< "${MK_SEL_PROBLEMS}" && echo STAMP_CHANGED_REFUSED
+    mk_preset_save gpu 6-7 8G "0000:01:00.0 0000:01:00.1" >/dev/null 2>&1
     mk_preset_delete gpu >/dev/null 2>&1
     MK_BOOT_VMLINUZ=""; mk_boot_env_write >/dev/null 2>&1; MK_BOOT_VMLINUZ="${P}/esp/vmlinuz-9.9"; MK_BOOT_INITRD="${P}/esp/initramfs-9.9.img"
     _sdboot_write >/dev/null 2>&1
@@ -633,10 +664,13 @@ echo "== presets and boot-time resources"
     # a broken preset is left out, the menu is still written
     printf 'CHILD_CPUS="0-3"\nCHILD_MEMORY="4G"\n' > "${MK_PRESET_DIR}/broken.conf"
     mk_boot_env_write >/dev/null 2>&1 && ( . "${MK_BOOT_ENV}"; echo "AFTER_BROKEN=${MK_BOOT_PRESET_COUNT}" )
+    # a preset left out of the menu is never made the default
+    BOOT_DEFAULT_ENTRY=preset:broken; echo "DEFAULT_BROKEN=$(_boot_default_id 2>/dev/null)"
 ) > "${W}/presets.out" 2>&1
 for m in CPUS_OK CPU0_REFUSED OFFLINE_REFUSED CPUS_SYNTAX_REFUSED MEM_OK MEM_SMALL_REFUSED MEM_SYNTAX_REFUSED DEVS_OK DEVS_DOTDOT_REFUSED \
          BAD_NAME_REFUSED SAVE_CPU0_REFUSED EVIL_REFUSED EVIL_NOT_RUN BACKTICK_REFUSED ENV_WRITTEN GRUB_SCRIPT_RAN GRUB_PRESET_TITLE \
-         GRUB_PRESET_OWN_MOVABLECORE GRUB_PRESET_GLOBAL_MOVABLECORE GRUB_AGENT_KEPT BLS_PRESET_OPTIONS BLS_STALE_REMOVED; do
+         GRUB_PRESET_OWN_MOVABLECORE GRUB_PRESET_GLOBAL_MOVABLECORE GRUB_AGENT_KEPT BLS_PRESET_OPTIONS BLS_STALE_REMOVED \
+         BACKWARDS_REFUSED HUGE_RANGE_REFUSED_FAST LONG_NUMBER_REFUSED POOLED_CPUS_KNOWN STAMP_MATCH_USED STAMP_CHANGED_REFUSED; do
     grep -qx "${m}" "${W}/presets.out" && ok "presets: ${m}" || bad "presets: ${m}" "$(tr '\n' '~' < "${W}/presets.out" | tail -c 600)"
 done
 pv() { grep "^$1=" "${W}/presets.out" | head -1 | cut -d= -f2-; }
@@ -645,17 +679,20 @@ eq "preset round trip"               "$(pv BIG)" "4-11|24G|0|32G|GPU work"
 eq "empty device list = no devices"  "$(pv SMALL)" "1|"
 eq "cmdline: preset"                 "$(pv CL1)" "4-11|24G|0|preset big|"
 eq "cmdline: memory= beats preset"   "$(pv CL2)" "6-7|12G|1|0000:01:00.0 0000:01:00.1"
-eq "cmdline: cpus/memory/devices"    "$(pv CL3)" "8-9|6G|01:00.0 0000:02:00.0"
+eq "cmdline: cpus/memory/devices"    "$(pv CL3)" "8-9|6G|01:00.0 0000:01:00.1"
+eq "cmdline: saved device accepted"  "$(pv CL_SAVED)" "1|03:00.0"
+eq "cmdline: unsaved device refused" "$(pv CL_UNSAVED)" "0|1"
 eq "cmdline: devices=none"           "$(pv CL4)" "1||"
 eq "cmdline: bad values ignored"     "$(pv CL5)" "||3"
 eq "cmdline: nothing chosen"         "$(pv CL6)" "|"
 eq "boot.env preset count"           "$(pv ENVCOUNT)" "3"
-eq "boot.env first preset"           "$(pv ENV1)" "big|root=UUID=1 rw iommu=pt movablecore=32G mkultra.autolaunch=agent mkultra.preset=big"
+eq "boot.env first preset"           "$(pv ENV1 | sed 's/@[0-9]*$/@N/')" "big|root=UUID=1 rw iommu=pt movablecore=32G mkultra.autolaunch=agent mkultra.preset=big@N"
 eq "GRUB: host + agent + 3 presets"  "$(pv MENUENTRIES)" "5"
 eq "BLS entries"                     "$(pv BLS)" "mkultra-agent.conf mkultra-host.conf mkultra-preset-big.conf mkultra-preset-gpu.conf mkultra-preset-small.conf "
 eq "default entry preset:NAME"       "$(pv DEFAULT)" "mkultra-preset-big"
 eq "default to a missing preset"     "$(pv DEFAULT_GONE)" ""
 eq "broken preset left out"          "$(pv AFTER_BROKEN)" "2"
+eq "skipped preset not the default"  "$(pv DEFAULT_BROKEN)" ""
 grep -q 'mkultra.preset' "${ROOT}/README.md" && grep -q 'mkultra.preset' "${ROOT}/docs/LAUNCH-RUNBOOK.md" && ok "boot-time choice documented" || bad "boot-time choice documented"
 "${ROOT}/bin/mkultra" help | grep -q 'preset save NAME' && ok "help lists preset save" || bad "help lists preset save"
 

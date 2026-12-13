@@ -48,7 +48,7 @@ mk_boot_presets_collect() {
         # a preset that needs a bigger child memory zone brings its own
         if [ -n "${PRESET_MOVABLECORE}" ]; then cl="$(MOVABLECORE="${PRESET_MOVABLECORE}" mk_boot_cmdline_host)" || return 1
         else cl="$(mk_boot_cmdline_host)" || return 1; fi
-        cl+=" mkultra.autolaunch=agent mkultra.preset=${name}"
+        cl+=" mkultra.autolaunch=agent mkultra.preset=${name}@$(mk_preset_stamp "${name}")"
         title="PROJ-MK-ULTRA - ${name}${PRESET_DESCRIPTION:+: ${PRESET_DESCRIPTION}} (CPUs ${PRESET_CPUS}, ${PRESET_MEMORY})"
         n=$(( n + 1 ))
         printf -v "MK_BOOT_PRESET_${n}_NAME" '%s' "${name}"
@@ -58,14 +58,19 @@ mk_boot_presets_collect() {
     MK_BOOT_PRESET_COUNT="${n}"
 }
 
-# BOOT_DEFAULT_ENTRY (host | agent | preset:NAME) -> entry id, empty = leave
+# BOOT_DEFAULT_ENTRY (host | agent | preset:NAME) -> entry id, empty = leave.
+# A preset counts only when an entry was written for it
+# (mk_boot_presets_collect / boot.env), not merely when its file exists.
 _boot_default_id() {
     case "${BOOT_DEFAULT_ENTRY:-unchanged}" in
         host|agent) echo "mkultra-${BOOT_DEFAULT_ENTRY}" ;;
         preset:*)
-            local p="${BOOT_DEFAULT_ENTRY#preset:}"
-            if mk_preset_name_ok "${p}" && [ -f "$(mk_preset_file "${p}")" ]; then echo "mkultra-preset-${p}"
-            else mk_warn "BOOT_DEFAULT_ENTRY names preset '${p}', which does not exist - default left unchanged"; fi ;;
+            local p="${BOOT_DEFAULT_ENTRY#preset:}" i nv
+            for (( i=1; i<=${MK_BOOT_PRESET_COUNT:-0}; i++ )); do
+                nv="MK_BOOT_PRESET_${i}_NAME"
+                [ "${!nv}" = "${p}" ] && { echo "mkultra-preset-${p}"; return 0; }
+            done
+            mk_warn "BOOT_DEFAULT_ENTRY names preset '${p}', which has no boot entry (missing or not valid: sudo mkultra preset list) - default left unchanged" ;;
     esac
 }
 
@@ -207,7 +212,7 @@ EOF
     for (( i=1; i<=${MK_BOOT_PRESET_COUNT:-0}; i++ )); do
         nv="MK_BOOT_PRESET_${i}_NAME"; tv="MK_BOOT_PRESET_${i}_TITLE"; cv="MK_BOOT_PRESET_${i}_CMDLINE"
         f="${DET_BLS_DIR}/mkultra-preset-${!nv}.conf"; keep+="${f} "
-        mk_write_file "${f}" 0644 <<EOF
+        mk_write_file "${f}" 0644 <<EOF || { mk_err "writing the boot entry for preset ${!nv} failed"; return 1; }
 title   ${!tv}
 version ${MK_BOOT_KVER}
 sort-key mkultra-3-${!nv}
@@ -217,13 +222,16 @@ options ${!cv}
 EOF
         mk_manifest bootentry "${f}"
     done
-    # entries of presets that were deleted since the last refresh
+    # entries of presets that were deleted (or became invalid) since the
+    # last refresh: an entry left behind would boot a stale choice
     for f in "${DET_BLS_DIR}"/mkultra-preset-*.conf; do
         [ -f "${f}" ] || continue
-        case "${keep}" in *" ${f} "*) ;; *) mk_run rm -f "${f}" ;; esac
+        case "${keep}" in *" ${f} "*) ;; *) mk_run rm -f "${f}" || { mk_err "cannot remove the stale entry ${f}"; return 1; } ;; esac
     done
     local def; def="$(_boot_default_id)"
-    [ -n "${def}" ] && mk_run bootctl set-default "${def}.conf"
+    if [ -n "${def}" ]; then
+        mk_run bootctl set-default "${def}.conf" || mk_warn "bootctl did not accept ${def}.conf as the default - default left unchanged"
+    fi
     mk_ok "systemd-boot entries written to ${DET_BLS_DIR}"
 }
 
@@ -282,7 +290,7 @@ EOF
     if [ -n "${def}" ]; then
         if grep -q '^GRUB_DEFAULT=saved' /etc/default/grub 2>/dev/null; then
             local gs; gs=$(command -v grub-set-default || command -v grub2-set-default)
-            [ -n "${gs}" ] && mk_run "${gs}" "${def}"
+            [ -n "${gs}" ] && { mk_run "${gs}" "${def}" || mk_warn "${gs} did not accept ${def} as the default - default left unchanged"; }
         else
             mk_warn "GRUB_DEFAULT is not 'saved' - pick the PROJ-MK-ULTRA entry from the menu (default left unchanged)"
         fi
@@ -326,11 +334,19 @@ mk_boot_entries_write() {
         *) mk_err "no supported bootloader detected (${DET_BOOTLOADER:-unknown}) - add the two entries by hand. Kernel: $(mk_kernel_image "${HOST_KERNEL_VERSION:-}" 2>/dev/null || echo '?'), options: $(mk_boot_cmdline_agent 2>/dev/null)"
            return 1 ;;
     esac
-    mk_boot_env_write || return 1
-    case "${DET_BOOTLOADER}" in
-        systemd-boot) _sdboot_write ;;
-        grub)         _grub_write ;;
-    esac
+    # one writer at a time: two refreshes (preset save + a package hook)
+    # must not publish an older set of presets over a newer one
+    (
+        if mk_have flock && [ "${MK_DRY_RUN:-0}" != 1 ]; then
+            mkdir -p "${MK_RUN}" 2>/dev/null
+            exec 9> "${MK_RUN}/boot-entries.lock" && flock -w 60 9 || { mk_err "another boot entry refresh is still running"; exit 1; }
+        fi
+        mk_boot_env_write || exit 1
+        case "${DET_BOOTLOADER}" in
+            systemd-boot) _sdboot_write ;;
+            grub)         _grub_write ;;
+        esac
+    )
 }
 
 mk_boot_entries_remove() {

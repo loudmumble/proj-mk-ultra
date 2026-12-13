@@ -129,7 +129,7 @@ cmd_autolaunch() {
         mk_cmdline_resources "${cl}"
         # journal (each reason) + console/login notice (one line)
         [ -n "${MK_SEL_PROBLEMS}" ] && while IFS= read -r l; do mk_warn "${l}"; done <<< "${MK_SEL_PROBLEMS}"
-        [ -n "${MK_SEL_PROBLEMS}" ] && notify "boot parameters not used, the saved settings fill in: $(tr '\n' ';' <<< "${MK_SEL_PROBLEMS}" | sed 's/;$//; s/;/; /g')"
+        [ -n "${MK_SEL_PROBLEMS}" ] && notify "boot parameters not used, the preset or saved settings fill in: $(tr '\n' ';' <<< "${MK_SEL_PROBLEMS}" | sed 's/;$//; s/;/; /g')"
         [ -n "${MK_SEL_CPUS}" ] && export MK_LAUNCH_CPUS="${MK_SEL_CPUS}"
         [ -n "${MK_SEL_MEMORY}" ] && export MK_LAUNCH_MEMORY="${MK_SEL_MEMORY}"
         [ "${MK_SEL_DEVICES_SET}" = 1 ] && export MK_LAUNCH_DEVICES="${MK_SEL_DEVICES}"
@@ -145,6 +145,20 @@ cmd_autolaunch() {
         notify "autolaunch skipped after ${fails} failed attempts. Fix, then: sudo mkultra autolaunch --reset && sudo mkultra launch"
         return 0
     fi
+    # Run again while the child from an earlier run is up (service restart):
+    # leave it alone. It keeps the resources it was started with, so say
+    # plainly that this boot's choice was not applied.
+    local name=mkultra-smoke before="" n
+    [ "${profile}" = agent ] && name="${INSTANCE_NAME:-agent}"
+    if mountpoint -q "${MK_SYSFS}" 2>/dev/null; then
+        before="$(mk_instances | tr '\n' ' ')"
+        if mk_instance_exists "${name}" && [ "$(mk_instance_status "${name}")" = active ]; then
+            rm -f "${fails_file}"
+            echo "ok: ${profile} already running - left as it is${what:+ (boot choice${what#,} NOT applied: stop it and run 'sudo mkultra launch' to change resources)}" > "${MK_RUN}/autolaunch.status"
+            mk_info "instance ${name} is already running; nothing changed"
+            return 0
+        fi
+    fi
     echo "launching (${profile}${what})" > "${MK_RUN}/autolaunch.status"
     # this runs early in boot: let udev finish creating /dev/disk/by-id
     # links (and /dev/mktty) before the child's devices are looked up
@@ -157,7 +171,17 @@ cmd_autolaunch() {
     fi
     echo $(( fails + 1 )) > "${fails_file}"
     echo "FAILED at $(date '+%F %T') - see journalctl -u mkultra-launch" > "${MK_RUN}/autolaunch.status"
-    mk_stop_all release >/dev/null 2>&1 || true
+    # clean up what this attempt started; instances that were there before
+    # it (and the pool they run in) are not ours to stop
+    if [ -z "${before// /}" ]; then
+        mk_stop_all release >/dev/null 2>&1 || true
+    else
+        for n in $(mk_instances); do
+            case " ${before} " in *" ${n} "*) ;; *) mk_instance_stop "${n}" >/dev/null 2>&1 || true ;; esac
+        done
+        [ "$(cat "${MK_RUN}/active-instance" 2>/dev/null)" = "${name}" ] && ! mk_instance_exists "${name}" && rm -f "${MK_RUN}/active-instance"
+        mk_warn "other instances were running before this attempt (${before% }) - they and the pool were left as they are"
+    fi
     mk_boot_oneshot_host
     notify "isolated agent failed to start (attempt $(( fails + 1 ))/${max}). Host is up; devices returned. Details: sudo mkultra status; journalctl -u mkultra-launch"
     return 1
