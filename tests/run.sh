@@ -110,9 +110,9 @@ MK_POOL_ENV_T="${W}/pool.env.t" v 4-5 12G && grep -q 'more than the pool reserve
 MK_POOL_ENV_T="${W}/pool.env.t" v 2-5 4G && grep -q 'not all in the pool reserved' "${W}/v.out" && ok "CPUs outside the reserved pool: noted" || bad "pool cpu note" "$(cat "${W}/v.out")"
 echo "== mkultra tui (fixture scan, plain dialogs from an answer file)"
 . "${ROOT}/lib/ui.sh"; . "${ROOT}/lib/tui.sh"
-( DET_ZONE_MOVABLE_MIB=8320; POOL_HEADROOM_MB=128; tui_limits; echo "${LIM_CPUS}|${LIM_MEM_MAX_MIB}" ) > "${W}/tl"
-eq "tui limits: every scanned CPU but CPU 0; movable zone minus pool overhead" "$(cat "${W}/tl")" "1-15|8192"
-eq "tui limits: memory limit unknown without movablecore" "$( DET_ZONE_MOVABLE_MIB=0; tui_limits; echo "${LIM_MEM_MAX_MIB:-0}")" "0"
+( unset -f mk_launch_limits; DET_ZONE_MOVABLE_MIB=8320; POOL_HEADROOM_MB=128; tui_limits; echo "${LIM_CPUS}|${LIM_MEM_MAX_MIB}" ) > "${W}/tl"
+eq "tui limits (scan fallback): every scanned CPU but CPU 0; movable zone minus pool overhead" "$(cat "${W}/tl")" "1-15|8192"
+eq "tui limits: memory limit unknown without movablecore" "$( unset -f mk_launch_limits; DET_ZONE_MOVABLE_MIB=0; tui_limits; echo "${LIM_MEM_MAX_MIB:-0}")" "0"
 eq "tui limits: mk_launch_limits wins when present" "$( mk_launch_limits() { LIM_CPUS=2-3; LIM_MEM_MAX_MIB=4096; }; tui_limits; echo "${LIM_CPUS}|${LIM_MEM_MAX_MIB}")" "2-3|4096"
 ( LIM_MEM_MAX_MIB=8192; tui_mem_check 8G ) >/dev/null && ok "tui memory: 8G fits an 8G limit" || bad "tui memory: 8G fits"
 ( LIM_MEM_MAX_MIB=8192; tui_mem_check 9G ) > "${W}/tm" && bad "tui memory: above the boot limit refused" || ok "tui memory: above the boot limit refused"
@@ -131,7 +131,7 @@ grep -q 'CPU 8  E-core 8, node 0  (scan: better left to the host)' "${W}/tc" && 
 eq "tui devices: host root disk controller never offered" "$(grep -c '0000:04:00.0' "${W}/td")" "0"
 eq "tui devices: saved device ticked" "$(sed -n 3p "${W}/td")" "on"
 grep -q 'host loses its boot-display' "${W}/td" && grep -q 'NIC \[igc\] (no IOMMU) - host loses its default-network' "${W}/td" && ok "tui devices: says what the host loses" || bad "tui device text" "$(cat "${W}/td")"
-printf '#!/bin/sh\necho "$*" >> "%s"\necho "recorder: $*"\n' "${W}/tui.calls" > "${W}/tui-rec"; chmod 755 "${W}/tui-rec"; : > "${W}/tui.calls"
+printf '#!/bin/sh\necho "$*" >> "%s"\necho "conf=${MKULTRA_CONF:-} dry=${MK_DRY_RUN:-0}" >> "%s"\necho "recorder: $*"\n' "${W}/tui.calls" "${W}/tui.env" > "${W}/tui-rec"; chmod 755 "${W}/tui-rec"; : > "${W}/tui.calls"
 # menus take the item's tag or its number; checklists take numbers (CPU n is number n here)
 printf '%s\n' 1 "" custom "4 5 6 7" 6G launch "" quit > "${W}/ans1"
 ( MK_UI=plain UI_FD=9 MK_TUI_MKULTRA="${W}/tui-rec" "${ROOT}/bin/mkultra" tui 9<"${W}/ans1" ) > "${W}/tui1.out" 2>&1 && ok "tui: scripted session ends cleanly" || bad "tui scripted session" "$(tail -5 "${W}/tui1.out")"
@@ -156,6 +156,41 @@ printf '%s\n' custom "2 3" 4G preset 'bad name' "" lab "lab box" "" back presets
 grep -q "'bad name' is not a valid name" "${W}/tui4.out" && ok "tui: bad preset name refused" || bad "tui bad preset name" "$(tail -20 "${W}/tui4.out")"
 eq "tui: custom choice saved as a preset, then launched from the presets menu" "$(cat "${W}/tui.calls" | tr '\n' '~')" "launch --preset lab~"
 [ "${tui_stub}" = 1 ] && unset -f mk_preset_names mk_preset_load mk_preset_save mk_preset_delete; rm -rf "${MK_ETC}/presets.d"
+echo "== mkultra tui: review fixes"
+# plain prompts at a real terminal: answers are read even though $(...) captures stdout
+if command -v script >/dev/null; then
+    : > "${W}/tui.calls"
+    printf 'launch\ny\n\nquit\n' | MK_TUI_MKULTRA="${W}/tui-rec" timeout 20 script -qec "${ROOT}/bin/mkultra tui --plain" /dev/null > "${W}/tui5.out" 2>&1
+    eq "tui --plain at a terminal: the person's choices run (not the first item forever)" "$(cat "${W}/tui.calls" | tr '\n' '~')" "launch~"
+else echo "  skip tui terminal test (no 'script')"; fi
+# a lost answer stream never confirms
+printf '%s\n' launch > "${W}/ans6"; : > "${W}/tui.calls"
+( MK_UI=plain UI_FD=9 MK_TUI_MKULTRA="${W}/tui-rec" "${ROOT}/bin/mkultra" tui 9<"${W}/ans6" ) >/dev/null 2>&1
+eq "tui: an answer stream that ends at a question means no" "$(wc -l < "${W}/tui.calls")" "0"
+# --conf and --dry-run reach the commands the menu runs; no saves in dry-run
+cp -p "${MKULTRA_CONF}" "${W}/alt.conf"; : > "${W}/tui.calls"; : > "${W}/tui.env"
+printf '%s\n' launch y "" custom "2" 4G saved y "" back quit > "${W}/ans7"
+( unset MKULTRA_CONF; MK_UI=plain UI_FD=9 MK_TUI_MKULTRA="${W}/tui-rec" "${ROOT}/bin/mkultra" --conf "${W}/alt.conf" --dry-run tui 9<"${W}/ans7" ) > "${W}/tui7.out" 2>&1
+eq "tui: --conf and --dry-run passed on to actions" "$(cat "${W}/tui.env")" "conf=${W}/alt.conf dry=1"
+cmp -s "${MKULTRA_CONF}" "${W}/alt.conf" && grep -q -- '--dry-run: nothing was saved' "${W}/tui7.out" && ok "tui: --dry-run saves nothing" || bad "tui dry-run save" "$(tail -5 "${W}/tui7.out")"
+# stop names the instances that were shown
+: > "${W}/tui.calls"
+( MK_TUI_MKULTRA="${W}/tui-rec"; MK_UI=plain; ui_yesno() { return 0; }; ui_pause() { :; }; UI_LOG=/dev/null; tui_stop "agent" ) >/dev/null 2>&1
+eq "tui: stop names the shown instance, never --all" "$(cat "${W}/tui.calls")" "stop agent"
+# saved launch: settings changed while the question was open -> nothing launched
+: > "${W}/tui.calls"; cp -p "${MKULTRA_CONF}" "${W}/conf.bak"
+( MK_TUI_MKULTRA="${W}/tui-rec"; MK_UI=plain; UI_LOG=/dev/null; ui_pause() { :; }; ui_msg() { echo "MSG $2"; }
+  mk_load_config; ui_yesno() { mk_config_set CHILD_MEMORY 1T >/dev/null; return 0; }; tui_launch_saved ) > "${W}/tui8.out" 2>&1
+eq "tui: saved launch refuses settings that changed after confirming" "$(wc -l < "${W}/tui.calls")" "0"
+cp -p "${W}/conf.bak" "${MKULTRA_CONF}"
+( MK_TUI_MKULTRA="${W}/tui-rec"; MK_UI=plain; UI_LOG=/dev/null; ui_pause() { :; }; mk_load_config; ui_yesno() { return 0; }; tui_launch_saved ) >/dev/null 2>&1
+eq "tui: saved launch runs when nothing changed" "$(cat "${W}/tui.calls")" "launch"
+# profile saved as one write; a legacy device list does not come back
+printf 'CHILD_CPUS="4-7"\nCHILD_MEMORY="8G"\nPASSTHROUGH_PCI_DEVICES="01:00.0"\n' > "${W}/leg.conf"; chmod 644 "${W}/leg.conf"
+( MK_CONF="${W}/leg.conf"; tui_config_commit 2-3 4G "" ) && ok "tui: profile committed" || bad "tui profile commit"
+eq "tui: emptied devices stay empty with a legacy config" "$( MK_CONF="${W}/leg.conf"; CHILD_DEVICES=""; PASSTHROUGH_PCI_DEVICES=""; mk_load_config "${W}/leg.conf"; echo "${CHILD_CPUS}|${CHILD_MEMORY}|${CHILD_DEVICES}")" "2-3|4G|"
+eq "tui: no temp files left beside the config" "$(ls "${W}" | grep -c 'leg.conf.')" "0"
+( MK_CONF="${W}/leg.conf"; tui_config_commit 2-3 $'4G\nrm -rf /' "" ) && bad "tui: bad value refused, file unchanged" || eq "tui: bad value refused, file unchanged" "$(grep -c rm "${W}/leg.conf")" "0"
 ( "${ROOT}/bin/mkultra" tui </dev/null ) > "${W}/tui3.out" 2>&1 && bad "tui without a terminal refused" || ok "tui without a terminal refused"
 grep -q 'needs a terminal' "${W}/tui3.out" && ok "tui: explains why" || bad "tui no-terminal message" "$(cat "${W}/tui3.out")"
 "${ROOT}/bin/mkultra" help | grep -q 'mkultra tui' && ok "help lists tui" || bad "help lists tui"

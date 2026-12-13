@@ -24,6 +24,19 @@ _tui_bin() { echo "${MK_TUI_MKULTRA:-${SELF:-mkultra}}"; }
 _tui_strip() { sed 's/\x1b\[[0-9;]*m//g'; }
 _tui_have() { declare -F "$1" >/dev/null 2>&1; }
 
+# Presets are optional. lib/presets.sh is loaded only for the menu, and
+# only when it is root-owned and not group/world-writable (it runs as root).
+tui_presets_load() {
+    _tui_have mk_preset_names && return 0
+    local f="${MK_LIB_DIR}/presets.sh"
+    [ -f "${f}" ] || return 0
+    if mk_conf_trusted "${f}"; then
+        # shellcheck disable=SC1090
+        . "${f}"
+    else mk_warn "ignoring ${f}: not owned by root or group/world-writable"; fi
+    return 0
+}
+
 # The scan is redone once per boot: devices and the movable zone can only
 # change across a reboot, and a scan after a launch would miss parked CPUs
 # (mk_detect_all keeps the complete cpu-map from before the pool for that).
@@ -178,8 +191,20 @@ tui_console() {
     "$(_tui_bin)" console || ui_pause "[Enter] back to the menu"
 }
 
+_tui_saved_profile() { # the saved settings a launch uses, as one line
+    echo "${CHILD_CPUS:-}|${CHILD_MEMORY:-}|${CHILD_DEVICES:-}|${CHILD_DISK:-}|${CHILD_ROOT_MODE:-}"
+}
+
 tui_launch_saved() {
+    local shown now
+    shown="$(_tui_saved_profile)"
     ui_yesno "Launch" "Launch the child with the saved settings?\n\nCPUs ${CHILD_CPUS:-?}\nMemory ${CHILD_MEMORY:-?}\nDevices ${CHILD_DEVICES:-none}${CHILD_DISK:+ + its disk ${CHILD_DISK}}" y || return 0
+    # the launch reads the file again: launch only what was confirmed
+    now="$( mk_load_config >/dev/null 2>&1; _tui_saved_profile )"
+    if [ "${now}" != "${shown}" ]; then
+        ui_msg "Launch" "The saved settings changed while this question was open. Nothing was launched; look at them again."
+        return 0
+    fi
     tui_run "Launch" launch
 }
 
@@ -253,6 +278,7 @@ tui_preset_save() { # cpus mem devs
         ui_yesno "Preset ${name}" "A preset named ${name} exists. Replace it?" n || return 0
     fi
     desc=$(ui_input "Preset description" "Optional: one line shown in the menus." "") || desc=""
+    if [ "${MK_DRY_RUN:-0}" = 1 ]; then ui_msg "Preset ${name}" "--dry-run: nothing was saved."; return 0; fi
     if (mk_preset_save "${name}" "$1" "$2" "$3" "" "${desc}") >/dev/null 2>"${MK_RUN:-/tmp}/tui.err"; then
         ui_msg "Preset ${name}" "Saved.\n\nLaunch it from this menu, or with: sudo mkultra launch --preset ${name}\nTo add it to the boot menu: sudo mkultra boot-entries refresh"
     else
@@ -261,10 +287,33 @@ tui_preset_save() { # cpus mem devs
     rm -f "${MK_RUN:-/tmp}/tui.err"
 }
 
+# Write CPUs, memory and devices as one replacement of the config file, so
+# a launch or boot never reads half of a change. A legacy
+# PASSTHROUGH_PCI_DEVICES line is emptied with them: otherwise an empty
+# CHILD_DEVICES would bring the old list back (mk_legacy_config_map).
+tui_config_commit() { # cpus mem devs
+    local tmp k ok=1
+    tmp="$(mktemp "${MK_CONF}.tui.XXXXXX")" || return 1
+    cp -p "${MK_CONF}" "${tmp}" || { rm -f "${tmp}"; return 1; }
+    (
+        mk_config_set CHILD_CPUS "$1" "${tmp}" && mk_config_set CHILD_MEMORY "$2" "${tmp}" && mk_config_set CHILD_DEVICES "$3" "${tmp}" || exit 1
+        if grep -q '^PASSTHROUGH_PCI_DEVICES=' "${tmp}"; then mk_config_set PASSTHROUGH_PCI_DEVICES "" "${tmp}" || exit 1; fi
+    ) >/dev/null 2>&1 || ok=0
+    if [ "${ok}" = 1 ]; then
+        for k in "CHILD_CPUS=$1" "CHILD_MEMORY=$2" "CHILD_DEVICES=$3"; do
+            [ "$(mk_config_get "${k%%=*}" "${tmp}")" = "${k#*=}" ] || ok=0
+        done
+    fi
+    [ "${ok}" = 1 ] && bash -n "${tmp}" 2>/dev/null && mv -f "${tmp}" "${MK_CONF}" && return 0
+    rm -f "${tmp}"
+    return 1
+}
+
 tui_save_default() { # cpus mem devs
     ui_yesno "Saved settings" "Make these the saved settings?\n\nCHILD_CPUS=$1\nCHILD_MEMORY=$2\nCHILD_DEVICES=${3:-(none)}\n\nThey are used by 'mkultra launch' and the 'isolated agent' boot entry." n || return 0
-    mk_config_set CHILD_CPUS "$1"; mk_config_set CHILD_MEMORY "$2"; mk_config_set CHILD_DEVICES "$3"
-    ui_msg "Saved settings" "Saved to ${MK_CONF}."
+    if [ "${MK_DRY_RUN:-0}" = 1 ]; then ui_msg "Saved settings" "--dry-run: nothing was saved."; return 0; fi
+    if tui_config_commit "$1" "$2" "$3"; then ui_msg "Saved settings" "Saved to ${MK_CONF}."
+    else ui_msg "Saved settings" "Could not write ${MK_CONF}; nothing was changed."; fi
 }
 
 tui_presets() {
@@ -287,10 +336,25 @@ tui_presets() {
     case "${act}" in
         launch)  tui_run "Launch preset ${pick}" launch --preset "${pick}" ;;
         console) tui_run "Launch preset ${pick}" launch --preset "${pick}" --console ;;
-        delete)  ui_yesno "Delete ${pick}" "Delete preset ${pick}? Its boot entry goes at the next 'mkultra boot-entries refresh'." n \
+        delete)  [ "${MK_DRY_RUN:-0}" = 1 ] && { ui_msg "Presets" "--dry-run: nothing was deleted."; return 0; }
+                 ui_yesno "Delete ${pick}" "Delete preset ${pick}? Its boot entry goes at the next 'mkultra boot-entries refresh'." n \
                      && { mk_preset_delete "${pick}" >/dev/null 2>&1 && ui_msg "Presets" "${pick} deleted." || ui_msg "Presets" "Could not delete ${pick}."; } ;;
     esac
     return 0
+}
+
+# Stop exactly the instances that were shown; one that appeared since is
+# left alone (it was never confirmed).
+tui_stop() { # "name name ..."
+    local n rc=0
+    ui_yesno "Stop" "Stop ${1}? The pool stays reserved." y || return 0
+    for n in $1; do
+        mk_name_ok "${n}" || continue
+        ui_run "Stop ${n}" "$(_tui_bin)" stop "${n}" || rc=1
+    done
+    echo
+    if [ "${rc}" = 0 ]; then mk_ok "Stop: done"; else mk_err "Stop: failed - the messages above say why"; fi
+    ui_pause "[Enter] back to the menu"
 }
 
 # ----------------------------------------------------------------- main ---
@@ -304,6 +368,7 @@ cmd_tui() {
     ui_init
     _ui_tty || mk_die "mkultra tui needs a terminal (the command line does the same: mkultra help)"
     mkdir -p "${MK_LOG_DIR}" "${MK_RUN}"
+    tui_presets_load
     tui_scan_refresh
     local choice items run
     while :; do
@@ -328,7 +393,7 @@ cmd_tui() {
             custom)  tui_custom ;;
             presets) tui_presets ;;
             console) tui_console ;;
-            stop)    ui_yesno "Stop" "Stop ${run}? The pool stays reserved." y && tui_run "Stop" stop --all ;;
+            stop)    tui_stop "${run}" ;;
             release) ui_yesno "Stop and release" "Stop ${run:-the child} and give its CPUs, memory and devices back to the host?" y && tui_run "Stop and release" stop --all --release ;;
             smoke)   tui_run "Smoke test" smoke-test ;;
             doctor)  tui_run "Doctor" doctor ;;

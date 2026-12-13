@@ -27,8 +27,10 @@ ui_init() {
     UI_LOG="${UI_LOG:-${MK_LOG_DIR}/install.log}"
 }
 
-# Is there someone to answer? (a terminal, or a scripted answer file)
-_ui_tty() { [ -n "${UI_FD:-}" ] || mk_is_tty; }
+# Is there someone to answer? (a scripted answer file, or a terminal to
+# read from). Not mk_is_tty: callers capture the answer with $(...), so
+# stdout is a pipe even when a person is sitting at the terminal.
+_ui_tty() { [ -n "${UI_FD:-}" ] || { [ -t 0 ] && ( : </dev/tty ) 2>/dev/null; }; }
 _ui_read() { # read options... (one line from the terminal or the answer file)
     if [ -n "${UI_FD:-}" ]; then
         local _p="" ; [ "${1:-}" = -p ] && { _p="$2"; shift 2; printf '%s' "${_p}" >&2; }
@@ -79,8 +81,9 @@ ui_yesno() { # title text [default y|n]
     local def="${3:-y}"
     if [ "${MK_UI}" = "plain" ]; then
         _plain_header "$1" "$2"
-        if [ -z "${UI_FD:-}" ]; then mk_confirm "Continue?" "${def}"; return; fi
-        local a; _ui_read -p "  Continue? [y/n] " a || a=""
+        _ui_tty || { mk_confirm "Continue?" "${def}"; return; }
+        # a lost answer stream is "no", never the default
+        local a; _ui_read -p "  Continue? [y/n] " a || return 1
         [[ "${a:-${def}}" =~ ^[Yy] ]]
         return
     fi
