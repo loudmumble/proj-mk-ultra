@@ -1135,6 +1135,14 @@ eq "a stop of the same run" "$(rt rt_same)" "0:kerf unload kerf delete "
 eq "a fetch counts for its own run only" "$(rt rt_notes | tr '\n' ' ')" "yes no "
 eq "a running child is asked for its audit every time" "$(rt rt_proven | tr '\n' ' ')" "0 1:2 "
 eq "the proof of a successor is not the proof of this launch" "$(rt rt_swapped)" "3"
+rt_withdraw() { : > "${MK_RUN}/relay.env"; mk_config_set_many() { ls "${MK_RUN}" | grep -c relay.env; }; ( mk_endpoint_withdraw MODEL_ENDPOINT "" ); }
+rt_exists() { mk_instance_create agent 1 1G >/dev/null; echo "$?:$(cat "${MK_RUN}/calls" 2>/dev/null)"; }
+rt_off() { mk_instance_status() { echo active; }; mk_child_status() { printf 'OFF no sandbox\n  note  the work folder is in memory: x\n'; }; CHILD_SANDBOX=off; mk_child_wait_audit agent >/dev/null; echo "$?:$(mk_run_has volatile agent && echo noted)"; }
+rt_lock() { local fd; exec {fd}> "${MK_RUN}/children.lock"; flock "${fd}"; MK_CHILDREN_LOCK_WAIT=1 mk_instance_stop agent >/dev/null; echo "$?:$(cat "${MK_RUN}/calls" 2>/dev/null)"; exec {fd}>&-; mk_children_lock; mk_children_locked true; flock -n "${MK_RUN}/children.lock" true || echo held; mk_children_unlock; flock -n "${MK_RUN}/children.lock" true && echo free; }
+eq "a withdrawn model has no relay before its setting goes" "$(rt rt_withdraw)" "0"
+eq "a launch does not take over an instance that is there" "$(rt rt_exists)" "1:"
+eq "work in memory is noted for a child without a sandbox too" "$(rt rt_off)" "0:noted"
+eq "starting and stopping children takes turns" "$(rt rt_lock | tr '\n' ' ')" "1: held free "
 eq "a relay that does not stop is reported and kept on file" "$(rt rt_relay)" "1:1"
 eq "memory check counts the files brought along" "$(CHILD_RAMROOT_MIB=100 MK_LAUNCH_FILES_MIB=100 mk_ramroot_need_mib)" "1012"
 # the child's side, installed into a fake child root

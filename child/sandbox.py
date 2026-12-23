@@ -22,6 +22,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 
 LIB = "/usr/local/lib/mkultra"
@@ -32,6 +33,7 @@ HOME = f"{RUN}/home"
 MODEL_DIR = f"{RUN}/model"
 AUDIT_FILE = f"{RUN}/audit"
 LOCK_FILE = f"{RUN}/sandbox.lock"
+PROBE_SECONDS = 90
 PACKED_FILES = "/srv/mkultra-files"     # what 'mkultra launch --files' brought
 CONFIG = "/etc/mkultra-child.json"
 DISK_WORKSPACE = "/data/workspace"
@@ -350,6 +352,17 @@ def notes():
     return []
 
 
+def end_probe(proc, results):
+    """An audit that the agent could hold up would never report anything."""
+    results.append(("the audit ends in time", f"not after {PROBE_SECONDS} s"))
+    for pid in list(sandboxed(proc.pid)):
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+    proc.kill()
+
+
 def run_probe():
     """probe.py in a sandbox like the agent's; its view and ours of it."""
     uid, _ = agent_ids()
@@ -357,6 +370,9 @@ def run_probe():
                  stderr=subprocess.STDOUT)
     out, results = [], []
     seen = False
+    late = threading.Timer(PROBE_SECONDS, end_probe, (proc, results))
+    late.daemon = True
+    late.start()
     for raw in proc.stdout:
         line = raw.decode("utf-8", "replace").strip()
         if line == "PROBE-WAITING":             # now look at it from outside
@@ -378,6 +394,7 @@ def run_probe():
         else:
             out.append(line)
     proc.wait()
+    late.cancel()
     if not seen or "PROBE-DONE" not in out:
         results.append(("the sandbox starts", " | ".join(out[-5:]) or "no output"))
     return results
@@ -390,7 +407,7 @@ def audit(quiet=False):
 
 def audit_now(quiet):
     if config().get("sandbox") == "off":
-        save("OFF the agent has sudo and no sandbox (CHILD_AGENT_SUDO=true)\n")
+        save("\n".join(["OFF the agent has sudo and no sandbox (CHILD_AGENT_SUDO=true)", *notes()]) + "\n")
         return True
     results = []
     try:

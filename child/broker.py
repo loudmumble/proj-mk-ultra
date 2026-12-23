@@ -103,33 +103,76 @@ def results(conn):
     with tarfile.open(fileobj=out, mode="w|", format=tarfile.PAX_FORMAT) as tar:
         top = os.open(OUT_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            add_folder(tar, top, "", 0, missed)
+            read = {}
+            add_folder(tar, top, "", 0, missed, read)
+            compare(read, stamps(top, "", 0, {}), missed)
         finally:
             os.close(top)
     out.finish(missed)
 
 
-def add_folder(tar, folder, prefix, depth, missed):
+def add_folder(tar, folder, prefix, depth, missed, read):
     """Everything in the open folder FOLDER. The agent can change its files
     meanwhile, so nothing is looked up by its path a second time: a folder
-    swapped for a link must not lead out of OUT_DIR. What could not be read,
-    or changed while it was, goes to MISSED and the rest goes on."""
-    before = os.fstat(folder).st_mtime_ns
+    swapped for a link must not lead out of OUT_DIR. What could not be read
+    goes to MISSED and the rest goes on; READ gets the stamp each result had
+    before it was read."""
     for entry in sorted(os.listdir(folder)):
         name = prefix + entry
         try:
-            add(tar, folder, entry, name, depth, missed)
+            add(tar, folder, entry, name, depth, missed, read)
         except OSError as err:
             missed.append(f"{name}: {err.strerror}")
-    if os.fstat(folder).st_mtime_ns != before:
-        missed.append(f"{prefix or './'}: entries were added or removed while it was read")
 
 
-def add(tar, folder, entry, name, depth, missed):
+def stamp(seen):
+    # ctime: the agent can set mtime back, but not this one
+    return stat.S_IFMT(seen.st_mode), seen.st_ino, seen.st_size, seen.st_mtime_ns, seen.st_ctime_ns
+
+
+def stamps(folder, prefix, depth, found):
+    """The stamps of all results as they are now, for a comparison with READ.
+    A folder has none: what matters is in it."""
+    for entry in os.listdir(folder):
+        name = prefix + entry
+        try:
+            seen = os.stat(entry, dir_fd=folder, follow_symlinks=False)
+            if stat.S_ISDIR(seen.st_mode):
+                found[name] = None
+                if depth < MAX_DEPTH:
+                    fd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+                    try:
+                        stamps(fd, name + "/", depth + 1, found)
+                    finally:
+                        os.close(fd)
+            elif stat.S_ISREG(seen.st_mode) or stat.S_ISLNK(seen.st_mode):
+                found[name] = stamp(seen)
+        except OSError:
+            pass                                # gone, or reported when it was read
+    return found
+
+
+def compare(read, now, missed):
+    """The archive holds the results of one moment only if none of them has
+    changed between its own turn and the end."""
+    known = {line.rpartition(": ")[0] for line in missed}
+    for name in sorted(read.keys() | now.keys()):
+        if name in known:
+            continue
+        if name not in now:
+            missed.append(f"{name}: was removed while the results were read")
+        elif name not in read:
+            missed.append(f"{name}: was added while the results were read")
+        elif read[name] != now[name]:
+            missed.append(f"{name}: changed while the results were read")
+
+
+def add(tar, folder, entry, name, depth, missed, read):
     info = tarfile.TarInfo(name)
     seen = os.stat(entry, dir_fd=folder, follow_symlinks=False)
     info.mode, info.mtime = stat.S_IMODE(seen.st_mode), int(seen.st_mtime)
     if stat.S_ISLNK(seen.st_mode):
+        read[name] = stamp(seen)
         info.type, info.linkname = tarfile.SYMTYPE, os.readlink(entry, dir_fd=folder)
         tar.addfile(info)
     elif stat.S_ISDIR(seen.st_mode):
@@ -138,9 +181,10 @@ def add(tar, folder, entry, name, depth, missed):
             return
         fd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
         try:
+            read[name] = None
             info.type = tarfile.DIRTYPE
             tar.addfile(info)
-            add_folder(tar, fd, name + "/", depth + 1, missed)
+            add_folder(tar, fd, name + "/", depth + 1, missed, read)
         finally:
             os.close(fd)
     elif stat.S_ISREG(seen.st_mode):
@@ -150,11 +194,11 @@ def add(tar, folder, entry, name, depth, missed):
             if not stat.S_ISREG(before.st_mode):
                 missed.append(f"{name}: changed while it was read")
                 return
+            read[name] = stamp(before)
             info.size = before.st_size
             src = Exactly(file, info.size)
             tar.addfile(info, src)
-            after = os.fstat(fd)
-            if src.short or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            if src.short:
                 missed.append(f"{name}: changed while it was read")
     # anything else (pipes, sockets, devices) is not a result
 

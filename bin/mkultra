@@ -172,6 +172,21 @@ boot_pick_run() {
     echo "${words}"
 }
 
+# After a failed autolaunch: what it started goes. Other instances, started
+# before or meanwhile, and the pool they run in are not its to stop.
+_autolaunch_undo() { # NAME MARK
+    local n
+    mk_mount_sysfs
+    if [ "$(mk_run_mark "$1")" = "$2" ]; then MK_STOP_ONLY="$1|$2" mk_instance_stop "$1" >/dev/null 2>&1 || true; fi
+    n="$(mk_instances | tr '\n' ' ')"
+    if [ -z "${n// /}" ]; then
+        mk_stop_all release >/dev/null 2>&1 || true
+    else
+        [ "$(cat "${MK_RUN}/active-instance" 2>/dev/null)" = "$1" ] && ! mk_instance_exists "$1" && rm -f "${MK_RUN}/active-instance"
+        mk_warn "other instances are there (${n% }) - they and the pool were left as they are"
+    fi
+}
+
 cmd_autolaunch() {
     mk_require_root; need_conf; mk_tree_trusted || return 1; mk_load_config
     local profile fails_file="${MK_STATE}/autolaunch.failures" fails=0 max="${AUTOLAUNCH_MAX_FAILURES}" tmo="${AUTOLAUNCH_TIMEOUT}" cl l what=""
@@ -223,7 +238,7 @@ cmd_autolaunch() {
     # Run again while the child from an earlier run is up (service restart):
     # leave it alone. It keeps the resources it was started with, so say
     # plainly that this boot's choice was not applied.
-    local name=mkultra-smoke n
+    local name=mkultra-smoke
     [ "${profile}" = agent ] && name="${INSTANCE_NAME:-agent}"
     if mountpoint -q "${MK_SYSFS}" 2>/dev/null; then
         if mk_instance_exists "${name}" && [ "$(mk_instance_status "${name}")" = active ]; then
@@ -254,17 +269,7 @@ cmd_autolaunch() {
     fi
     echo $(( fails + 1 )) > "${fails_file}"
     echo "FAILED at $(date '+%F %T') - see journalctl -u mkultra-launch" > "${MK_RUN}/autolaunch.status"
-    # clean up what this attempt started; other instances, started before or
-    # meanwhile, and the pool they run in are not ours to stop
-    mk_mount_sysfs
-    if [ "$(mk_run_mark "${name}")" = "${mark}" ]; then MK_STOP_ONLY="${name}|${mark}" mk_instance_stop "${name}" >/dev/null 2>&1 || true; fi
-    n="$(mk_instances | tr '\n' ' ')"
-    if [ -z "${n// /}" ]; then
-        mk_stop_all release >/dev/null 2>&1 || true
-    else
-        [ "$(cat "${MK_RUN}/active-instance" 2>/dev/null)" = "${name}" ] && ! mk_instance_exists "${name}" && rm -f "${MK_RUN}/active-instance"
-        mk_warn "other instances are there (${n% }) - they and the pool were left as they are"
-    fi
+    mk_children_locked _autolaunch_undo "${name}" "${mark}"
     mk_boot_oneshot_host
     notify "isolated agent failed to start (attempt $(( fails + 1 ))/${max}). Host is up; devices returned. Details: sudo mkultra status; journalctl -u mkultra-launch"
     return 1
@@ -590,10 +595,12 @@ cmd_fetch() {
     id="$(mk_instance_id "${name}")"; [[ "${id}" =~ ^[0-9]+$ ]] || mk_die "cannot tell the number of ${name}"
     [[ "${FETCH_MAX_MB}" =~ ^[1-9][0-9]{0,6}$ ]] || mk_die "FETCH_MAX_MB must be a number of MiB"
     [ ! -e "${dest}" ] && [ ! -L "${dest}" ] || mk_die "${dest} exists already - name a new folder"
-    rm -f "${MK_RUN}/fetched-${name}"           # counts again when this copy is complete
+    # counts again when this copy is complete, and not if a later one was begun
+    local attempt="$$-${RANDOM}"
+    mk_run_note fetching "${name}" "${attempt}" && rm -f "${MK_RUN}/fetched-${name}" || mk_die "cannot write to ${MK_RUN}"
     mk_py "${MK_ROOT}/lib/child-link.py" fetch "${id}" "${dest}" "${FETCH_MAX_MB}" || rc=$?
     if [ "${rc}" = 0 ]; then
-        mk_run_note fetched "${name}" "${run}"
+        [ "$(cat "${MK_RUN}/fetching-${name}" 2>/dev/null)" != "${attempt}" ] || mk_run_note fetched "${name}" "${run}"
         mk_ok "results of ${name} are in ${dest}. They were made by the agent: look at them before you run or open anything"
     elif [ "${rc}" = 4 ]; then mk_die "${dest} does not hold everything (see above). Let the agent finish, then fetch again into another folder"
     else mk_die "the results could not be fetched"; fi

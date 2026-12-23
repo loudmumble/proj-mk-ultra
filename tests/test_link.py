@@ -217,8 +217,11 @@ class ResultsOut(unittest.TestCase):
         self.addCleanup(setattr, broker, "add", real)
         with tarfile.open(fileobj=data, mode="w|", format=tarfile.PAX_FORMAT) as tar:
             top = os.open(self.dest, os.O_RDONLY)
-            broker.add_folder(tar, top, "", 0, missed)
+            read = {}
+            broker.add_folder(tar, top, "", 0, missed, read)
+            broker.compare(read, broker.stamps(top, "", 0, {}), missed)
             os.close(top)
+        broker.add = real
         data.seek(0)
         with tarfile.open(fileobj=data) as tar:
             return {m.name: tar.extractfile(m).read() if m.isreg() else None for m in tar}, missed
@@ -244,7 +247,7 @@ class ResultsOut(unittest.TestCase):
                 out.write(b"x" * 10)
         got, missed = self.collect(lambda entry: os.unlink(f"{self.dest}/b") if entry == "b" else None)
         self.assertEqual(sorted(got), ["a", "c"])
-        self.assertEqual(len(missed), 2)        # the file, and that its folder changed
+        self.assertEqual(len(missed), 1)
         self.assertTrue(missed[0].startswith("b: "))
 
         def late(entry):
@@ -254,7 +257,19 @@ class ResultsOut(unittest.TestCase):
 
         got, missed = self.collect(late)
         self.assertNotIn("late", got)
-        self.assertIn("added or removed", missed[0])
+        self.assertEqual(missed, ["late: was added while the results were read"])
+        os.unlink(f"{self.dest}/late")
+
+        def behind(entry):                      # "a" is in the archive already
+            if entry == "c":
+                seen = os.stat(f"{self.dest}/a")
+                with open(f"{self.dest}/a", "r+b") as out:
+                    out.write(b"y" * 10)
+                os.utime(f"{self.dest}/a", ns=(seen.st_atime_ns, seen.st_mtime_ns))
+
+        got, missed = self.collect(behind)
+        self.assertEqual((got["a"], missed), (b"x" * 10, ["a: changed while the results were read"]))
+        self.assertEqual(self.collect(lambda entry: None)[1], [])
         real = broker.Exactly.read
 
         def read(this, count):                  # the agent cuts the file now

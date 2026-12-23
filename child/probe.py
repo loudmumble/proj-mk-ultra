@@ -65,9 +65,15 @@ def write_file(path):
 def scratch(folder):
     # a name of its own: two audits can run at the same time
     fd, path = tempfile.mkstemp(prefix=".mkultra-probe-", dir=folder)
-    os.close(fd)
-    write_file(path)
-    os.unlink(path)
+    # not opened by its name again: the agent may have put a pipe there
+    try:
+        os.write(fd, b"probe")
+    finally:
+        os.close(fd)
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass                                    # the agent was faster
 
 
 def dial_out():
