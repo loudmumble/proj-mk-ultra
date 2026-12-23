@@ -1107,7 +1107,7 @@ printf '#!/bin/sh\n' > "${W}/ssbin/ss"
 ( PATH="${W}/ssbin:${PATH}"; mk_vsock_listeners_ok ) >/dev/null 2>&1 && ok "launch goes on without a vsock listener" || bad "vsock listener check"
 printf '#!/bin/sh\necho broken >&2; exit 1\n' > "${W}/ssbin/ss"
 ( PATH="${W}/ssbin:${PATH}"; mk_vsock_listeners_ok ) >/dev/null 2>&1 && bad "launch refused when ss fails" || ok "launch refused when ss fails"
-wa() { ( mk_instance_status() { echo active; }; mk_child_status() { printf '%s\n' "${ANSWER}"; }; CHILD_SANDBOX="$1"; CHILD_AUDIT_WAIT=1; ANSWER="$2"; mk_child_wait_audit agent ) > "${W}/wa.out" 2>&1; echo $?; }
+wa() { ( mk_instance_status() { echo active; }; mk_instance_exists() { :; }; mk_child_status() { printf '%s\n' "${ANSWER}"; }; CHILD_SANDBOX="$1"; CHILD_AUDIT_WAIT=1; ANSWER="$2"; mk_child_wait_audit agent ) > "${W}/wa.out" 2>&1; echo $?; }
 eq "audit PASS is proof" "$(wa on 'PASS 3 of 3')" 0
 eq "audit FAIL is refused" "$(wa on 'FAIL 2 of 3')" 1
 eq "no sandbox where one is expected is refused" "$(wa on 'OFF x')" 1
@@ -1129,6 +1129,7 @@ rt_same() { MK_STOP_ONLY="agent|A" mk_instance_stop agent >/dev/null; echo "$?:$
 rt_notes() { mk_run_note fetched agent A; mk_run_has fetched agent && echo yes; mk_run_note run agent B; mk_run_has fetched agent || echo no; }
 rt_proven() { mk_child_wait_audit() { echo asked >> "${MK_RUN}/asked"; return "${answer}"; }; answer=0; mk_child_proven agent; echo "$?"; answer=1; mk_child_proven agent; echo "$?:$(grep -c . "${MK_RUN}/asked")"; }
 rt_swapped() { mk_instance_status() { echo active; }; mk_child_status() { mk_run_note run agent B; echo "PASS 1 of 1"; }; CHILD_AUDIT_WAIT=2; mk_child_wait_audit agent A >/dev/null; echo "$?"; }
+rt_stopped() { mk_instance_status() { echo absent; }; gone="$1"; CHILD_AUDIT_WAIT=2; mk_child_wait_audit agent A >/dev/null; echo "$?"; }
 rt_relay() { : > "${MK_RUN}/relay.env"; systemctl() { [ "$1" = is-active ]; }; mk_relay_stop; echo "$?:$(ls "${MK_RUN}" | grep -c relay.env)"; }
 eq "a stop decided for one run spares its successor" "$(rt rt_replaced)" "1:"
 eq "a stop of the same run" "$(rt rt_same)" "0:kerf unload kerf delete "
@@ -1143,6 +1144,7 @@ eq "a withdrawn model has no relay before its setting goes" "$(rt rt_withdraw)" 
 eq "a launch does not take over an instance that is there" "$(rt rt_exists)" "1:"
 eq "work in memory is noted for a child without a sandbox too" "$(rt rt_off)" "0:noted"
 eq "starting and stopping children takes turns" "$(rt rt_lock | tr '\n' ' ')" "1: held free "
+eq "a launch can tell a stop from a missing audit result" "$(rt rt_stopped 1)$(rt rt_stopped "")" "32"
 eq "a relay that does not stop is reported and kept on file" "$(rt rt_relay)" "1:1"
 eq "memory check counts the files brought along" "$(CHILD_RAMROOT_MIB=100 MK_LAUNCH_FILES_MIB=100 mk_ramroot_need_mib)" "1012"
 # the child's side, installed into a fake child root

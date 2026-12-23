@@ -1007,7 +1007,7 @@ mk_child_status() { # NAME - the child's last audit result, as text it chose
 }
 
 # After a start: 0 the sandbox is proven (or was never wanted), 1 it failed,
-# 2 no answer in time, 3 it was replaced by another child of that name
+# 2 no answer in time, 3 another command stopped it, or put another child in its place
 mk_child_wait_audit() { # NAME [MARK of the run that is meant]
     local name="$1" end text="" mark="${2:-}"
     [ -n "${mark}" ] || mark="$(mk_run_mark "${name}")"
@@ -1030,7 +1030,8 @@ mk_child_wait_audit() { # NAME [MARK of the run that is meant]
         esac
         sleep 2
     done
-    [ "$(mk_run_mark "${name}")" = "${mark}" ] || return 3
+    # locked: another command may be in the middle of stopping it
+    mk_children_locked mk_instance_exists "${name}" && [ "$(mk_run_mark "${name}")" = "${mark}" ] || return 3
     return 2
 }
 
@@ -1442,7 +1443,7 @@ _mk_launch_start() {
     if [ "${profile}" = agent ] && [ -n "${CHILD_SANDBOX:-}" ] && [ "${MK_DRY_RUN:-0}" != 1 ]; then
         local proven=0; mk_child_wait_audit "${name}" "${mark}" || proven=$?
         if [ "${proven}" = 3 ]; then
-            mk_err "${name} was stopped and started again by another command while this launch was waiting - that child is left alone"
+            mk_err "${name} was stopped by another command while this launch was waiting for its audit"
             return 1
         elif [ "${proven}" != 0 ]; then
             [ "${proven}" = 1 ] || mk_err "the child has not reported a sandbox audit within ${CHILD_AUDIT_WAIT:-120}s (more time: CHILD_AUDIT_WAIT in ${MK_CONF}). Look: sudo mkultra console --log ${name}"
