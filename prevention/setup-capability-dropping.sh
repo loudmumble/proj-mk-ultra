@@ -6,7 +6,11 @@
 # wrote an nspawn profile on the HOST that nothing used, and its syscall
 # "deny" line lacked '~', so it ALLOWED kexec/mount/reboot.
 #
-# What this does now (NSPAWN_IN_CHILD=true): writes
+# Superseded: a child is now built with a sandbox that the agent cannot
+# avoid and that is audited (child/sandbox.py). This stays for children
+# built before that.
+#
+# What this does (NSPAWN_IN_CHILD=true): writes
 # /etc/systemd/nspawn/agent-sandbox.nspawn into the CHILD root, so agent
 # workloads inside the child can run as an extra, unprivileged layer:
 #     systemd-nspawn --settings=trusted -M agent-sandbox -D /var/lib/machines/agent-sandbox

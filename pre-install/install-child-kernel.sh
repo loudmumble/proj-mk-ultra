@@ -7,6 +7,8 @@
 #   - the HOST-BUILT multikernel kernel's modules (the child boots that same
 #     kernel image via kerf load; no distro kernel is installed)
 #   - fstab, hostname, root + 'agent' user, console login on mktty0
+#   - the agent's sandbox (child/: sandbox, its audit, the link to the host);
+#     logging in as 'agent' leads into it
 #   - no network services; an nftables drop-all ruleset that the CHILD
 #     kernel loads at its own boot
 #
@@ -196,7 +198,7 @@ case "${DISTRO}" in
         mk_have pacstrap || mk_die "pacstrap missing (pacman -S arch-install-scripts)"
         # -G: the host's pacman keyring (it holds a private signing key) stays on the host
         # shellcheck disable=SC2046
-        mk_run pacstrap -c -G "${R}" base kmod nftables sudo nano dosfstools pciutils $(fs_pkgs arch) $([ "${NV}" = true ] && echo nvidia-utils)
+        mk_run pacstrap -c -G "${R}" base kmod nftables sudo nano dosfstools pciutils python $(fs_pkgs arch) $([ "${NV}" = true ] && echo nvidia-utils)
         ;;
     debian)
         mk_have debootstrap || mk_die "debootstrap missing (apt install debootstrap)"
@@ -218,7 +220,7 @@ case "${DISTRO}" in
         elif [ "${CHILD_ALLOW_UNVERIFIED:-false}" = true ]; then kropt=(--no-check-gpg); mk_warn "installing the child WITHOUT signature verification (CHILD_ALLOW_UNVERIFIED=true)"
         else mk_die "archive keyring ${kr} not found - install it (kali-archive-keyring / debian-archive-keyring / ubuntu-keyring) so the child's packages can be verified"; fi
         mk_info "debootstrap ${suite} from ${mirror}"
-        inc="systemd-sysv,udev,kmod,nftables,sudo,nano,dosfstools,pciutils,$(fs_pkgs debian | tr -s ' ' ',')"; inc="$(sed 's/,,*/,/g;s/,$//' <<< "${inc}")"
+        inc="systemd-sysv,systemd-container,udev,kmod,nftables,sudo,nano,dosfstools,pciutils,python3,$(fs_pkgs debian | tr -s ' ' ',')"; inc="$(sed 's/,,*/,/g;s/,$//' <<< "${inc}")"
         mk_run debootstrap "${kropt[@]}" --include="${inc}" "${suite}" "${R}" "${mirror}"
         ;;
     fedora)
@@ -226,7 +228,7 @@ case "${DISTRO}" in
         rel="$( . /etc/os-release; echo "${VERSION_ID}")"
         # shellcheck disable=SC2046
         mk_run dnf -y --installroot="${R}" --releasever="${rel}" --setopt=install_weak_deps=False \
-            install @core systemd kmod nftables sudo nano dosfstools pciutils $(fs_pkgs fedora)
+            install @core systemd systemd-container kmod nftables sudo nano dosfstools pciutils python3 $(fs_pkgs fedora)
         ;;
 esac
 [ -d "${R}/etc" ] && [ -e "${R}/usr/bin" ] || mk_die "the base system did not install (no /etc or /usr/bin in the child root) - see the package manager's output above"
@@ -379,13 +381,14 @@ pw=""
 if [ -n "${PWFILE}" ]; then pw="$(cat "${PWFILE}")"; shred -u "${PWFILE}" 2>/dev/null || rm -f "${PWFILE}"
 elif [ "${NOPW}" = 0 ] && mk_is_tty; then
     while :; do
-        read -r -s -p "  child password (root and 'agent'): " pw; echo
+        read -r -s -p "  child password for 'agent': " pw; echo
         read -r -s -p "  again: " pw2; echo
         [ -n "${pw}" ] && [ "${pw}" = "${pw2}" ] && break
         mk_warn "empty or mismatched - try again"
     done
 fi
-# 'agent' is an ordinary user: no sudo, no wheel. Root inside the child can
+# 'agent' is an ordinary user: no wheel, and sudo only for the command that
+# puts it into its sandbox (mk_child_install_sandbox). Root inside the child can
 # attack the child KERNEL, which is the isolation boundary, so the agent
 # should not get there by default (CHILD_AGENT_SUDO=true changes that).
 if ! grep -q '^agent:' "${R}/etc/passwd"; then
@@ -393,18 +396,23 @@ if ! grep -q '^agent:' "${R}/etc/passwd"; then
     useradd -R "${R}" -m -s "${sh_agent}" agent || mk_die "could not create the user 'agent' in the child"
 fi
 if [ -n "${pw}" ]; then
-    printf '%s' "${pw}" | mk_child_set_password "${R}" || mk_die "could not set the child passwords"
-    mk_ok "passwords set for root and agent"
+    printf '%s' "${pw}" | mk_child_set_password "${R}" || mk_die "could not set the child password"
+    mk_ok "password set for agent; root is locked in the child"
 else
     mk_child_lock_passwords "${R}" || mk_die "could not lock the child accounts"
     if [ "${RAM}" = 1 ]; then mk_warn "no password given - console login is disabled in this image (rebuild it with a password to log in)"
     else mk_warn "no password given - console login disabled; set one later: sudo mkultra child-passwd"; fi
 fi
 unset pw pw2
+mk_step "Agent sandbox"
+mk_child_install_sandbox "${R}" "$([ "${RAM}" = 1 ] && echo ram || echo disk)" || mk_die "could not install the agent's sandbox in the child"
 if [ "${CHILD_AGENT_SUDO}" = true ]; then
     mkdir -p "${R}/etc/sudoers.d"; echo 'agent ALL=(ALL:ALL) ALL' > "${R}/etc/sudoers.d/10-agent"; chmod 0440 "${R}/etc/sudoers.d/10-agent"
-    mk_warn "agent has sudo inside the child (CHILD_AGENT_SUDO=true)"
+    mk_warn "agent has sudo inside the child and runs WITHOUT the sandbox (CHILD_AGENT_SUDO=true)"
 fi
+
+# saved with the finished child below: until then the config describes the old one
+sandbox="$([ "${CHILD_AGENT_SUDO}" = true ] && echo off || echo on)"
 
 mk_step "Data layout"
 # Only on a fresh data partition. A used one belongs to a child that has
@@ -444,12 +452,16 @@ if [ "${RAM}" = 1 ]; then
     size_mib=$(du -sm "${R}" | cut -f1)
     out="$(mk_ramroot_path "${KVER}")"; mkdir -p "$(dirname "${out}")"
     mk_info "unpacked size ${size_mib} MiB - compressing (a minute or two)"
-    ( umask 077; MK_GZIP_LEVEL=3 mk_pack_initrd "${R}" "${out}.tmp" ) && mv -f "${out}.tmp" "${out}" || { rm -f "${out}.tmp"; mk_die "packing the image failed"; }
+    ( umask 077; MK_GZIP_LEVEL=3 mk_pack_initrd "${R}" "${out}.tmp" ) || { rm -f "${out}.tmp"; mk_die "packing the image failed"; }
+    # the old image comes back if the settings of the new one cannot be saved
+    rm -f "${out}.old"; [ ! -f "${out}" ] || ln "${out}" "${out}.old" || mk_die "cannot keep the previous image"
+    mv -f "${out}.tmp" "${out}" || { rm -f "${out}.tmp" "${out}.old"; mk_die "cannot replace the image"; }
     chmod 0600 "${out}"       # it contains the child's password hashes
-    mk_config_set CHILD_RAMROOT_MIB "${size_mib}"
-    mk_config_set CHILD_NVIDIA_BUILT "${NV_BUILT}"
-    mk_config_set CHILD_DISTRO "${DISTRO}"
-    mk_config_set CHILD_ROOT_MODE ram
+    mk_config_set_many CHILD_RAMROOT_MIB "${size_mib}" CHILD_NVIDIA_BUILT "${NV_BUILT}" CHILD_DISTRO "${DISTRO}" \
+        CHILD_SANDBOX "${sandbox}" CHILD_ROOT_MODE ram || {
+        if [ -f "${out}.old" ]; then mv -f "${out}.old" "${out}"; else rm -f "${out}"; fi
+        mk_die "the settings of the new image could not be saved - the previous child is unchanged"; }
+    rm -f "${out}.old"
     mk_ok "in-memory child root: ${out} ($(( $(stat -c %s "${out}") / 1048576 )) MiB packed, ${size_mib} MiB in the child's memory)"
     need=$(( size_mib * 5 / 2 + 512 ))
     [ "$(mk_size_mib "${CHILD_MEMORY:-0}" 2>/dev/null || echo 0)" -ge "${need}" ] || mk_warn "CHILD_MEMORY=${CHILD_MEMORY:-unset} is small for this image: the root may use at most half of the child's memory. Give the child at least $(( (need + 1023) / 1024 ))G (sudo mkultra config set CHILD_MEMORY ...)"
@@ -458,7 +470,6 @@ fi
 mk_step "Child initramfs (built on the host, generic)"
 mk_build_child_initrd "${KVER}"
 
-mk_config_set CHILD_DISTRO "${DISTRO}"
-mk_config_set CHILD_NVIDIA_BUILT "${NV_BUILT}"
-mk_config_set CHILD_ROOT_MODE disk
+mk_config_set_many CHILD_DISTRO "${DISTRO}" CHILD_NVIDIA_BUILT "${NV_BUILT}" CHILD_SANDBOX "${sandbox}" CHILD_ROOT_MODE disk \
+    || mk_die "the child is ready, but its settings could not be saved"
 mk_ok "child OS installed on $(mk_disks_under "${CHILD_ROOT_DEVICE}" | head -1)"

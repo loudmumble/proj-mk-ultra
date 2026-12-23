@@ -34,7 +34,7 @@ if grep -qw multikernel /proc/filesystems 2>/dev/null; then
 fi
 
 mk_step "Services"
-for u in mkultra-launch.service mkultra-pool.service mkultra-watch.service mkultra-audit.timer mkultra-audit.service mkultra-update.timer mkultra-update.service \
+for u in mkultra-launch.service mkultra-pool.service mkultra-watch.service mkultra-relay.service mkultra-audit.timer mkultra-audit.service mkultra-update.timer mkultra-update.service \
          mk-baseline.service suspicious-watch.service suspicious-updates.timer suspicious-updates.service; do
     if [ "${MK_DRY_RUN:-0}" = 1 ]; then echo "  [dry-run] systemctl disable --now ${u}"
     else systemctl disable --now "${u}" >/dev/null 2>&1 || true; fi

@@ -27,6 +27,7 @@ the multikernel kernel. Fail = `sudo mkultra report`, bring back the file.
 | Any agent entry + `mkultra.cpus=` / `mkultra.memory=` / `mkultra.devices=` typed at the boot menu | same, with those values for this boot only |
 | Host-only boot, then `sudo mkultra launch` | same steps, on demand (`--console` attaches the child console) |
 | `sudo mkultra launch --cpus LIST --memory SIZE` | same, with other resources for this launch only (`--preset NAME` takes them from a preset; flags win over it; `--check` validates and prints the plan without launching) |
+| `sudo mkultra launch --files DIR` | same, with a copy of DIR for the agent (in-memory child; `mkultra fetch NEWDIR` takes the results back) |
 | Host-only boot, then `sudo mkultra tui` | a menu: the same launch, or one with CPUs / memory / devices picked for this run, or a preset |
 
 Per-launch resources are checked before anything is touched: CPU 0 stays with

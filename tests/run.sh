@@ -215,14 +215,14 @@ eq "tui: no temp files left beside the config" "$(ls "${W}" | grep -c 'leg.conf.
 ( MK_CONF="${W}/leg.conf"; tui_config_commit 2-3 $'4G\nrm -rf /' "" ) && bad "tui: bad value refused, file unchanged" || eq "tui: bad value refused, file unchanged" "$(grep -c rm "${W}/leg.conf")" "0"
 ( "${ROOT}/bin/mkultra" tui </dev/null ) > "${W}/tui3.out" 2>&1 && bad "tui without a terminal refused" || ok "tui without a terminal refused"
 grep -q 'needs a terminal' "${W}/tui3.out" && ok "tui: explains why" || bad "tui no-terminal message" "$(cat "${W}/tui3.out")"
-"${ROOT}/bin/mkultra" help | grep -q 'mkultra tui' && ok "help lists tui" || bad "help lists tui"
+grep -q 'mkultra tui' <<< "$("${ROOT}/bin/mkultra" help)" && ok "help lists tui" || bad "help lists tui"
 echo "== boot entry command lines"
 DET_CMDLINE_BASE="root=UUID=1 rw"; DET_IOMMU_PARAM="amd_iommu=on iommu=pt"; MOVABLECORE=24G; MODULE_SIGNING_ENFORCE=false
 eq "host entry"  "$(mk_boot_cmdline_host)" "root=UUID=1 rw amd_iommu=on iommu=pt movablecore=24G"
 eq "agent entry" "$(mk_boot_cmdline_agent)" "root=UUID=1 rw amd_iommu=on iommu=pt movablecore=24G mkultra.autolaunch=agent"
 CHILD_ROOT_PARTUUID=aa-bb; CHILD_CMDLINE_EXTRA=""
 CHILD_ROOT_FS=btrfs; CHILD_ROOT_DEVICE=""; CHILD_LOCKDOWN=none
-    eq "child cmdline" "$(mk_child_cmdline)" "root=PARTUUID=aa-bb rootfstype=btrfs rw rootwait console=mktty0 rd.luks=0 luks=0 rd.lvm=0 rd.md=0"
+    eq "child cmdline" "$(mk_child_cmdline)" "root=PARTUUID=aa-bb rootfstype=btrfs rw rootwait console=mktty0 rd.luks=0 luks=0 rd.lvm=0 rd.md=0 mkultra.lockdown=off"
     CHILD_ROOT_FS=ext4
 echo "== confirmation guards"
 ( MK_CONFIRM_TOKEN=WIPE-sdb mk_confirm_typed WIPE-sdb x </dev/null ) >/dev/null 2>&1 && ok "token matches" || bad "token matches"
@@ -235,7 +235,7 @@ sed "s|^\(    : \"\${KERNEL_PINNED_COMMIT:=\)[0-9a-f]*\(}\"\)|\1deadbeef\2|" "${
 
 echo "== mkultra CLI"
 "${ROOT}/bin/mkultra" version | grep -q '^mkultra 2' && ok "version" || bad "version"
-"${ROOT}/bin/mkultra" help | grep -q 'smoke-test' && ok "help" || bad "help"
+grep -q 'smoke-test' <<< "$("${ROOT}/bin/mkultra" help)" && ok "help" || bad "help"
 "${ROOT}/bin/mkultra" bogus >/dev/null 2>&1 && bad "unknown command fails" || ok "unknown command fails"
 
 echo "== units"
@@ -337,14 +337,19 @@ eq "hand-typed base is cleaned" "$(BOOT_CMDLINE_BASE='root=UUID=9 rw movablecore
 ( mk_rm_own_dir / ) >/dev/null 2>&1 && bad "refuses rm of /" || ok "refuses rm of /"
 ( mk_rm_own_dir /etc ) >/dev/null 2>&1 && bad "refuses rm of /etc" || ok "refuses rm of /etc"
 mkdir -p "${W}/mkultra-x/sub"; ( mk_rm_own_dir "${W}/mkultra-x" ) >/dev/null 2>&1; [ ! -e "${W}/mkultra-x" ] && ok "removes its own directory" || bad "removes its own directory"
-"${ROOT}/bin/mkultra" help | grep -q 'pipefail' && bad "help prints only the help" || ok "help prints only the help"
-"${ROOT}/bin/mkultra" help | grep -q 'autolaunch --reset' && ok "help lists autolaunch --reset" || bad "help lists autolaunch --reset"
+grep -q 'pipefail' <<< "$("${ROOT}/bin/mkultra" help)" && bad "help prints only the help" || ok "help prints only the help"
+grep -q 'autolaunch --reset' <<< "$("${ROOT}/bin/mkultra" help)" && ok "help lists autolaunch --reset" || bad "help lists autolaunch --reset"
 # shadow editing without chroot, on a tree with a hostile symlink
 SR="${W}/shadowroot"; mkdir -p "${SR}/etc" "${W}/hostetc"; printf 'root::1::::::\nagent:!:1::::::\nbin:*:1::::::\n' > "${SR}/etc/shadow"; chmod 600 "${SR}/etc/shadow"
 ( mk_child_lock_passwords "${SR}" ) && eq "empty root password is locked" "$(grep -c '^root:!:' "${SR}/etc/shadow")" "1" || bad "lock passwords"
 if command -v openssl >/dev/null; then
-    printf 'secret' | ( mk_child_set_password "${SR}" ) && grep -q '^root:\$6\$' "${SR}/etc/shadow" && grep -q '^agent:\$6\$' "${SR}/etc/shadow" && grep -q '^bin:\*:' "${SR}/etc/shadow" \
-        && ok "password hash written for root and agent only" || bad "password hash" "$(cat "${SR}/etc/shadow")"
+    printf 'secret' | ( mk_child_set_password "${SR}" ) && grep -q '^root:!:' "${SR}/etc/shadow" && grep -q '^agent:\$6\$' "${SR}/etc/shadow" && grep -q '^bin:\*:' "${SR}/etc/shadow" \
+        && ok "password hash written for agent only, root stays locked" || bad "password hash" "$(cat "${SR}/etc/shadow")"
+    printf 'secret' | ( mk_child_set_password "${SR}" root ) >/dev/null 2>&1 && bad "root may not have the agent's password" || ok "root may not have the agent's password"
+    eq "root is still locked after that" "$(grep -c '^root:!:' "${SR}/etc/shadow")" "1"
+    printf 'other' | ( mk_child_set_password "${SR}" root ) && grep -q '^root:\$6\$' "${SR}/etc/shadow" && ok "root gets a password of its own" || bad "root password" "$(cat "${SR}/etc/shadow")"
+    printf 'third' | ( mk_child_set_password "${SR}" ) && eq "setting the agent's password locks root again" "$(grep -c '^root:!:' "${SR}/etc/shadow")" "1"
+    printf '' | ( mk_child_set_password "${SR}" ) >/dev/null 2>&1 && bad "an empty password is refused" || ok "an empty password is refused"
 fi
 printf 'root:x:1::::::\n' > "${W}/hostetc/shadow"; rm -f "${SR}/etc/shadow"; ln -s "${W}/hostetc/shadow" "${SR}/etc/shadow"
 ( mk_child_lock_passwords "${SR}" ) >/dev/null 2>&1; eq "shadow symlink to a host file is not followed" "$(cat "${W}/hostetc/shadow")" "root:x:1::::::"
@@ -393,7 +398,7 @@ MC="${W}/mc"; mkdir -p "${MC}"; echo a > "${MC}/s"; chmod 4755 "${MC}/s"; echo b
 
 echo "== launch/stop flow with fake kerf (root + tmpfs only)"
 if [ "$(id -u)" = 0 ] && mkdir -p "${W}/mkfs" && mount -t tmpfs none "${W}/mkfs" 2>/dev/null; then
-    mkdir -p "${W}/bin"; cp "${T}/fake-kerf" "${W}/bin/kerf"; export PATH="${W}/bin:${PATH}"
+    mkdir -p "${W}/bin"; cp "${T}/fake-kerf" "${W}/bin/kerf"; printf '#!/bin/sh\n' > "${W}/bin/ss"; chmod 755 "${W}/bin/ss"; export PATH="${W}/bin:${PATH}"
     export MK_SYSFS="${W}/mkfs" FAKE_KERF_LOG="${W}/kerf.calls"
     mkdir -p "${MK_SYSFS}/instances"; : > "${W}/k"; : > "${W}/i"
     mk_config_defaults; CHILD_CPUS="4-7"; CHILD_MEMORY="8G"; CHILD_DEVICES=""; CHILD_ROOT_MODE=disk; CHILD_ROOT_PARTUUID=aa-bb
@@ -405,6 +410,7 @@ if [ "$(id -u)" = 0 ] && mkdir -p "${W}/mkfs" && mount -t tmpfs none "${W}/mkfs"
     grep -q -- "--cmdline=root=PARTUUID=aa-bb rootfstype=ext4 rw rootwait console=mktty0" "${FAKE_KERF_LOG}" && ok "load cmdline" || bad "load cmdline" "$(grep load "${FAKE_KERF_LOG}")"
     : > "${FAKE_KERF_LOG}"
     ( mk_launch agent ) > "${W}/launch2.out" 2>&1; grep -q 'already running' "${W}/launch2.out" && ok "second launch: already running" || bad "second launch" "$(cat "${W}/launch2.out")"
+    ( MK_LAUNCH_FILES=/tmp mk_launch agent ) >/dev/null 2>&1; eq "files for a running child are refused" "$?" 3
     eq "second launch runs no kerf command" "$(wc -l < "${FAKE_KERF_LOG}")" "0"
     ( mk_pool_apply 4-7 8G "" ) > "${W}/pool2.out" 2>&1; grep -q 'pool already holds' "${W}/pool2.out" && ok "pool apply idempotent" || bad "pool idempotent"
     ( mk_pool_covers 4-5 4G ) && ok "pool covers a subset" || bad "pool covers a subset"
@@ -510,7 +516,20 @@ if [ "$(id -u)" = 0 ] && mkdir -p "${W}/mkfs" && mount -t tmpfs none "${W}/mkfs"
     rm -f "${MK_STATE}/autolaunch.failures"
     FAKE_FAIL=load MK_PROC_CMDLINE="${W}/cmdline" "${ROOT}/bin/mkultra" autolaunch > "${W}/al5.out" 2>&1
     [ -d "${MK_SYSFS}/instances/other" ] && [ ! -d "${MK_SYSFS}/instances/agent" ] && ok "failed autolaunch leaves instances it did not start" || bad "failure cleanup scope" "$(ls "${MK_SYSFS}/instances"; tail -3 "${W}/al5.out")"
-    rm -rf "${MK_SYSFS}/instances/other"; rm -f "${MK_STATE}/autolaunch.failures"; "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
+    # the name is taken before this launch gets it: the mark stays the other one's
+    echo A > "${MK_RUN}/run-agent"; rm -f "${MK_STATE}/autolaunch.failures"
+    FAKE_FAIL=create MK_PROC_CMDLINE="${W}/cmdline" "${ROOT}/bin/mkultra" autolaunch > "${W}/al7.out" 2>&1
+    eq "a launch that did not get the name leaves its run mark" "$(cat "${MK_RUN}/run-agent")" "A"
+    grep -q 'instance exists' "${W}/al7.out" && ok "...and it failed at the create" || bad "create failure" "$(tail -5 "${W}/al7.out")"
+    # another agent takes the name while autolaunch still waits for its own
+    cat > "${W}/taken" <<X
+#!/bin/bash
+mkdir -p "${MK_SYSFS}/instances/agent"; echo active > "${MK_SYSFS}/instances/agent/status"; echo B > "${MK_RUN}/run-agent"; exit 1
+X
+    chmod 755 "${W}/taken"; rm -f "${MK_STATE}/autolaunch.failures"; sed "s|\"\${SELF}\" launch|\"${W}/taken\" launch|; s|^SELF=.*|&|" "${ROOT}/bin/mkultra" > "${ROOT}/bin/.mkultra-test"
+    MK_PROC_CMDLINE="${W}/cmdline" bash "${ROOT}/bin/.mkultra-test" autolaunch > "${W}/al6.out" 2>&1; rm -f "${ROOT}/bin/.mkultra-test"
+    [ -d "${MK_SYSFS}/instances/agent" ] && [ -d "${MK_SYSFS}/instances/other" ] && ok "failed autolaunch leaves a child of the same name that it did not start" || bad "autolaunch and a successor" "$(tail -5 "${W}/al6.out")"
+    rm -rf "${MK_SYSFS}/instances/agent" "${MK_SYSFS}/instances/other"; rm -f "${MK_STATE}/autolaunch.failures"; "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
     "${ROOT}/bin/mkultra" preset list > "${W}/pl.out" 2>&1; grep -q '^  small: CPUs 4-5, 4G, devices none - test' "${W}/pl.out" && ok "preset list" || bad "preset list" "$(cat "${W}/pl.out")"
     "${ROOT}/bin/mkultra" preset save wide --memory 6G --description "six gigs" > "${W}/ps.out" 2>&1
     grep -q '^CHILD_CPUS="4-7"$' "${MK_ETC}/presets.d/wide.conf" && grep -q '^CHILD_MEMORY="6G"$' "${MK_ETC}/presets.d/wide.conf" && ! grep -q CHILD_DEVICES "${MK_ETC}/presets.d/wide.conf" \
@@ -525,7 +544,7 @@ if [ "$(id -u)" = 0 ] && mkdir -p "${W}/mkfs" && mount -t tmpfs none "${W}/mkfs"
     ( CHILD_ROOT_MODE=ram; CHILD_INITRD_PATH="${W}/ram.img"; CHILD_RAMROOT_MIB=4000; CHILD_MEMORY=8G; mk_launch agent ) >/dev/null 2>&1 && bad "ram child needs enough memory" || ok "ram child needs enough memory"
     : > "${FAKE_KERF_LOG}"
     ( CHILD_ROOT_MODE=ram; CHILD_INITRD_PATH="${W}/ram.img"; CHILD_RAMROOT_MIB=600; CHILD_MEMORY=8G; CHILD_DISK=/dev/disk/by-id/none-such; CHILD_LOCKDOWN=none; mk_launch agent ) > "${W}/ram1.out" 2>&1 && ok "ram child launches (no disk needed)" || bad "ram child launch" "$(tail -4 "${W}/ram1.out")"
-    grep -q -- '--cmdline=console=mktty0 rdinit=/init rw$' "${FAKE_KERF_LOG}" && ok "ram child cmdline has no root=" || bad "ram cmdline" "$(grep load "${FAKE_KERF_LOG}")"
+    grep -q -- '--cmdline=console=mktty0 rdinit=/init rw mkultra.lockdown=off$' "${FAKE_KERF_LOG}" && ok "ram child cmdline has no root=" || bad "ram cmdline" "$(grep load "${FAKE_KERF_LOG}")"
     grep -q -- '--devices=none' "${FAKE_KERF_LOG}" && ok "ram child gets no devices" || bad "ram devices" "$(grep init "${FAKE_KERF_LOG}")"
     ( mk_stop_all release ) >/dev/null 2>&1
     "${ROOT}/bin/mkultra" profile test >/dev/null 2>&1; eq "profile test" "$(mk_config_get CHILD_LOCKDOWN)/$(mk_config_get AUTO_DESTROY_ON_DETECTION)" "none/false"
@@ -815,7 +834,7 @@ eq "default to a missing preset"     "$(pv DEFAULT_GONE)" ""
 eq "broken preset left out"          "$(pv AFTER_BROKEN)" "2"
 eq "skipped preset not the default"  "$(pv DEFAULT_BROKEN)" ""
 grep -q 'mkultra.preset' "${ROOT}/README.md" && grep -q 'mkultra.preset' "${ROOT}/docs/LAUNCH-RUNBOOK.md" && ok "boot-time choice documented" || bad "boot-time choice documented"
-"${ROOT}/bin/mkultra" help | grep -q 'preset save NAME' && ok "help lists preset save" || bad "help lists preset save"
+grep -q 'preset save NAME' <<< "$("${ROOT}/bin/mkultra" help)" && ok "help lists preset save" || bad "help lists preset save"
 
 echo "== Arch specifics =="
 (
@@ -1057,6 +1076,96 @@ eq "boot menu: a bad memory size is asked again" "$(pick choose custom "2 3" 'x;
 grep -q '__CHOICE__\|recorder' "${W}/pick.log" && bad "boot menu runs nothing itself" || ok "boot menu runs nothing itself"
 grep -q 'mkultra-pick' "${ROOT}/lib/bootloader.sh" && grep -q 'mkultra.autolaunch=pick' "${ROOT}/lib/bootloader.sh" && ok "boot entry 'choose at boot' is written" || bad "pick entry"
 grep -q '^Before=getty@tty1.service' "${ROOT}/systemd/mkultra-launch.service" && ok "launch unit runs before the tty1 login prompt" || bad "getty ordering"
+
+echo "== files, model and sandbox =="
+if command -v python3 >/dev/null; then
+    for f in lib/console-filter.py lib/child-link.py lib/model-relay.py child/mkvsock.py child/broker.py child/sandbox.py child/inside.py child/probe.py; do
+        python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "${ROOT}/${f}" 2>/dev/null && ok "python ${f}" || bad "python ${f}"
+    done
+    python3 "${T}/test_link.py" > "${W}/link.out" 2>&1 && ok "$(grep '^Ran' "${W}/link.out") (tests/test_link.py)" || bad "tests/test_link.py" "$(grep -E '^(FAIL|ERROR|AssertionError)' "${W}/link.out" | head -20)"
+    # the command checks what it stores, and stores nothing it refuses
+    E="${W}/ep"; mkdir -p "${E}"; cp "${ROOT}/etc/mkultra.conf.example" "${E}/c.conf"; chmod 644 "${E}/c.conf"
+    ep() { MKULTRA_CONF="${E}/c.conf" MK_RUN="${E}/run" "${ROOT}/bin/mkultra" endpoint "$@"; }
+    if [ "$(id -u)" = 0 ]; then
+        for u in https://api.example.com http://192.168.1.2:11434 http://0.0.0.0:80; do
+            ep set "${u}" --model m >/dev/null 2>&1 && bad "endpoint ${u} is refused" || ok "endpoint ${u} is refused"
+        done
+        ep set http://127.0.0.1:1 >/dev/null 2>&1 && bad "endpoint without a model name is refused" || ok "endpoint without a model name is refused"
+        eq "a refused endpoint is not stored" "$(grep '^MODEL_ENDPOINT=' "${E}/c.conf" | cut -d'"' -f2)" ""
+        ep set http://localhost:1 --model a:7b --model b >/dev/null 2>&1
+        eq "endpoint on this host" "$(ep show | head -1)" "http://127.0.0.1:1 on this host, models: a:7b b"
+        ep set child >/dev/null 2>&1; eq "endpoint in the child" "$(ep show | cut -d: -f1)" "child"
+        ep off >/dev/null 2>&1; eq "endpoint off" "$(ep show | cut -d: -f1)" "none"
+    fi
+fi
+eq "child words: nothing by default" "$(CHILD_LOCKDOWN=integrity MODEL_ENDPOINT="" mk_child_words)" ""
+eq "child words: model on the host"  "$(CHILD_LOCKDOWN=integrity MODEL_ENDPOINT=http://127.0.0.1:1 mk_child_words)" "mkultra.model=relay"
+eq "child words: model in the child" "$(CHILD_LOCKDOWN=integrity MODEL_ENDPOINT=child mk_child_words)" ""
+mkdir -p "${W}/ssbin"; printf '#!/bin/sh\necho "LISTEN 0 1 *:5000 *:*"\n' > "${W}/ssbin/ss"; chmod 755 "${W}/ssbin/ss"
+( PATH="${W}/ssbin:${PATH}"; mk_vsock_listeners_ok ) >/dev/null 2>&1 && bad "launch refused next to a vsock listener" || ok "launch refused next to a vsock listener"
+printf '#!/bin/sh\n' > "${W}/ssbin/ss"
+( PATH="${W}/ssbin:${PATH}"; mk_vsock_listeners_ok ) >/dev/null 2>&1 && ok "launch goes on without a vsock listener" || bad "vsock listener check"
+printf '#!/bin/sh\necho broken >&2; exit 1\n' > "${W}/ssbin/ss"
+( PATH="${W}/ssbin:${PATH}"; mk_vsock_listeners_ok ) >/dev/null 2>&1 && bad "launch refused when ss fails" || ok "launch refused when ss fails"
+wa() { ( mk_instance_status() { echo active; }; mk_instance_exists() { :; }; mk_child_status() { printf '%s\n' "${ANSWER}"; }; CHILD_SANDBOX="$1"; CHILD_AUDIT_WAIT=1; ANSWER="$2"; mk_child_wait_audit agent ) > "${W}/wa.out" 2>&1; echo $?; }
+eq "audit PASS is proof" "$(wa on 'PASS 3 of 3')" 0
+eq "audit FAIL is refused" "$(wa on 'FAIL 2 of 3')" 1
+eq "no sandbox where one is expected is refused" "$(wa on 'OFF x')" 1
+eq "no sandbox where none is wanted" "$(wa off 'OFF x')" 0
+eq "no answer is no proof" "$(wa on '')" 2
+wa on $'PASS 3 of 3\n  note  the work folder is in memory: x' >/dev/null; grep -q 'gone at a stop' "${W}/wa.out" && ok "missing data partition is reported" || bad "missing data partition"
+( MK_RUN="${W}/dry"; mkdir -p "${MK_RUN}"; : > "${MK_RUN}/relay.env"; MK_DRY_RUN=1 mk_relay_stop >/dev/null; [ -f "${MK_RUN}/relay.env" ] ) && ok "a dry run leaves the relay alone" || bad "relay in a dry run"
+rs() { ( MK_RUN="${W}/rs"; MK_CONF="${W}/rs.conf"; printf 'MODEL_ENDPOINT="%s"\nMODEL_NAMES="m"\n' "$1" > "${MK_CONF}"; chmod 644 "${MK_CONF}"; systemctl() { :; }; mk_instance_id() { echo 3; }; MODEL_ENDPOINT=http://127.0.0.1:1 MODEL_NAMES=m; mk_relay_start agent >/dev/null 2>&1; [ -f "${MK_RUN}/relay.env" ] && echo started || echo none ); }
+if [ "$(id -u)" = 0 ]; then
+    eq "relay starts with the stored endpoint" "$(rs http://127.0.0.1:1)" started; rm -rf "${W}/rs"
+    eq "an endpoint withdrawn during a launch is not offered" "$(rs '')" none
+fi
+# one run of a child is not the next one
+rt() { ( MK_RUN="${W}/rt"; rm -rf "${MK_RUN}"; mkdir -p "${MK_RUN}"; CHILD_SANDBOX=on
+    mk_instance_exists() { [ -z "${gone:-}" ]; }; mk_instance_status() { echo loaded; }; mk_kerf() { echo "kerf $1" >> "${MK_RUN}/calls"; [ "$1" != delete ] || gone=1; }; systemctl() { :; }; dmesg() { :; }
+    mk_run_note run agent A; "$@" ) 2>/dev/null; }
+rt_replaced() { MK_STOP_ONLY="agent|A"; mk_run_note run agent B; mk_instance_stop agent >/dev/null; echo "$?:$(cat "${MK_RUN}/calls" 2>/dev/null)"; }
+rt_same() { MK_STOP_ONLY="agent|A" mk_instance_stop agent >/dev/null; echo "$?:$(tr '\n' ' ' < "${MK_RUN}/calls")"; }
+rt_notes() { mk_run_note fetched agent A; mk_run_has fetched agent && echo yes; mk_run_note run agent B; mk_run_has fetched agent || echo no; }
+rt_proven() { mk_child_wait_audit() { echo asked >> "${MK_RUN}/asked"; return "${answer}"; }; answer=0; mk_child_proven agent; echo "$?"; answer=1; mk_child_proven agent; echo "$?:$(grep -c . "${MK_RUN}/asked")"; }
+rt_swapped() { mk_instance_status() { echo active; }; mk_child_status() { mk_run_note run agent B; echo "PASS 1 of 1"; }; CHILD_AUDIT_WAIT=2; mk_child_wait_audit agent A >/dev/null; echo "$?"; }
+rt_stopped() { mk_instance_status() { echo absent; }; gone="$1"; CHILD_AUDIT_WAIT=2; mk_child_wait_audit agent A >/dev/null; echo "$?"; }
+rt_relay() { : > "${MK_RUN}/relay.env"; systemctl() { [ "$1" = is-active ]; }; mk_relay_stop; echo "$?:$(ls "${MK_RUN}" | grep -c relay.env)"; }
+eq "a stop decided for one run spares its successor" "$(rt rt_replaced)" "1:"
+eq "a stop of the same run" "$(rt rt_same)" "0:kerf unload kerf delete "
+eq "a fetch counts for its own run only" "$(rt rt_notes | tr '\n' ' ')" "yes no "
+eq "a running child is asked for its audit every time" "$(rt rt_proven | tr '\n' ' ')" "0 1:2 "
+eq "the proof of a successor is not the proof of this launch" "$(rt rt_swapped)" "3"
+rt_undo() { mk_instance_stop() { return "${stuck}"; }; : > "${MK_RUN}/active-instance"; stuck=1; mk_run_undo agent A; echo "$?:$(ls "${MK_RUN}" | grep -c active-instance)"; stuck=0; mk_run_undo agent A; echo "$?:$(ls "${MK_RUN}" | grep -c active-instance)"; }
+rt_left() { : > "${MK_RUN}/relay.env"; systemctl() { [ "$1" = is-active ]; }; MODEL_ENDPOINT="" MODEL_NAMES=""; mk_relay_left_over && echo left; rm "${MK_RUN}/relay.env"; mk_relay_left_over || echo none; }
+rt_conf() { local i; MK_CONF="${MK_RUN}/c/x.conf"; mkdir "${MK_RUN}/c"; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do mk_config_set_many "KEY_${i}" "${i}" & done; wait; grep -c '^KEY_' "${MK_CONF}"; }
+eq "a child that could not be stopped stays on record" "$(rt rt_undo | tr '\n' ' ')" "1:1 0:0 "
+eq "a relay that outlived the withdrawal is seen" "$(rt rt_left | tr '\n' ' ')" "left none "
+eq "config changes at the same time are all kept" "$(rt rt_conf)" "12"
+rt_withdraw() { : > "${MK_RUN}/relay.env"; mk_config_set_many() { ls "${MK_RUN}" | grep -c relay.env; :; }; ( mk_endpoint_withdraw MODEL_ENDPOINT "" ); }
+rt_exists() { mk_instance_create agent 1 1G >/dev/null; echo "$?:$(cat "${MK_RUN}/calls" 2>/dev/null)"; }
+rt_off() { mk_instance_status() { echo active; }; mk_child_status() { printf 'OFF no sandbox\n  note  the work folder is in memory: x\n'; }; CHILD_SANDBOX=off; mk_child_wait_audit agent >/dev/null; echo "$?:$(mk_run_has volatile agent && echo noted)"; }
+rt_lock() { local fd; exec {fd}> "${MK_RUN}/children.lock"; flock "${fd}"; MK_CHILDREN_LOCK_WAIT=1 mk_instance_stop agent >/dev/null; echo "$?:$(cat "${MK_RUN}/calls" 2>/dev/null)"; exec {fd}>&-; mk_children_lock; mk_children_locked true; flock -n "${MK_RUN}/children.lock" true || echo held; mk_children_unlock; flock -n "${MK_RUN}/children.lock" true && echo free; }
+eq "a withdrawn model has no relay before its setting goes" "$(rt rt_withdraw)" "0"
+eq "a launch does not take over an instance that is there" "$(rt rt_exists)" "1:"
+eq "work in memory is noted for a child without a sandbox too" "$(rt rt_off)" "0:noted"
+eq "starting and stopping children takes turns" "$(rt rt_lock | tr '\n' ' ')" "1: held free "
+eq "a launch can tell a stop from a missing audit result" "$(rt rt_stopped 1)$(rt rt_stopped "")" "32"
+eq "a relay that does not stop is reported and kept on file" "$(rt rt_relay)" "1:1"
+eq "memory check counts the files brought along" "$(CHILD_RAMROOT_MIB=100 MK_LAUNCH_FILES_MIB=100 mk_ramroot_need_mib)" "1012"
+# the child's side, installed into a fake child root
+if [ "$(id -u)" = 0 ]; then
+    CR="${W}/croot"; mkdir -p "${CR}"/{etc/ssl,usr/bin,usr/lib}; ln -s usr/bin "${CR}/bin"; ln -s usr/lib "${CR}/lib"; touch "${CR}/usr/bin/systemd-nspawn" "${CR}/usr/bin/python3"; chmod 755 "${CR}"/usr/bin/*
+    printf 'root:x:0:0::/root:/bin/sh\nagent:x:1000:1000::/home/agent:/bin/bash\n' > "${CR}/etc/passwd"; printf 'root:x:0:\nagent:x:1000:\n' > "${CR}/etc/group"; printf 'root:!:1::::::\nagent:!:1::::::\n' > "${CR}/etc/shadow"
+    ( usermod() { sed -i "s|^\(agent:.*:\)[^:]*\$|\1$4|" "$2/etc/passwd"; }; MK_ROOT="${ROOT}"; CHILD_AGENT_SUDO=false; mk_child_install_sandbox "${CR}" ram ) > "${W}/sb.out" 2>&1 \
+        && ok "sandbox installs into a child root" || bad "sandbox install" "$(cat "${W}/sb.out")"
+    eq "agent's login leads into the sandbox" "$(awk -F: '$1=="agent"{print $7}' "${CR}/etc/passwd")" "/usr/local/lib/mkultra/login"
+    eq "sudo allows agent one exact command" "$(grep -v '^#' "${CR}/etc/sudoers.d/20-mkultra-sandbox")" "agent ALL=(root) NOPASSWD: /usr/local/lib/mkultra/sandbox.py enter"
+    eq "no hashes in the root the agent sees" "$(find "${CR}/srv/agent" -name 'shadow*' -o -name 'sudoers*')" ""
+    ( MK_ROOT="${ROOT}"; CHILD_AGENT_SUDO=true; mk_child_install_sandbox "${CR}" disk ) >/dev/null 2>&1; grep -q '"root": "disk", "sandbox": "off"' "${CR}/etc/mkultra-child.json" && ok "CHILD_AGENT_SUDO=true is recorded as no sandbox" || bad "sandbox off"
+fi
+for f in "${ROOT}"/patches/*.patch; do git apply --numstat "${f}" >/dev/null 2>&1 && ok "well-formed: ${f##*/}" || bad "well-formed: ${f##*/}"; done
+eq "default kernel track" "$( (unset KERNEL_TRACK; mk_config_defaults; echo "${KERNEL_TRACK}") )" "pinned"
 
 echo
 echo "${pass} passed, ${fail} failed"

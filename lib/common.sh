@@ -155,7 +155,7 @@ mk_config_defaults() {
     : "${CHILD_ROOT_UUID:=}"
     : "${CHILD_INITRD_BUILDER:=minimal}"
     : "${DEVICE_UNBIND_FIRST:=false}"
-    : "${KERNEL_TRACK:=latest}"         # latest | pinned
+    : "${KERNEL_TRACK:=pinned}"         # pinned | latest
     : "${CHILD_DISTRO:=auto}"           # auto | arch | debian | fedora
     : "${CHILD_ROOT_FS:=ext4}"
     : "${CHILD_DATA_FS:=ext4}"
@@ -163,11 +163,12 @@ mk_config_defaults() {
     : "${CHILD_BOOT_SIZE:=512M}"
     : "${HOST_KERNEL_VERSION:=}"        # multikernel kver used for the boot entries
     : "${KERNEL_SRC:=/opt/multikernel/linux}"
-    : "${KERNEL_PINNED_COMMIT:=4bc24ec0b394}"
+    : "${KERNEL_PINNED_COMMIT:=af74898a6646}" # upstream tag v7.0-mk6
     : "${KERNEL_BASE_CONFIG:=running}"  # running | defconfig
     : "${KERNEL_BUILD_JOBS:=auto}"
     : "${KERNEL_MENUCONFIG:=false}"
     : "${KERF_VERSION:=}"               # recorded by the installer
+    : "${KERF_PINNED_RELEASE:=0.6.0}"   # the kerf release that goes with KERNEL_PINNED_COMMIT
     : "${KERF_VERSION_PIN:=}"           # force a PyPI version, e.g. 0.5.0
     : "${BOOT_DEFAULT_ENTRY:=unchanged}" # unchanged | host | agent | pick | preset:NAME
     : "${BOOT_PICK_TIMEOUT:=15}"        # "choose at boot": seconds before the default is used (0 = wait)
@@ -190,7 +191,12 @@ mk_config_defaults() {
     : "${AUTO_UPDATE_MAINSTREAM:=false}"
     : "${AUTO_UPDATE_MULTIKERNEL:=false}"
     : "${AUTO_SYNC_CHILD:=false}"
-    : "${NSPAWN_IN_CHILD:=false}"
+    : "${NSPAWN_IN_CHILD:=false}"           # v1 profile, superseded by the sandbox every child has (child/)
+    : "${CHILD_SANDBOX:=}"                  # on | off, recorded by the child OS build ("" = built before there was one)
+    : "${CHILD_AUDIT_WAIT:=120}"            # seconds a launch waits for the child's sandbox audit
+    : "${MODEL_ENDPOINT:=}"                 # "" | child | http://127.0.0.1:PORT | unix:/path (mkultra endpoint)
+    : "${MODEL_NAMES:=}"
+    : "${FETCH_MAX_MB:=1024}"
     : "${BTRFS_SNAPSHOT_ENABLE:=false}"
     : "${BTRFS_SNAPSHOT_KEEP:=5}"
 }
@@ -254,7 +260,7 @@ mk_config_set() {
 # old settings or the new ones, never a mix. Returns 1 (file untouched)
 # when the new file could not be written.
 mk_config_set_many() {
-    local f="${MK_CONF}" tmp key val i n=$# args=("$@") lines="" keys=" "
+    local f="${MK_CONF}" tmp key val i n=$# args=("$@") lines="" keys=" " fd="" rc=0
     [ $(( n % 2 )) -eq 0 ] && [ "${n}" -ge 2 ] || mk_die "mk_config_set_many: KEY VALUE pairs expected"
     for (( i=0; i<n; i+=2 )); do
         key="${args[i]}"; val="${args[i+1]}"
@@ -267,6 +273,18 @@ mk_config_set_many() {
     done
     if [ "${MK_DRY_RUN:-0}" = 1 ] && [ "${MK_DRY_RUN_CONFIG:-0}" = 1 ]; then echo "  [dry-run] set${keys}in ${f}"; return 0; fi
     mkdir -p "$(dirname "${f}")" || { mk_err "cannot create $(dirname "${f}")"; return 1; }
+    # one writer at a time: another one's change must not be lost
+    if mk_have flock && exec {fd}< "$(dirname "${f}")"; then
+        flock -w 60 "${fd}" || { exec {fd}<&-; mk_err "another command is still writing ${f} - nothing was changed"; return 1; }
+    fi
+    _mk_config_write || rc=1
+    [ -z "${fd}" ] || exec {fd}<&-
+    [ "${rc}" = 0 ] || return 1
+    for (( i=0; i<n; i+=2 )); do printf -v "${args[i]}" '%s' "${args[i+1]}"; done
+    return 0
+}
+# the part of mk_config_set_many that reads and writes, with its variables
+_mk_config_write() {
     [ -f "${f}" ] || { : > "${f}" && chmod 0644 "${f}"; } || { mk_err "cannot write ${f}"; return 1; }
     tmp="$(mktemp "${f}.XXXXXX")" || { mk_err "cannot write ${f}"; return 1; }
     # lines passed via the environment: awk -v would interpret the escapes
@@ -275,8 +293,6 @@ mk_config_set_many() {
         { k = $0; if (k ~ /^[A-Z][A-Z0-9_]*=/) { sub(/=.*/, "", k); if (k in want) { if (!(k in done)) { print want[k]; done[k] = 1 }; next } } print }
         END { for (i = 1; i <= m; i++) if (!(order[i] in done)) { print want[order[i]]; done[order[i]] = 1 } }' "${f}" > "${tmp}" \
         && chmod 0644 "${tmp}" && mv -f "${tmp}" "${f}" || { rm -f "${tmp}"; mk_err "could not save to ${f} - nothing was changed"; return 1; }
-    for (( i=0; i<n; i+=2 )); do printf -v "${args[i]}" '%s' "${args[i+1]}"; done
-    return 0
 }
 
 mk_config_get() {
@@ -591,25 +607,46 @@ mk_deliver_file() { # SRC OWNER DEST
 # Is a device mounted anywhere? (by-id paths are symlinks: compare the real node)
 mk_dev_mounted() { findmnt -rn -S "$(readlink -f "$1")" >/dev/null 2>&1; }
 
-# Set the password of root and agent in a child root WITHOUT chroot (which
-# would load the child's libraries and PAM modules as host root): hash on
-# the host, edit the shadow file as data at a path resolved inside ROOT.
-mk_child_set_password() { # ROOT  (password on stdin)
-    local hash
+# Set a password in a child root WITHOUT chroot (which would load the
+# child's libraries and PAM modules as host root): hash on the host, edit
+# the shadow file as data at a path resolved inside ROOT.
+# The two accounts never share a password: an agent that learns its own must
+# not thereby become root, because root in the child can attack the child
+# kernel, which is the isolation boundary.
+#   agent (default)  sets agent's password and LOCKS root - also on a child
+#                    from before this rule, where both had the same one
+#   root             sets root's own password; refused when it is agent's
+mk_child_set_password() { # ROOT [agent|root]  (password on stdin)
+    local root="$1" who="${2:-agent}" pw hash sh cur salt
     mk_have openssl || { mk_err "openssl is needed to hash the password"; return 1; }
-    hash="$(openssl passwd -6 -stdin)" || return 1
+    IFS= read -r pw || true
+    [ -n "${pw}" ] || { mk_err "empty password"; return 1; }
+    if [ "${who}" = root ]; then
+        sh="$(mk_child_path "${root}" /etc/shadow)" && [ -f "${sh}" ] && [ ! -L "${sh}" ] || { mk_err "cannot read the child's /etc/shadow"; return 1; }
+        cur="$(awk -F: '$1=="agent"{print $2; exit}' "${sh}")"
+        case "${cur}" in
+            ''|'!'*|'*'*) ;;
+            '$6$'*) salt="$(cut -d'$' -f3 <<< "${cur}")"
+                    # a rounds= field, or a salt openssl would not take as is: not written by us
+                    [[ "${salt}" =~ ^[A-Za-z0-9./]{1,16}$ ]] || { mk_err "cannot compare with the agent's password - set that one first: sudo mkultra child-passwd"; return 1; }
+                    [ "$(printf '%s\n' "${pw}" | openssl passwd -6 -salt "${salt}" -stdin)" != "${cur}" ] || { mk_err "that is the agent's password - root needs a different one"; return 1; } ;;
+            *) mk_err "cannot compare with the agent's password - set that one first: sudo mkultra child-passwd"; return 1 ;;
+        esac
+    fi
+    hash="$(printf '%s\n' "${pw}" | openssl passwd -6 -stdin)" || return 1
     [ -n "${hash}" ] || { mk_err "hashing the password failed"; return 1; }
-    _mk_child_shadow_field "$1" "${hash}"
+    if [ "${who}" = root ]; then _mk_child_shadow_field "${root}" "${hash}" root
+    else _mk_child_shadow_field "${root}" '!' root && _mk_child_shadow_field "${root}" "${hash}" agent; fi
 }
 # No password: make sure neither account can log in (Arch ships root with an
 # EMPTY password field, which would be a password-less root console).
-mk_child_lock_passwords() { _mk_child_shadow_field "$1" '!'; }
-_mk_child_shadow_field() { # ROOT VALUE - set the password field of root and agent
+mk_child_lock_passwords() { _mk_child_shadow_field "$1" '!' root && _mk_child_shadow_field "$1" '!' agent; }
+_mk_child_shadow_field() { # ROOT VALUE USER - set USER's password field
     local root="$1" sh tmp
     sh="$(mk_child_path "${root}" /etc/shadow)" || { mk_err "cannot resolve the child's /etc/shadow"; return 1; }
     [ -f "${sh}" ] && [ ! -L "${sh}" ] || { mk_err "the child's /etc/shadow is missing or not a regular file"; return 1; }
     tmp="$(mktemp "${sh}.XXXXXX")" || return 1
-    MK_PW_FIELD="$2" awk -F: 'BEGIN{OFS=":"} $1=="root"||$1=="agent"{$2=ENVIRON["MK_PW_FIELD"]} {print}' "${sh}" > "${tmp}" \
+    MK_PW_FIELD="$2" MK_PW_USER="$3" awk -F: 'BEGIN{OFS=":"} $1==ENVIRON["MK_PW_USER"]{$2=ENVIRON["MK_PW_FIELD"]} {print}' "${sh}" > "${tmp}" \
         && chmod 0600 "${tmp}" && { chown --reference="${sh}" "${tmp}" 2>/dev/null || true; } && mv -f "${tmp}" "${sh}" \
         || { rm -f "${tmp}"; return 1; }
 }

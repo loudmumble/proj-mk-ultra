@@ -13,6 +13,12 @@ contig war). 256 covers ~250GB of pool.
 
 --- a/arch/x86/include/asm/multikernel.h
 +++ b/arch/x86/include/asm/multikernel.h
-@@ -173,7 +173,7 @@
+@@ -176,7 +176,7 @@
+  * tables, plus slack for alignment. Sized once so the whole thing is
+  * one contiguous range the spawn kernel can reserve with a single call.
+  */
 -#define MK_CTRL_PGTABLE_PAGES	64
 +#define MK_CTRL_PGTABLE_PAGES	256
+ #define MK_CTRL_BLOCK_SIZE	(SZ_16K + (3 + MK_CTRL_PGTABLE_PAGES) * PAGE_SIZE)
+ 
+ #ifdef CONFIG_MULTIKERNEL

@@ -9,9 +9,8 @@
 #
 # Usage: sudo pre-install/build-multikernel.sh [options]
 #   --src DIR            source tree            (config KERNEL_SRC, /opt/multikernel/linux)
-#   --track latest|pinned  latest = upstream master, the version current kerf releases
-#                        are developed against (default); pinned = KERNEL_PINNED_COMMIT,
-#                        the reference build (kerf is then installed from the same date)
+#   --track pinned|latest  pinned = KERNEL_PINNED_COMMIT, the kernel this project is
+#                        tested with (default); latest = upstream master
 #   --commit SHA         pinned commit          (config KERNEL_PINNED_COMMIT)
 #   --base running|running-local|defconfig
 #                        running       = full distro config (safest, slowest)
@@ -175,9 +174,11 @@ verify_flags() {
     local missing="" o
     for o in CONFIG_MULTIKERNEL=y CONFIG_MEMORY_HOTPLUG=y CONFIG_MEMORY_HOTREMOVE=y \
              CONFIG_CONTIG_ALLOC=y CONFIG_KEXEC_FILE=y CONFIG_OF=y CONFIG_OF_OVERLAY=y \
-             CONFIG_IKCONFIG=y CONFIG_IKCONFIG_PROC=y CONFIG_DEVTMPFS=y CONFIG_BLK_DEV_INITRD=y; do
+             CONFIG_IKCONFIG=y CONFIG_IKCONFIG_PROC=y CONFIG_DEVTMPFS=y CONFIG_BLK_DEV_INITRD=y \
+             CONFIG_USER_NS=y CONFIG_PID_NS=y CONFIG_NET_NS=y CONFIG_SECCOMP_FILTER=y; do
         grep -qx "${o}" .config || missing+=" ${o%%=*}"
     done
+    grep -qE '^CONFIG_MULTIKERNEL_VSOCKETS=(y|m)$' .config || missing+=" CONFIG_MULTIKERNEL_VSOCKETS"
     # Companion options: names can change between upstream versions, so
     # these warn instead of stopping the build.
     grep -qE '^CONFIG_MKTTY=(y|m)$' .config || mk_warn "CONFIG_MKTTY not set in this tree (child console / 'mkultra console' may be unavailable)"

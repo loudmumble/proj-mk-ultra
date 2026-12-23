@@ -29,7 +29,7 @@ You are turning one computer into **two hardware-isolated computers**:
 
 - A **host kernel** — the sovereign, permanently trusted side. It never loads
   anything untrusted. Its kernel taint counter stays at exactly `0` forever.
-- A **child kernel** — an ephemeral, disposable work environment where AI
+- A **child kernel** — a disposable work environment where AI
   agents, untrusted drivers, and experimental software run. It can be
   destroyed at any moment and everything wrong with it dies with it.
 
@@ -535,15 +535,16 @@ cat /proc/sys/kernel/tainted        # must be 0 — ALWAYS
 
 # On the CHILD:
 cat /proc/sys/kernel/tainted        # 12288 with nvidia-open-dkms loaded
-mount | grep -E "sdb|nvme"          # child sees only its own disk
+mount | grep -E "sdb|nvme"          # child on a disk: only its own; in memory: nothing
 ls /dev/sda 2>&1                    # No such file — host NVMe invisible
 ```
 
 | Invariant | Enforcement |
 |-----------|-------------|
-| Host taint = 0 forever | Host loads nouveau only; NVIDIA modules live only in the child; child is ephemeral |
-| Child cannot reach host data | Host NVMe never in the passthrough list; separate physical disks |
-| Untrusted code cannot persist | Child root is ephemeral; user data lives on a separate partition the host can inspect |
+| Host taint = 0 forever | Host loads nouveau only; NVIDIA modules live only in the child |
+| Child cannot reach host data | Host disks are never handed over; the child runs from its own memory or from a disk of its own |
+| Untrusted code cannot persist | In-memory child: nothing outlives a stop except what you `fetch`. Child on a disk: the agent can write only its work folder (`/data/workspace`), which **does** persist, also over a rebuild, and its home, which a rebuild replaces, and so would a change made by root in the child |
+| The agent stays in its sandbox | Triple lock inside the child (`child/sandbox.py`), proven at boot, before each session and every five minutes: `sudo mkultra audit` |
 | Memory corruption cannot cross kernels | Boot-time ZONE_MOVABLE reservation + baseline pool, verified by spawn preflight |
 | Devices cannot DMA across boundaries | IOMMU (VT-d/AMD-Vi) + per-device passthrough list |
 
@@ -578,17 +579,17 @@ Framework reference: https://github.com/loudmumble/cbpi-sus-pub
 | CBPI vulnerability class | This deployment's enforcement |
 |--------------------------|-------------------------------|
 | Compositional Boundary Precedence Inversion (config claims a boundary it cannot enforce) | Every boundary here is claim-then-verify: the spawn preflight aborts when ZONE_MOVABLE cannot cover the child; `CHILD_ROOT_DEVICE` must exist as a block device; config completeness is validated in the final phase |
-| Dual-Master Agentic Paradox (split brain/cloud trust) | The child has `private-network=yes` by default — no remote master; the host kernel is the single local trust root |
-| Identity-collision attacks (UID == UID across a soft boundary) | Separate kernels: the child's UID space cannot collide with the host's because there is no shared kernel to arbitrate — plus `private-users=pick` inside the child |
-| Privilege escalation | `capability=none` in the nspawn blueprint (child rootfs hardening); unsigned module loading monitored and blocked on the host |
-| Persistence after compromise | Child root is ephemeral by design; destroy = `boot-instance.sh --destroy` (graceful `shutdown` control write, overlay-remove fallback); taint dies with the child |
+| Dual-Master Agentic Paradox (split brain/cloud trust) | The agent has a private network namespace with a loopback device only, and its model runs in the child or on this host — `mkultra endpoint` accepts no other address, so there is no remote master |
+| Identity-collision attacks (UID == UID across a soft boundary) | Separate kernels: the child's UID space cannot collide with the host's because there is no shared kernel to arbitrate — plus `--private-users=pick` for the agent inside the child, so it is not even that child's UID 1000 |
+| Privilege escalation | `--drop-capability=all`, `--no-new-privileges=yes` and a syscall deny list for the agent; the child kernel is locked down and takes signed modules only; unsigned module loading is monitored on the host |
+| Persistence after compromise | In-memory child: its root is unpacked anew at every start. Child on a disk: its root persists until you rebuild it (`install-child-kernel.sh`), so rebuild it after a compromise. Destroy = `boot-instance.sh --destroy` (graceful `shutdown` control write, overlay-remove fallback); taint dies with the child |
 | Memory-layer boundary inversion | `movablecore=` boot reservation + baseline pool + preflight — after the baseline, the host allocator provably never owns child frames |
 
 Sovereign-runtime alignment (local-only master, transparent prompts,
 user-owned model weights) is preserved because the child is a full Linux
 userspace the user controls end-to-end — the framework's triple-lock
-(namespace virtualization, syscall filtering, read-only root) is expressed
-in the DT security block and hardened further by the fact that the isolation
+(namespace virtualization, syscall filtering, read-only root) is applied to
+the agent inside the child by `child/sandbox.py` and hardened further by the fact that the isolation
 substrate is the kernel boundary itself, not a process inside it.
 
 ---
