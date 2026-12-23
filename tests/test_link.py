@@ -244,8 +244,17 @@ class ResultsOut(unittest.TestCase):
                 out.write(b"x" * 10)
         got, missed = self.collect(lambda entry: os.unlink(f"{self.dest}/b") if entry == "b" else None)
         self.assertEqual(sorted(got), ["a", "c"])
-        self.assertEqual(len(missed), 1)
+        self.assertEqual(len(missed), 2)        # the file, and that its folder changed
         self.assertTrue(missed[0].startswith("b: "))
+
+        def late(entry):
+            if entry == "c":
+                with open(f"{self.dest}/late", "wb"):
+                    pass
+
+        got, missed = self.collect(late)
+        self.assertNotIn("late", got)
+        self.assertIn("added or removed", missed[0])
         real = broker.Exactly.read
 
         def read(this, count):                  # the agent cuts the file now

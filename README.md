@@ -129,7 +129,7 @@ sudo mkultra fetch ~/task-results           # a new folder, owned by you
 sudo mkultra stop --all
 ```
 
-`fetch` runs as you, not as root. It takes plain files, folders and links that stay inside the folder, drops setuid bits, and stops at `FETCH_MAX_MB` (1024). If a file could not be read or changed during the copy, it says so and does not count as fetched. The contents are the agent's: look before you run anything. With a child disk the work folder is `/data/workspace` on that disk and stays, even when the child OS is built again: after a compromise treat it as hostile, and format the data partition if you want a clean start. The agent's home is on the root partition and is replaced with it. `--files` is for the in-memory child only.
+`fetch` runs as you, not as root. It takes plain files, folders and links that stay inside the folder, drops setuid bits, and stops at `FETCH_MAX_MB` (1024). If a file could not be read or changed during the copy, it says so and does not count as fetched; what the agent writes after that is not in the copy, so let it finish first. The contents are the agent's: look before you run anything. With a child disk the work folder is `/data/workspace` on that disk and stays, even when the child OS is built again: after a compromise treat it as hostile, and format the data partition if you want a clean start. The agent's home is on the root partition and is replaced with it. `--files` is for the in-memory child only.
 
 The model server is one of these, never another machine:
 

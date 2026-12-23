@@ -114,12 +114,15 @@ def add_folder(tar, folder, prefix, depth, missed):
     meanwhile, so nothing is looked up by its path a second time: a folder
     swapped for a link must not lead out of OUT_DIR. What could not be read,
     or changed while it was, goes to MISSED and the rest goes on."""
+    before = os.fstat(folder).st_mtime_ns
     for entry in sorted(os.listdir(folder)):
         name = prefix + entry
         try:
             add(tar, folder, entry, name, depth, missed)
         except OSError as err:
             missed.append(f"{name}: {err.strerror}")
+    if os.fstat(folder).st_mtime_ns != before:
+        missed.append(f"{prefix or './'}: entries were added or removed while it was read")
 
 
 def add(tar, folder, entry, name, depth, missed):
