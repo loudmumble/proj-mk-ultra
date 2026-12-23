@@ -1,0 +1,14 @@
+[Unit]
+Description=PROJ-MK-ULTRA: prove that the agent's sandbox holds
+Requires=mkultra-setup.service
+After=mkultra-setup.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/mkultra/sandbox.py audit
+TimeoutStartSec=180
+# the sandbox it starts makes cgroups of its own
+Delegate=yes
+
+[Install]
+WantedBy=multi-user.target

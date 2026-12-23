@@ -11,7 +11,7 @@ CONFIG_MEMORY_HOTREMOVE=y
 CONFIG_CONTIG_ALLOC=y
 CONFIG_HOTPLUG_CPU=y
 CONFIG_MULTIKERNEL=y
-# only in older trees (the pinned commit); newer upstream has no such option
+# the socket between host and child: files out, the model endpoint, kerf exec
 CONFIG_MULTIKERNEL_VSOCKETS=y
 # child console (console=mktty0, /dev/mktty on the host)
 CONFIG_MKTTY=y

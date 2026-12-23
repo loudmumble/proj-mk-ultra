@@ -3,7 +3,7 @@
 ## Sovereign Agentic Computing Isolation Platform
 
 **Version:** 2.0.0
-**Status:** Child boot path implemented against kerf 0.5.0's interface (kerf backend), boot-menu auto-launch, interactive installer. Awaiting first validation on target hardware - see [First run on a new machine](#first-run-on-a-new-machine).
+**Status:** Child boot path implemented against kerf 0.6.0's interface (kerf backend), boot-menu auto-launch, interactive installer. Runs end to end in an emulator (kernel `v7.0-mk6`, kerf 0.6.0). Awaiting first validation on target hardware - see [First run on a new machine](#first-run-on-a-new-machine).
 **License:**
 
 This project is dual-licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** and a **Commercial License**.
@@ -23,7 +23,9 @@ PROJ-MK-ULTRA runs an AI agent inside its **own Linux kernel**, side by side wit
 - **Hardware-level partitioning** - dedicated CPUs and memory, IOMMU-mapped devices
 - **Pick it from the boot menu** - "PROJ-MK-ULTRA - isolated agent" boots the host and starts the child automatically
 - **Watcher + response** - host taint, boot-chain integrity and instance health are watched; a violation stops the child and returns its resources
-- **Separate child disk** with its own OS, data partition and (optionally) a different filesystem than the host
+- **No second disk needed** - the child's whole OS runs from its own memory and is gone when it stops; a disk of its own (OS, data partition, optionally another filesystem than the host's) stays available as the other choice
+- **Triple-lock sandbox inside the child** - the agent runs under a UID that exists nowhere else, on a read-only system, behind a syscall filter, without a network; the child proves this at every start and stops itself if it does not hold
+- **Local model only** - the agent can use a model inside the child or one on this host's loopback; nothing beyond the machine is accepted
 
 ---
 
@@ -38,11 +40,11 @@ The installer scans the machine first and pre-fills every answer from what it fi
 
 1. **Scan results** and blockers (needs systemd, VT-x/AMD-V, 3+ CPUs, ~16 GB+ RAM)
 2. **Packages** for your distro (toolchain, dtc, parted, busybox, python venv, ...)
-3. **Kernel** - use an installed multikernel kernel or build one: *latest* upstream (default) or the *pinned* reference commit; base config = your running kernel, plus the drivers a child disk needs
-4. **kerf** - the upstream multikernel tool matching that kernel (latest release, or its source as of the pinned commit's date), in an isolated venv at `/opt/mkultra/venv`
+3. **Kernel** - use an installed multikernel kernel or build one: the *pinned* commit this project is tested with (default) or *latest* upstream; base config = your running kernel, plus the drivers a child disk needs
+4. **kerf** - the upstream multikernel tool matching that kernel (release 0.6.0 for the pinned kernel, else its source from the same days), in an isolated venv at `/opt/mkultra/venv`
 5. **CPU / memory split** - recommended split shown; CPU 0 always stays with the host
 6. **Devices** - optional whole-PCI-device handoff; anything holding your root disk is not offered; losing keyboard/display/network needs a typed confirmation
-7. **Child disk** - pick a disk (host disks are never listed), type `WIPE-<disk>`; or choose "no disk" for an initramfs-only child
+7. **Where the child OS lives** - in memory (first choice, no disk needed), or on a disk of its own (host disks are never listed; type `WIPE-<disk>`), or no OS at all: a busybox shell for testing the kernel
 8. **Child OS** - Arch / Debian / Fedora bootstrap, password for the child console
 9. **Protection** - watcher, daily audit, auto-stop on violation, module signing; default boot entry
 10. **Boot entries** - exact kernel command lines are shown before anything is written
@@ -81,18 +83,21 @@ If any step fails: `sudo mkultra report` writes one `.tar.gz` under `/root/` wit
 | Menu for all of the below | `sudo mkultra tui` (see [the menu](docs/LAUNCH-RUNBOOK.md#the-menu-mkultra-tui)) |
 | Start it from a host-only boot | `sudo mkultra launch` (`--console` to attach) |
 | One launch with other CPUs / memory | `sudo mkultra launch --cpus 4-7 --memory 16G` (or `--preset NAME`; add `--check` to only validate). Saved config is unchanged; memory is capped by the zone reserved at boot |
+| Give the agent files (in-memory child) | `sudo mkultra launch --files DIR` - a copy, in the child at `/workspace/io/in` |
+| Take the results | `sudo mkultra fetch NEWDIR` - from `/workspace/io/out`, **before** a stop |
+| Let the agent use a local model | `sudo mkultra endpoint set http://127.0.0.1:11434 --model NAME` (see [Files and model](#files-and-model)) |
 | Status | `sudo mkultra status` |
 | Check the whole setup | `sudo mkultra doctor` |
 | Bring-up vs. normal protection | `sudo mkultra profile test` / `sudo mkultra profile hardened` |
 | Child console | `sudo mkultra console` (detach: Ctrl+] then `.`; `--log` follows the captured log) |
 | Stop and give everything back | `sudo mkultra stop --all --release` |
 | Largest pool this machine supports | `sudo mkultra pool probe` |
-| Security audit | `sudo mkultra audit` |
+| Security audit, host and sandbox | `sudo mkultra audit` |
 | Accept /boot after your own update | `sudo mkultra rebaseline` (hooks do this after package updates) |
 | Change a setting | `sudo mkultra config set KEY VALUE` |
 | Save named resources as a boot entry | `sudo mkultra preset save NAME --cpus 4-11 --memory 24G` (`preset list`, `preset delete NAME`) |
 | Re-render boot entries | `sudo mkultra boot-entries refresh` |
-| Child password | `sudo mkultra child-passwd` (disk child; an in-memory child is rebuilt: `pre-install/install-child-kernel.sh --ram`) |
+| Child password | `sudo mkultra child-passwd` for `agent`; root is locked unless you add `--root` (disk child; an in-memory child is rebuilt: `pre-install/install-child-kernel.sh --ram`) |
 | Diagnostics bundle | `sudo mkultra report` |
 | Remove everything | `sudo mkultra uninstall` |
 
@@ -112,6 +117,26 @@ boot menu: "isolated agent"  ->  kernel cmdline has mkultra.autolaunch=agent
 The child's initramfs is built by PROJ-MK-ULTRA itself (static busybox + only the drivers its disk and filesystem need, root mounted by filesystem UUID), so it does not depend on the host's mkinitcpio/dracut/initramfs-tools setup or inherit the host's disk-encryption configuration. Set `CHILD_INITRD_BUILDER=distro` to use the distro tool instead.
 
 Supported distribution families (validated by the automated tests, not yet on real hardware): Arch (pacman, mkinitcpio, systemd-boot or GRUB), Debian/Kali/Ubuntu (apt, initramfs-tools, GRUB; Kali children bootstrap from http.kali.org), Fedora (dnf, dracut). Intel and AMD CPUs: Intel entries get `intel_iommu=on iommu=pt`, AMD entries `iommu=pt` (AMD-Vi is on by default once enabled in firmware).
+
+### Files and model
+
+The agent works in `/workspace/io`: what you brought is in `in`, what it wants to hand back goes to `out`. Everything else it sees is read-only, apart from `/tmp`.
+
+```bash
+sudo mkultra launch --files ~/task          # copied; links are copied as links, never followed
+sudo mkultra console                        # log in as agent: you are in its sandbox
+sudo mkultra fetch ~/task-results           # a new folder, owned by you
+sudo mkultra stop --all
+```
+
+`fetch` runs as you, not as root. It takes plain files, folders and links that stay inside the folder, drops setuid bits, and stops at `FETCH_MAX_MB` (1024). The contents are the agent's: look before you run anything. With a child disk the work folder is `/data/workspace` on that disk and stays; `--files` is for the in-memory child only.
+
+The model server is one of these, never another machine:
+
+- **on this host** - `sudo mkultra endpoint set http://127.0.0.1:11434 --model NAME` (repeat `--model` for more; `unix:/path/to/socket` works too). Inside the sandbox it is at `http://127.0.0.1:11434`, and `OPENAI_BASE_URL` and `OLLAMA_HOST` are set. A small service without root (`mkultra-relay`) dials the child and passes on chat, completion and embedding requests for the models you named. It writes each request anew, refuses everything else (other models, model downloads, images by link, models that Ollama runs on its maker's computers), and systemd allows it no address but loopback.
+- **inside the child** - `sudo mkultra endpoint set child`. The server runs next to the agent in the sandbox; bring the program and the model file with `--files`, and count them twice in the child's memory.
+
+`sudo mkultra endpoint show | test | off` do what they say. A change applies to the next launch.
 
 ### Choosing resources at boot
 
@@ -155,19 +180,22 @@ lib/detect.sh            environment scanner + recommendations
 lib/backend.sh           kerf lifecycle: pool, create, load, start, stop, devices, smoke test
 lib/bootloader.sh        systemd-boot / GRUB entries, update hooks, one-shot fallback
 lib/ui.sh                whiptail / dialog / plain prompts
+lib/child-link.py        files into and out of the child     lib/model-relay.py  the one model server the agent may use
+lib/console-filter.py    what of the child's output reaches your terminal
+child/                   the part installed in the child: the agent's sandbox, its audit, the link to the host
 pre-install/             build-multikernel.sh, partition-disk.sh, install-child-kernel.sh, setup-updates.sh
-prevention/              IOMMU check, module signing (+ MOK), filesystem/network boundary checks, optional in-child sandbox
+prevention/              IOMMU check, module signing (+ MOK), filesystem/network boundary checks
 detection/               resident watcher, boot integrity, device/control-interface/module/installation checks
 response/                auto-destroy (stop -> evidence -> read-only data snapshot), forensics, recovery
 update/                  multikernel rebuild (pinned or latest track), child module sync, distro updates
 scripts/                 uninstall, audit, post-launch validation, btrfs snapshots, v1 wrappers
 useful-scripts/          stand-alone helpers: safe git clone + repo scan, code pre-screen, file-metadata
                          cleaner, live monitor, update dispatcher, kernel pin
-systemd/                 mkultra-launch / -pool / -watch / -audit units (templated to /opt/mkultra)
+systemd/                 mkultra-launch / -pool / -watch / -audit / -relay units (templated to /opt/mkultra)
 config/                  kernel config fragment       patches/   multikernel fork patches
 etc/mkultra.conf.example every config key, documented
 etc/reference-build.conf the original 128 GB development machine (reference only, never read)
-tests/run.sh             syntax, unit and fixture tests (no hardware needed)
+tests/run.sh             syntax, unit and fixture tests (no hardware needed); runs test_link.py too
 docs/                    background: build, deployment, filesystems, test checklist
 ```
 
@@ -181,21 +209,24 @@ The v1 entry points (`1_pre-install.sh`, `2_setup.sh`, `scripts/spawn-child-inst
 
 **What the boundary is - and is not.** The child is a second Linux kernel on its own CPUs and memory. There is no hypervisor underneath it: *the child's kernel itself is the boundary.* Code running as an ordinary user inside the child is contained by that kernel; code that gains kernel privileges inside the child (a kernel exploit, or root loading its own module) is no longer contained by anything in hardware except the IOMMU. This is weaker than a virtual machine against kernel exploits, and the rest of the design is built around keeping the agent out of the child's kernel:
 
-- the `agent` user has no sudo and is not in `wheel` (`CHILD_AGENT_SUDO=false`)
+- the agent runs in a sandbox inside the child (`child/sandbox.py`, systemd-nspawn), the triple lock of the framework: a user namespace picked at each start, so its UID exists nowhere else and carries no capabilities; a read-only system, with only `/workspace/io` and `/tmp` writable; and a syscall filter without mount, modules, kexec, ptrace, bpf and the like. It has no network but its own loopback and cannot make further user namespaces
+- the child audits that sandbox at boot, before every session and every five minutes, from inside (it tries what must fail) and from outside. If one check fails it stops the agent and then itself, and `mkultra launch` reports the failure
+- logging in as `agent` leads into the sandbox; sudo allows that account this one command. `CHILD_AGENT_SUDO=true` turns the sandbox off and gives the agent root in the child. Root is locked: the two never share a password
+- nothing on the host listens for the child: the host dials, from a port that needs privilege, and a launch is refused while any host program listens on a vsock port
 - the child boots with `lockdown=integrity module.sig_enforce=1` (`CHILD_LOCKDOWN`), so even root in the child cannot load unsigned modules, kexec, or write `/dev/mem`, MSRs or I/O ports; upstream's own LSM additionally denies a child `/dev/mem` and I/O-port access
 - devices are handed over **only behind an active IOMMU** (the launch refuses otherwise), where upstream confines the device's DMA to the child's memory
 - the host treats the child's disk as hostile once the child has run: it is never chrooted into, paths in it are resolved as a chroot would (`mk_child_path`), restores go onto a fresh filesystem, and the automatic response does not mount it (`PRESERVE_ON_AUTO_DESTROY=false`)
-- the child's console output is size-capped and shown with control characters neutralised
+- the child's console output is untrusted: the log is size-capped and shown with control characters neutralised, and a live console (`lib/console-filter.py`) passes only text, colours, cursor movement and basic screen modes to your terminal
 
-Known limits, stated plainly: host-side detection (watcher, boot baseline) lives on the host and cannot survive a host-root compromise; a re-baseline after a package update accepts whatever is in `/boot` (the accepted files are logged in `/var/lib/mkultra/boot-baseline.log`); devices that return from the child (USB, GPU) come back in whatever state the child left them and are re-probed by host drivers; the kernel and kerf are built from upstream sources without signature pinning (commits and versions are recorded in the config); the `pinned` kernel track predates upstream's DMA-containment and child-LSM work as far as this project has verified, so `latest` is the track to use when devices are handed over.
+Known limits, stated plainly: `mkultra stop` halts the child's kernel at once, without its programs shutting down, so on a child with a disk the last half minute of writes can be lost (type `sync` in the child first, or `fetch`); the child's audit is the child's own word - it finds a sandbox that is broken by a mistake or an update, not a child whose kernel has been taken over; an in-memory child's data stays in RAM after a stop until that memory is used again; host-side detection (watcher, boot baseline) lives on the host and cannot survive a host-root compromise; a re-baseline after a package update accepts whatever is in `/boot` (the accepted files are logged in `/var/lib/mkultra/boot-baseline.log`); devices that return from the child (USB, GPU) come back in whatever state the child left them and are re-probed by host drivers; the kernel and kerf are built from upstream sources without signature pinning (commits and versions are recorded in the config); the `latest` kernel track is untested here - upstream has since renamed the child's console.
 
-Within that, the boundary is **hardware partitioning by a second kernel**: the child owns its CPUs, its memory range and any IOMMU-mapped devices handed to it; it has no network unless a NIC is handed over; its disk is separate. The host watches itself:
+Within that, the boundary is **hardware partitioning by a second kernel**: the child owns its CPUs, its memory range and any IOMMU-mapped devices handed to it; it has no network unless a NIC is handed over; it has no disk, or one of its own. The host watches itself:
 
 - **Host taint** stays 0 (bit 18, the multikernel fork's own TAINT_TEST marker, is the documented exception). Out-of-tree/unsigned modules on the host trigger the response.
 - **Boot chain** (kernels, initramfs, entries, GRUB script) is hashed against a baseline that only sanctioned updates move. Drift raises an alert; it does not tear down the agent.
 - **Response** stops the child and returns its resources *before* anything on the host touches child data, and then only read-only.
 - **Leapfrog filesystems**: the installer suggests a child filesystem different from the host's, so a filesystem-metadata exploit crafted inside the child does not also parse cleanly on the host.
-- Optional: module-signature enforcement on the PROJ-MK-ULTRA entries, an nspawn sandbox *inside* the child for agent workloads (`NSPAWN_IN_CHILD=true`).
+- Optional: module-signature enforcement on the PROJ-MK-ULTRA entries.
 
 ### Host taint policy (and NVIDIA in the child)
 

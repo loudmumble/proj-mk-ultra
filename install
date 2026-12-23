@@ -162,9 +162,9 @@ step_kernel() {
     fi
     local src base jobs menu need free track
     ui_msg "$(T 3 'Build the multikernel kernel')" "The host must run the multikernel kernel (a Linux fork that can start a second kernel on reserved CPUs). It is built from source.\n\nYour current kernel stays installed and in the boot menu; nothing you boot today changes.\n\nNext screens: where to put the source, which base configuration to use."
-    track=$(ui_menu "$(T 3 'Which multikernel version')" "The multikernel kernel and the kerf tool are developed together and must match.\n\n- latest: current upstream kernel + current kerf release. This is the combination upstream supports and documents. Recommended.\n- pinned: commit ${KERNEL_PINNED_COMMIT}, the one this project's reference machine was built from (with its large-pool patch). kerf is then installed from its source as of that same date." \
-        latest "Latest upstream kernel + latest kerf (recommended)" \
-        pinned "Pinned reference commit ${KERNEL_PINNED_COMMIT} + kerf of the same date") || ui_cancelled
+    track=$(ui_menu "$(T 3 'Which multikernel version')" "The multikernel kernel and the kerf tool are developed together and must match.\n\n- pinned: commit ${KERNEL_PINNED_COMMIT} with kerf ${KERF_PINNED_RELEASE}, the pair this project is written and tested against. Recommended.\n- latest: whatever upstream has today. Newer fixes, but untested here: upstream has since renamed the child's console, which this project does not follow yet." \
+        pinned "Pinned kernel ${KERNEL_PINNED_COMMIT} + kerf ${KERF_PINNED_RELEASE} (recommended)" \
+        latest "Latest upstream kernel + latest kerf") || ui_cancelled
     set_conf KERNEL_TRACK "${track}"
     src=$(ui_input "$(T 3 'Kernel source location')" "Directory for the multikernel source tree (about 5 GB, plus build output):" "${KERNEL_SRC}") || ui_cancelled
     base=$(ui_menu "$(T 3 'Kernel configuration')" "Which configuration to start from (the multikernel options are always added on top):\n\n- running-local: your current kernel's config, but only drivers that are loaded right now. Builds in 15-60 min. Plug in every device you will use (child disk, USB) BEFORE choosing this.\n- running: your current kernel's full config. Safest for hardware support, but builds thousands of modules: 1-4 hours, ~25 GB.\n- defconfig: minimal upstream config; may miss drivers your disk/filesystem needs." \
@@ -218,8 +218,9 @@ step_kerf() {
     # The kernel and kerf change together, often the same day, and the PyPI
     # release trails kerf's repository by weeks (0.5.0 predates the kernel's
     # 2026-11-24 message-ring change and cannot give a child a console). So:
-    #   pinned track, or a kernel built more than a week ago -> kerf's
-    #       source as of the kernel commit's date
+    #   the pinned commit -> the kerf release tested with it
+    #   another pinned commit, or a kernel built more than a week ago ->
+    #       kerf's source as of the kernel commit's date
     #   latest track with a fresh kernel -> kerf's current source
     #   PyPI -> only when KERF_VERSION_PIN asks for a release, or as a
     #       last resort when the repository cannot be reached
@@ -231,11 +232,17 @@ step_kerf() {
         age=$(( ( $(date +%s) - $(date -d "${kdate}" +%s 2>/dev/null || date +%s) ) / 86400 ))
         { [ "${KERNEL_TRACK}" = pinned ] || [ "${age}" -gt 7 ]; } && src_mode=date
     fi
+    # KERF_PINNED_RELEASE belongs to the project's own pin, not to a commit
+    # someone put in its place
+    local why="as KERF_VERSION_PIN asks"
+    if [ -z "${ver}" ] && [ "${KERNEL_TRACK}" = pinned ] && [ "${KERNEL_BUILT_COMMIT:-}" = "$(unset KERNEL_PINNED_COMMIT; mk_config_defaults; echo "${KERNEL_PINNED_COMMIT}")" ]; then
+        ver="${KERF_PINNED_RELEASE}"; why="the release tested with the pinned kernel"
+    fi
     [ -n "${ver}" ] && src_mode=pypi
     case "${src_mode}" in
         date) how="kerf's source as of ${kdate} (the date of the kernel commit you built), so the two match" ;;
         head) how="kerf's current source from its repository, matching the current kernel (the packaged release lags behind the kernel)"; kdate="" ;;
-        pypi) how="kerf release ${ver} from PyPI, as KERF_VERSION_PIN asks" ;;
+        pypi) how="kerf release ${ver} from PyPI, ${why}" ;;
     esac
     ui_msg "$(T 4 'kerf')" "kerf is the official multikernel tool. PROJ-MK-ULTRA uses it to reserve CPUs/memory, load the child kernel and start it.\n\nInstalling: ${how}.\n\nIt goes into its own Python environment at ${venv} (your system Python is not touched) and is linked as /usr/local/bin/kerf. Takes about a minute; needs internet."
     if [ "${MK_DRY_RUN:-0}" = 1 ]; then echo "  [dry-run] install kerf (${how})"; return; fi
@@ -427,19 +434,19 @@ step_disk() {
     if [ "${CHILD_ROOT_MODE:-}" = disk ] && [ -n "${CHILD_DISK:-}" ] && [ -e "${CHILD_DISK}" ] && [ -n "${CHILD_ROOT_DEVICE:-}" ]; then
         head+=("keep" "Keep the current child disk ($(basename "$(readlink -f "${CHILD_DISK}")"), no changes)")
     fi
-    head+=("none" "No child disk: tiny initramfs-only child (choose this for the first test)")
-    head+=("ram" "No child disk: a full child OS held in memory (second test stage - no device is handed over)")
+    head+=("ram" "In memory: no disk at all, everything is gone when the child stops (recommended)")
     items=("${head[@]}" "${items[@]+"${items[@]}"}")
+    items+=("none" "No child OS: a tiny busybox shell, for testing the kernel only")
     local pick
-    pick=$(ui_menu "$(T 7 'Child disk')" "The child runs its own Linux from its own disk. That disk is ERASED.\n\nUse a spare SSD/NVMe, or a USB/SD drive for testing. Disks this host is using (root, /boot, anything mounted, swap) are never listed.\n\nFor a first test 'none' is fine: the smoke test does not use a disk, and you can add one later by running the installer again (menu: Change settings)." "${items[@]}") || ui_cancelled
+    pick=$(ui_menu "$(T 7 'Where the child OS lives')" "The child runs its own Linux, in one of two places:\n\n- in memory: no second disk is needed. Files go in with 'mkultra launch --files DIR' and results come out with 'mkultra fetch DIR'; nothing else outlives the child.\n- on a disk of its own: it keeps its system and /data between runs. That disk is ERASED. Use a spare SSD/NVMe, or a USB/SD drive. Disks this host is using (root, /boot, anything mounted, swap) are never listed.\n\nThe agent's sandbox is the same in both. You can change this later by running the installer again (menu: Change settings)." "${items[@]}") || ui_cancelled
     # unattended with a disk named in the answers file (and not yet set up):
     # use it - the wipe still needs MK_CONFIRM_TOKEN=WIPE-<name>
-    if [ "${UNATTENDED}" = 1 ] && [ "${pick}" = none ] && [ "${CHILD_ROOT_MODE:-}" = disk ] && [ -n "${CHILD_DISK:-}" ] && [ -b "${CHILD_DISK}" ]; then
+    if [ "${UNATTENDED}" = 1 ] && [ "${pick}" = ram ] && [ "${CHILD_ROOT_MODE:-}" = disk ] && [ -n "${CHILD_DISK:-}" ] && [ -b "${CHILD_DISK}" ]; then
         pick="$(basename "$(readlink -f "${CHILD_DISK}")")"
         grep -q "^${pick}|" <<< "${DET_DISKS}" && [ "$(grep "^${pick}|" <<< "${DET_DISKS}" | cut -d'|' -f6)" = no ] || mk_die "CHILD_DISK from the answers file (${CHILD_DISK}) is in use by this host or is not a whole disk"
     fi
     if [ "${pick}" = keep ]; then CHILDOS_SKIP=1; mark disk; mark childos; return; fi
-    [ "${UNATTENDED}" = 1 ] && [ "${pick}" = none ] && [ "${CHILD_ROOT_MODE:-}" = ram ] && pick=ram
+    [ "${UNATTENDED}" = 1 ] && [ "${pick}" = ram ] && [ "${CHILD_ROOT_MODE:-}" = initramfs ] && pick=none
     if [ "${pick}" = ram ]; then
         local memg; memg="$(mk_size_gib "${CHILD_MEMORY:-0}" 2>/dev/null || echo 0)"
         ui_msg "$(T 7 'Child OS in memory')" "The child's whole operating system is packed into one image and unpacked into the child's own memory when it starts.\n\n- no disk is touched and no device leaves the host\n- everything written inside the child is gone when it stops\n- the image may use at most half of the child's memory: a minimal Kali/Debian or Arch system needs the child to have about 4 GB or more (configured now: ${memg} GB)\n\nThe next step builds the image (needs internet, 5-15 minutes)."
@@ -520,13 +527,13 @@ step_childos() {
         ui_msg "$(T 8 'Child OS')" "No bootstrap tool found (debootstrap / pacstrap / dnf). Step 2 installs the one for your distribution (Kali/Debian: debootstrap, Arch: arch-install-scripts); install it, then run the installer again."
         [ "${MK_DRY_RUN:-0}" = 1 ] && { mk_info "[dry-run] continuing as if one were installed"; avail=(debian "Debian (debootstrap)"); } || exit 1
     fi
-    d=$(ui_menu "$(T 8 'Child operating system')" "A minimal Linux is installed onto the child disk (needs internet; 5-15 minutes). The child runs the same multikernel kernel as the host; its drivers and firmware are copied over.\n\nThe child gets NO network by default (no network card unless you handed one over, all network services masked, firewall dropping everything).\n\nNVIDIA: if an NVIDIA graphics card is among the child's devices and the child is Arch, NVIDIA's open driver is compiled for the multikernel kernel and installed into the child only (adds 5-15 minutes). The host never loads it." "${avail[@]}") || ui_cancelled
+    d=$(ui_menu "$(T 8 'Child operating system')" "A minimal Linux is installed for the child (needs internet; 5-15 minutes). The child runs the same multikernel kernel as the host; its drivers and firmware are copied over.\n\nThe child gets NO network by default (no network card unless you handed one over, all network services masked, firewall dropping everything).\n\nNVIDIA: if an NVIDIA graphics card is among the child's devices and the child is Arch, NVIDIA's open driver is compiled for the multikernel kernel and installed into the child only (adds 5-15 minutes). The host never loads it." "${avail[@]}") || ui_cancelled
     local pw="" pwf pwarg=()
     if [ "${UNATTENDED}" = 1 ]; then
         mk_warn "unattended: no child password is set - console login stays disabled until: sudo mkultra child-passwd"
         pwarg=(--no-password)
     else
-        pw=$(ui_password "$(T 8 'Child login password')" "Password for 'root' and for the user 'agent' on the child.\nYou type it at the child's console (sudo mkultra console). It is stored only as a hash on the child disk.") || ui_cancelled
+        pw=$(ui_password "$(T 8 'Child login password')" "Password for the user 'agent' on the child ('root' is locked there).\nYou type it at the child's console (sudo mkultra console). It is stored only as a hash in the child's system.") || ui_cancelled
     fi
     pwf=$(mktemp); chmod 600 "${pwf}"
     if [ -n "${pw}" ]; then printf '%s' "${pw}" > "${pwf}"; pwarg=(--password-file "${pwf}"); fi
@@ -626,7 +633,7 @@ install_command() {
 
 install_units() {
     local u
-    for u in mkultra-launch.service mkultra-pool.service mkultra-watch.service mkultra-audit.service mkultra-audit.timer; do
+    for u in mkultra-launch.service mkultra-pool.service mkultra-watch.service mkultra-audit.service mkultra-audit.timer mkultra-relay.service; do
         sed "s|@PREFIX@|${MK_PREFIX}|g" "${SRC_ROOT}/systemd/${u}" | mk_write_file "/etc/systemd/system/${u}" 0644
         [ "${MK_DRY_RUN:-0}" = 1 ] || mk_manifest unit "${u}"
     done
@@ -717,8 +724,8 @@ step_done() {
     local byhand="Start the child BY HAND first (you are on the 'host only' entry now):\n       sudo mkultra doctor            (checks everything, says what is missing)\n       sudo mkultra launch --console  (boot messages scroll by; Ctrl+] then . leaves, the child keeps running)\n       sudo mkultra stop --all\n   Only when that works: sudo reboot and choose  PROJ-MK-ULTRA - isolated agent  (the child then starts by itself during boot)."
     case "${CHILD_ROOT_MODE}" in
         disk) next="The child has its own disk.\n\n ${byhand}\n\n   Log in at the console as agent / your child password." ;;
-        ram)  next="The child's OS is held in memory (no disk, no devices).\n\n ${byhand}\n\n   Log in at the console as agent / your child password.\n   Next stage - a child with its own disk: sudo bash ./install , 'Change settings', pick the disk at step 7." ;;
-        *)    next="You chose the tiny initramfs-only child (a busybox shell, no OS).\n\n ${byhand}\n\n   Next stage - a full OS without a disk: sudo bash ./install , 'Change settings', step 7: 'a full child OS held in memory'." ;;
+        ram)  next="The child's OS is held in memory (no disk, no devices).\n\n ${byhand}\n\n   Log in at the console as agent / your child password: you are in the agent's sandbox.\n   Bring files:   sudo mkultra launch --files DIR   (in the child: /workspace/io/in)\n   Take results:  sudo mkultra fetch NEWDIR         (from /workspace/io/out, before a stop)\n   Local model:   sudo mkultra endpoint set http://127.0.0.1:11434 --model NAME" ;;
+        *)    next="You chose the tiny initramfs-only child (a busybox shell, no OS).\n\n ${byhand}\n\n   Next stage - a full OS without a disk: sudo bash ./install , 'Change settings', step 7: 'In memory'." ;;
     esac
     ui_msg "PROJ-MK-ULTRA ready" "Installation complete - the smoke test passed on this machine.\n\n${next}\n\nEveryday commands:\n  sudo mkultra status | launch | console | stop --all --release\n  sudo mkultra report       (diagnostics bundle)\n  sudo mkultra uninstall    (removes everything it installed)\n\nConfig: ${MK_CONF}\nGuide:  ${MK_PREFIX}/docs/TESTING-GUIDE.md"
     mark done

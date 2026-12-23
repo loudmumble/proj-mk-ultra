@@ -1,0 +1,384 @@
+#!/usr/bin/python3 -I
+"""sandbox.py - the agent's sandbox inside the child, and its audit.
+
+Runs as root in the child:
+  setup   once at boot: work folder, model socket folder, kernel settings
+  enter   run the audit, then a shell (or the command after --) as the agent
+  audit   prove every rule from inside a sandbox and from outside it
+
+The three locks of the SUSPICIOUS framework, all set by systemd-nspawn:
+  identity     a user namespace picked at start; the agent's UID 1000 is an
+               unused number outside, no capabilities, no new privileges
+  filesystem   the root is read-only; only the work folder and /tmp are not
+  syscalls     a deny list on top of nspawn's own allow list
+The agent has no network: its namespace holds the loopback device alone.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+LIB = "/usr/local/lib/mkultra"
+AGENT_ROOT = "/srv/agent"
+RUN = "/run/mkultra"
+IO = f"{RUN}/io"
+MODEL_DIR = f"{RUN}/model"
+AUDIT_FILE = f"{RUN}/audit"
+PACKED_FILES = "/srv/mkultra-files"     # what 'mkultra launch --files' brought
+CONFIG = "/etc/mkultra-child.json"
+DISK_WORKSPACE = "/data/workspace"
+
+SYSCALLS = ("~@privileged @clock @cpu-emulation @obsolete @swap @mount @module "
+            "@debug @reboot @raw-io")
+# parts of the child's /etc that programs need; none of them is secret
+ETC = ("alternatives", "bash.bashrc", "bashrc", "ca-certificates", "crypto-policies",
+       "inputrc", "ld.so.cache", "ld.so.conf", "ld.so.conf.d",
+       "localtime", "pki", "profile", "profile.d", "ssl")
+GPU_NODES = re.compile(r"nvidia.*|dri|kfd")
+
+
+def config():
+    try:
+        with open(CONFIG, encoding="utf-8") as src:
+            return json.load(src)
+    except FileNotFoundError:
+        return {}
+
+
+def cmdline():
+    with open("/proc/cmdline", encoding="utf-8") as src:
+        return src.read().split()
+
+
+def in_memory():
+    return config().get("root") == "ram"
+
+
+def console(text):
+    print(text, flush=True)
+    try:
+        with open("/dev/console", "w", encoding="utf-8") as out:
+            out.write(text + "\r\n")
+    except OSError:
+        pass
+
+
+# ------------------------------------------------------------------ setup ---
+def agent_ids():
+    with open("/etc/passwd", encoding="utf-8") as src:
+        for line in src:
+            field = line.split(":")
+            if field[0] == "agent":
+                return int(field[2]), int(field[3])
+    raise SystemExit("sandbox: the child has no user 'agent'")
+
+
+def setup():
+    uid, gid = agent_ids()
+    os.makedirs(IO, exist_ok=True)
+    os.makedirs(MODEL_DIR, exist_ok=True)
+    os.chown(MODEL_DIR, uid, gid)
+    if not os.path.ismount(IO):
+        if not in_memory() and os.path.ismount("/data") and os.path.isdir(DISK_WORKSPACE) \
+                and not os.path.islink(DISK_WORKSPACE):
+            subprocess.run(["mount", "--bind", DISK_WORKSPACE, IO], check=True)
+            subprocess.run(["mount", "-o", "remount,bind,nosuid,nodev", IO], check=True)
+        else:
+            if not in_memory():
+                console("MKULTRA: no data partition - the agent's work folder is in memory and is lost at stop")
+            # a mount of its own: the root of an in-memory child cannot be
+            # mapped into a user namespace, an ordinary tmpfs can
+            subprocess.run(["mount", "-t", "tmpfs", "-o", "nosuid,nodev,mode=0755,size=50%",
+                            "mkultra-io", IO], check=True)
+    os.chown(IO, uid, gid)
+    for name in ("in", "out"):
+        path = f"{IO}/{name}"
+        # a disk's work folder was the agent's in earlier runs: a link it left
+        # there must not be followed
+        if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
+            os.unlink(path)
+        if not os.path.isdir(path):
+            os.mkdir(path)
+            os.chown(path, uid, gid)
+    if os.path.isdir(PACKED_FILES):
+        for name in os.listdir(PACKED_FILES):   # one by one: each is held twice while it moves
+            subprocess.run(["mv", "-T", "--", f"{PACKED_FILES}/{name}", f"{IO}/in/{name}"], check=True)
+        subprocess.run(["chown", "-hR", f"{uid}:{gid}", f"{IO}/in"], check=True)
+        os.rmdir(PACKED_FILES)
+    # no tunnel devices next to the loopback in a new network namespace
+    write("/proc/sys/net/core/fb_tunnels_only_for_init_net", "2", missing_ok=True)
+    # NVIDIA creates its device nodes from user space, which the agent cannot
+    if os.path.exists("/sys/module/nvidia_uvm") and os.path.exists("/usr/bin/nvidia-modprobe"):
+        subprocess.run(["nvidia-modprobe", "-u", "-c", "0"], check=False)
+
+
+def write(path, text, missing_ok=False):
+    try:
+        with open(path, "w", encoding="ascii") as out:
+            out.write(text)
+    except FileNotFoundError:
+        if not missing_ok:
+            raise
+
+
+# ------------------------------------------------------------------ enter ---
+def nspawn_args(command, tty):
+    args = ["systemd-nspawn", "--quiet", "--register=no", "--keep-unit", "--as-pid2",
+            "--machine=agent", f"--directory={AGENT_ROOT}", "--read-only",
+            "--private-users=pick", "--private-users-ownership=auto",
+            "--private-network", "--no-new-privileges=yes", "--drop-capability=all",
+            f"--system-call-filter={SYSCALLS}",
+            "--link-journal=no", "--resolv-conf=off", "--timezone=off",
+            "--user=agent", "--chdir=/workspace/io",
+            "--bind-ro=/usr", "--tmpfs=/tmp:mode=1777",
+            f"--bind={IO}:/workspace/io:idmap"]
+    for name in ETC:
+        if os.path.exists(f"/etc/{name}") and os.path.lexists(f"{AGENT_ROOT}/etc/{name}"):
+            args.append(f"--bind-ro=/etc/{name}")
+    for name in sorted(os.listdir("/dev")):     # a graphics card handed to the child
+        if GPU_NODES.fullmatch(name):
+            args.append(f"--bind=/dev/{name}")
+    if "mkultra.model=relay" in cmdline():
+        args += [f"--bind-ro={MODEL_DIR}:/run/model",
+                 "--setenv=OPENAI_BASE_URL=http://127.0.0.1:11434/v1",
+                 "--setenv=OLLAMA_HOST=127.0.0.1:11434"]
+    if os.environ.get("TERM"):
+        args.append(f"--setenv=TERM={os.environ['TERM']}")
+    args.append("--console=interactive" if tty else "--console=pipe")
+    return args + [f"{LIB}/inside.py"] + command
+
+
+def start(command, tty=False, **popen):
+    """Start COMMAND in a new sandbox. It runs only after the namespace it is
+    in has been forbidden to create further user namespaces."""
+    proc = subprocess.Popen(nspawn_args(command, tty), **popen)
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline and proc.poll() is None:
+        for pid in sandboxed(proc.pid):
+            # nsenter changes the user namespace alone, so this is still the
+            # child's own /proc; inside, the file is read-only
+            if subprocess.run(["nsenter", "-U", "-t", str(pid), "sh", "-c",
+                               "echo 0 > /proc/sys/user/max_user_namespaces"],
+                              stderr=subprocess.DEVNULL, check=False).returncode == 0:
+                return proc
+        time.sleep(0.05)
+    if proc.poll() is None:
+        proc.kill()
+    return proc
+
+
+def processes():
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            yield int(name)
+
+
+def parent(pid):
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as src:
+            return int(src.read().rpartition(")")[2].split()[1])
+    except (OSError, IndexError):
+        return 0
+
+
+def sandboxed(above=None):
+    """Processes in another user namespace than ours (below process ABOVE)."""
+    own = os.readlink("/proc/self/ns/user")
+    parents = {pid: parent(pid) for pid in processes()}
+    for pid in parents:
+        try:
+            if os.readlink(f"/proc/{pid}/ns/user") == own:
+                continue
+        except OSError:
+            continue
+        up = pid
+        while above is not None and up not in (0, above):
+            up = parents.get(up, 0)
+        if above is None or up == above:
+            yield pid
+
+
+def enter(command):
+    if config().get("sandbox") == "off":
+        raise SystemExit("sandbox: this child was built without the agent sandbox (CHILD_AGENT_SUDO=true)")
+    if not audit(quiet=True):
+        raise SystemExit("sandbox: the audit failed - the agent is not started")
+    proc = start(command, tty=sys.stdin.isatty())
+    while True:
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            pass
+
+
+# ------------------------------------------------------------------ audit ---
+def status_of(pid):
+    with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as src:
+        return dict(line.rstrip("\n").split(":\t", 1) for line in src if ":\t" in line)
+
+
+def check_process(pid, uid):
+    """What the child's kernel says about one process of a sandbox."""
+    bad = []
+    try:
+        status = status_of(pid)
+        with open(f"/proc/{pid}/net/dev", encoding="ascii") as src:
+            devices = [line.split(":")[0].strip() for line in src if ":" in line]
+    except OSError:
+        return bad                              # it has ended meanwhile
+    if status.get("State", "").startswith(("Z", "X")):
+        return bad
+    uids = {int(x) for x in status["Uid"].split()}
+    if uids & {0, uid} or min(uids) < 65536:
+        bad.append(f"runs as UID {sorted(uids)} outside its namespace")
+    for name in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):
+        if int(status[name], 16):
+            bad.append(f"{name}={status[name]}")
+    if status.get("NoNewPrivs") != "1":
+        bad.append("may gain privileges")
+    if status.get("Seccomp") != "2":
+        bad.append("has no syscall filter")
+    if devices != ["lo"]:
+        bad.append(f"sees network devices {devices}")
+    return bad
+
+
+def check_child():
+    """The child outside the sandbox."""
+    out = []
+    words = cmdline()
+    if "mkultra.lockdown=off" not in words:
+        try:
+            with open("/sys/kernel/security/lockdown", encoding="ascii") as src:
+                state = src.read().strip()
+        except OSError:
+            state = "not available"
+        out.append(("the child's kernel is locked down",
+                    "" if "[integrity]" in state or "[confidentiality]" in state else state))
+    if in_memory():
+        with open("/proc/mounts", encoding="utf-8") as src:
+            disks = [line.split()[0] for line in src if line.startswith("/dev/")]
+        out.append(("nothing is mounted from a disk", " ".join(disks)))
+    up = []
+    for name in os.listdir("/sys/class/net"):
+        try:
+            with open(f"/sys/class/net/{name}/flags", encoding="ascii") as src:
+                if name != "lo" and int(src.read(), 16) & 1:
+                    up.append(name)
+        except OSError:
+            pass
+    out.append(("no network device is up", " ".join(up)))
+    with open("/proc/sys/user/max_user_namespaces", encoding="ascii") as src:
+        out.append(("the child itself can still make sandboxes", "" if int(src.read()) else "limit is 0"))
+    return out
+
+
+def run_probe():
+    """probe.py in a sandbox like the agent's; its view and ours of it."""
+    uid, _ = agent_ids()
+    proc = start([f"{LIB}/probe.py"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                 stderr=subprocess.STDOUT)
+    out, results = [], []
+    seen = False
+    for raw in proc.stdout:
+        line = raw.decode("utf-8", "replace").strip()
+        if line == "PROBE-WAITING":             # now look at it from outside
+            seen = True
+            bad = []
+            for pid in sandboxed(proc.pid):
+                # not PID 1 in there: nspawn sets the sandbox up in it, and it
+                # keeps the privileges for that until it is done
+                if status_of(pid).get("NSpid", "").split()[-1:] != ["1"]:
+                    bad += check_process(pid, uid)
+            results.append(("the agent's process, seen from outside", "; ".join(bad)))
+            proc.stdin.write(b"\n")
+            proc.stdin.close()
+        elif line.startswith(("PASS ", "FAIL ")):
+            name, _, detail = line[5:].partition(": ")
+            results.append((name, detail if line[0] == "F" else ""))
+            if line[0] == "F" and not detail:
+                results[-1] = (name, "failed")
+        elif line == "PROBE-DONE":
+            out.append(line)
+        else:
+            out.append(line)
+    proc.wait()
+    if not seen or "PROBE-DONE" not in out:
+        results.append(("the sandbox starts", " | ".join(out[-5:]) or "no output"))
+    return results
+
+
+def audit(quiet=False):
+    if config().get("sandbox") == "off":
+        save("OFF the agent has sudo and no sandbox (CHILD_AGENT_SUDO=true)\n")
+        return True
+    results = []
+    try:
+        results += check_child()
+        uid, _ = agent_ids()
+        bad = []
+        for pid in sandboxed():                 # sandboxes already running
+            try:
+                if status_of(pid).get("NSpid", "").split()[-1:] != ["1"]:
+                    bad += [f"process {pid} {text}" for text in check_process(pid, uid)]
+            except OSError:
+                pass
+        results.append(("every running sandbox process", "; ".join(bad)))
+        results += run_probe()
+    except Exception as err:  # noqa: BLE001 - an audit that cannot run has failed
+        results.append(("the audit runs", f"{type(err).__name__}: {err}"))
+    failed = [(name, detail) for name, detail in results if detail]
+    lines = [f"  FAIL  {n}: {d}" if d else f"  ok    {n}" for n, d in results]
+    head = f"{'FAIL' if failed else 'PASS'} {len(results) - len(failed)} of {len(results)} checks, " \
+           f"{time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}"
+    save("\n".join([head, *lines]) + "\n")
+    if failed:
+        console("MKULTRA-AUDIT-FAIL " + "; ".join(f"{n}: {d}" for n, d in failed)[:2000])
+        stop_everything()
+    elif not quiet:
+        console(f"MKULTRA-AUDIT-PASS {len(results)} checks")
+    return not failed
+
+
+def save(text):
+    os.makedirs(RUN, exist_ok=True)
+    tmp = f"{AUDIT_FILE}.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as out:
+        out.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, AUDIT_FILE)
+
+
+def stop_everything():
+    for pid in list(sandboxed()):
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+    console("MKULTRA: stopping this child, because its sandbox does not hold")
+    # time for the host to read the console and the status
+    subprocess.Popen(["systemd-run", "--quiet", "--on-active=10", "systemctl", "poweroff", "--no-wall"])
+
+
+def main():
+    what = sys.argv[1] if len(sys.argv) > 1 else ""
+    if os.geteuid() != 0:
+        raise SystemExit("sandbox: must run as root in the child")
+    if what == "setup" and len(sys.argv) == 2:
+        setup()
+    elif what == "audit" and len(sys.argv) == 2:
+        sys.exit(0 if audit() else 1)
+    elif what == "enter":
+        rest = sys.argv[2:]
+        if rest and (rest[0] != "--" or len(rest) < 2):
+            raise SystemExit("usage: sandbox.py enter [-- COMMAND [ARG]...]")
+        sys.exit(enter(rest[1:] or ["/bin/bash", "-l"]))
+    else:
+        raise SystemExit("usage: sandbox.py setup | enter [-- COMMAND [ARG]...] | audit")
+
+
+if __name__ == "__main__":
+    main()

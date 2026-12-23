@@ -220,7 +220,7 @@ Choose exactly this for the first test:
 | Step 1: IOMMU / Secure Boot / SSH | Only shown if relevant | Read, Enter |
 | Step 2 of 12: Packages | Packages it will install | **Yes** (1-10 min) |
 | Step 3 of 12: Build the multikernel kernel | Explanation | Enter |
-| Step 3: Which multikernel version | Kernel + kerf must match | **latest** |
+| Step 3: Which multikernel version | Kernel + kerf must match | **pinned** |
 | Step 3: Kernel source location | Where the source goes | Enter (default) |
 | Step 3: Kernel configuration | Base config | **running-local** (plug in the USB disk for stage 2 *before* this) |
 | Step 3: Review configuration? | menuconfig | **No** |
@@ -228,7 +228,7 @@ Choose exactly this for the first test:
 | Step 4 of 12: kerf | Installs the multikernel tool matching the kernel just built | Enter (about a minute) |
 | Step 5 of 12: CPU and memory split | Recommended split | **Use the recommendation** |
 | Step 6 of 12: Devices for the child | GPU/USB/NIC handoff | **Tick nothing**, Enter |
-| Step 7 of 12: Child disk | Disk for the child OS | **none** |
+| Step 7 of 12: Where the child OS lives | In memory, or on a disk of its own | **In memory** (then step 8 asks for the distribution and a password, 5-15 min) |
 | Step 9 of 12: Protection on the host | Watcher etc. | Leave the defaults, Enter |
 | Step 9: Default boot entry | Default in the boot menu | **Keep my current default** |
 | Step 10 | Installs files/services (no screen) | - |
@@ -399,7 +399,7 @@ Menu "PROJ-MK-ULTRA is installed" → **Change settings**. Then:
 |---|---|
 | Step 5: CPU and memory split | Keep the current values - but the child needs about **4G or more** for this stage; choose "my own values" if it has less |
 | Step 6: Devices | Tick nothing |
-| Step 7: Child disk | **No child disk: a full child OS held in memory** |
+| Step 7: Where the child OS lives | **In memory** |
 | Step 8: Child operating system | Kali machine: **Kali Linux rolling**. Arch machine: **Arch Linux** |
 | Step 8: Child login password | a password you will remember (twice) |
 | Step 9: Protection profile | **Test** for the first boot (see below) |
@@ -412,13 +412,37 @@ $ sudo mkultra launch --console
 ```
 
 Press **Enter** for the login prompt `mkultra-agent login:`, log in as
-`agent`. `uname -r` shows the `-mkultra` kernel, `nproc` and `free -g` the
-child's CPUs and memory, `ip link` only `lo`. Leave with **Ctrl+]** then
-**.**, then:
+`agent`: you are in the agent's sandbox. `uname -r` shows the `-mkultra`
+kernel, `nproc` and `free -g` the child's CPUs and memory, `cat /proc/net/dev`
+only `lo`, and `touch /usr/x` fails with "Read-only file system". Leave with
+**Ctrl+]** then **.**, then:
 
 ```
+$ sudo mkultra audit
 $ sudo bash /opt/mkultra/scripts/first-spawn-validate.sh
 $ sudo mkultra stop --all --release
+```
+
+The last part of `mkultra audit`, "The agent's sandbox", must start with
+`PASS`. A line with `FAIL` there means the child refused to run the agent:
+bring back the report.
+
+Then the round trip with files:
+
+```
+$ mkdir ~/mk-in && echo hello > ~/mk-in/a.txt
+$ sudo mkultra launch --files ~/mk-in
+$ sudo mkultra console                 # as agent: cp /workspace/io/in/a.txt /workspace/io/out/b.txt
+$ sudo mkultra fetch ~/mk-out && cat ~/mk-out/b.txt
+$ sudo mkultra stop --all --release
+```
+
+And, with a model server such as Ollama running on this machine:
+
+```
+$ sudo mkultra endpoint set http://127.0.0.1:11434 --model NAME
+$ sudo mkultra launch
+$ sudo mkultra console                 # as agent: curl http://127.0.0.1:11434/v1/models
 ```
 
 3. Now switch the protection on and repeat step 2:
@@ -456,7 +480,7 @@ Menu "PROJ-MK-ULTRA is installed" → **Change settings**. Then:
 |---|---|
 | Step 5: CPU and memory split | Keep the current values (first line) |
 | Step 6: Devices | Tick nothing (stage 3 handles the GPU) |
-| Step 7: Child disk | **your USB disk** (check the size and model!) - the first line of this menu is "No child disk"; move down to the disk |
+| Step 7: Where the child OS lives | **your USB disk** (check the size and model!) - the first line of this menu is "In memory"; move down to the disk |
 | Step 7: Child filesystem | the "different from the host (recommended)" option |
 | Step 7: Child root size | Enter (20G) |
 | Step 7: ERASE /dev/sdX | type `WIPE-sdX` exactly as shown, Enter |
@@ -616,7 +640,7 @@ Look at the first `✗` line in the output.
 | `kerf init failed`, other reasons | bring back the report - `kerf.log` in it has kerf's exact message |
 | `kerf init failed` + `Cannot allocate memory` | `sudo mkultra config set SMOKE_MEMORY 2G`, then `sudo mkultra smoke-test`; also `sudo mkultra pool probe` |
 | `kerf load failed` | Secure Boot on? (turn it off). Otherwise bring back the report. |
-| `went to 'failed' after start` / `did not become active` | Bring back the report (the child console log is in it). If you chose the *pinned* kernel, rebuild with *latest* (installer, step 3) - kernel and kerf versions must match. |
+| `went to 'failed' after start` / `did not become active` | Bring back the report (the child console log is in it). If you chose the *latest* kernel, rebuild with *pinned* (installer, step 3) - kernel and kerf versions must match. |
 | `busybox not found` | Kali: `sudo apt install busybox-static`; Arch: `sudo pacman -S busybox` |
 
 After a change, rerun just the test: `sudo mkultra smoke-test`.

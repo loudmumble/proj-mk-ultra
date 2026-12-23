@@ -9,9 +9,8 @@
 #
 # Usage: sudo pre-install/build-multikernel.sh [options]
 #   --src DIR            source tree            (config KERNEL_SRC, /opt/multikernel/linux)
-#   --track latest|pinned  latest = upstream master, the version current kerf releases
-#                        are developed against (default); pinned = KERNEL_PINNED_COMMIT,
-#                        the reference build (kerf is then installed from the same date)
+#   --track pinned|latest  pinned = KERNEL_PINNED_COMMIT, the kernel this project is
+#                        tested with (default); latest = upstream master
 #   --commit SHA         pinned commit          (config KERNEL_PINNED_COMMIT)
 #   --base running|running-local|defconfig
 #                        running       = full distro config (safest, slowest)

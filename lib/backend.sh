@@ -448,6 +448,22 @@ mk_instance_load() { # NAME KERNEL INITRD CMDLINE
     return 1
 }
 
+# Run an interactive kerf console command with the child's output filtered
+# (lib/console-filter.py): the child chooses those bytes, and a terminal
+# obeys some of them. Without python3 nothing is attached (never raw).
+# Returns kerf's exit code; 2 when the filter cannot run.
+mk_console_filtered() { # KERF ARGS...
+    local py="" p
+    for p in "${MK_PREFIX}/venv/bin/python3" "$(command -v python3 2>/dev/null)"; do
+        [ -n "${p}" ] && [ -x "${p}" ] && { py="${p}"; break; }
+    done
+    if [ -z "${py}" ] || [ ! -f "${MK_ROOT}/lib/console-filter.py" ]; then
+        mk_err "cannot attach safely: python3 or ${MK_ROOT}/lib/console-filter.py is missing. Follow the filtered log instead: sudo mkultra console --log"
+        return 2
+    fi
+    "${py}" -I "${MK_ROOT}/lib/console-filter.py" --charset "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" -- "$@"
+}
+
 mk_instance_start() { # NAME [console]
     local name="$1" console="${2:-}" st i
     if [ "${console}" = console ] && mk_is_tty; then
@@ -456,7 +472,7 @@ mk_instance_start() { # NAME [console]
             mk_info "starting ${name} with console attached (detach: Ctrl+] then .)"
             mkdir -p "${MK_LOG_DIR}"
             echo "[$(date '+%F %T')] kerf start --console ${name}" >> "${MK_KERF_LOG}"
-            "${k}" start --console "${name}"; rc=$?
+            mk_console_filtered "${k}" start --console "${name}"; rc=$?
             # back from the console (detached, or the start failed)
             st=$(mk_instance_status "${name}")
             if [ "${st}" = active ]; then mk_console_capture "${name}"; mk_ok "instance ${name} is running (status: active)"; return 0; fi
@@ -480,7 +496,7 @@ mk_instance_start() { # NAME [console]
                     systemctl stop "mkultra-console-${name}.service" 2>/dev/null || true
                     [ -f "${log}" ] && { echo "--- early console output ---"; tail -n 25 "${log}" | cat -v; echo "---"; }
                     mk_info "attaching to ${name}. Press Enter for a login prompt. Detach: Ctrl+] then ."
-                    "${k}" console "${name}" || true
+                    mk_console_filtered "${k}" console "${name}" || true
                     [ "$(mk_instance_status "${name}")" = active ] && mk_console_capture "${name}" >/dev/null
                 fi
                 return 0 ;;
@@ -537,6 +553,7 @@ mk_console_capture() {
 mk_instance_stop() { # NAME
     local name="$1" i
     mk_instance_exists "${name}" || { mk_info "${name}: not present"; return 0; }
+    [ "${name}" = mkultra-smoke ] || mk_relay_stop
     mk_info "stopping ${name} (status: $(mk_instance_status "${name}"))"
     if [ "$(mk_instance_status "${name}")" = active ]; then
         mk_kerf kill "${name}" || true
@@ -809,7 +826,7 @@ mk_child_cmdline() {
     elif [ -n "${CHILD_ROOT_DEVICE:-}" ]; then root="root=${CHILD_ROOT_DEVICE}"; fi
     # rd.luks=0 etc only matter for CHILD_INITRD_BUILDER=distro: a host-built
     # initramfs must not wait for the HOST's encrypted/LVM root.
-    echo "${root} rootfstype=${CHILD_ROOT_FS:-ext4} rw rootwait console=mktty0 rd.luks=0 luks=0 rd.lvm=0 rd.md=0 $(mk_child_hardening) ${CHILD_CMDLINE_EXTRA:-}" | tr -s ' ' | sed 's/^ //;s/ $//'
+    echo "${root} rootfstype=${CHILD_ROOT_FS:-ext4} rw rootwait console=mktty0 rd.luks=0 luks=0 rd.lvm=0 rd.md=0 $(mk_child_hardening) $(mk_child_words) ${CHILD_CMDLINE_EXTRA:-}" | tr -s ' ' | sed 's/^ //;s/ $//'
 }
 
 # The child KERNEL is the isolation boundary: nothing below it confines it
@@ -824,6 +841,145 @@ mk_child_hardening() {
     if mk_kconfig_has "${kv}" CONFIG_MODULE_SIG_ALL=y; then out+="module.sig_enforce=1 "
     else mk_warn "kernel ${kv} modules are not signed (CONFIG_MODULE_SIG_ALL) - cannot enforce module signatures in the child"; fi
     echo "${out% }"
+}
+
+# ----------------------------------------------------- agent sandbox ---
+# The child's side of child/: installed offline into a child root that has
+# not run yet (plain files and links, nothing is executed from it).
+mk_child_install_sandbox() { # ROOT ram|disk
+    local r="$1" mode="$2" lib="$1/usr/local/lib/mkultra" src="${MK_ROOT}/child" a d f u state=on want
+    [ -x "${r}/usr/bin/systemd-nspawn" ] || { mk_err "the child has no systemd-nspawn (package systemd-container)"; return 1; }
+    [ -x "${r}/usr/bin/python3" ] || { mk_err "the child has no python3"; return 1; }
+    [ "${CHILD_AGENT_SUDO:-false}" = true ] && state=off
+    mkdir -p "${lib}" "${r}/etc/sudoers.d" "${r}/etc/systemd/system"/{multi-user,timers}.target.wants || return 1
+    chmod 0755 "${r}/usr/local/lib" "${lib}"
+    install -m 0755 "${src}/sandbox.py" "${src}/inside.py" "${src}/probe.py" "${src}/broker.py" "${src}/login" "${lib}/" || return 1
+    install -m 0644 "${src}/mkvsock.py" "${lib}/" || return 1
+    printf '{"root": "%s", "sandbox": "%s"}\n' "${mode}" "${state}" > "${r}/etc/mkultra-child.json" || return 1
+    for u in "${src}"/units/*; do
+        f="$(basename "${u}")"; want=multi-user; [[ "${f}" == *.timer ]] && want=timers
+        install -m 0644 "${u}" "${r}/etc/systemd/system/${f}" || return 1
+        ln -sfn "../${f}" "${r}/etc/systemd/system/${want}.target.wants/${f}" || return 1
+    done
+    if [ "${state}" = on ]; then
+        printf '%s\n' '# PROJ-MK-ULTRA: the login shell of agent, nothing else' \
+            'agent ALL=(root) NOPASSWD: /usr/local/lib/mkultra/sandbox.py enter' > "${r}/etc/sudoers.d/20-mkultra-sandbox" || return 1
+        chmod 0440 "${r}/etc/sudoers.d/20-mkultra-sandbox"
+        usermod -R "${r}" -s /usr/local/lib/mkultra/login agent || return 1
+    fi
+    # The root the agent sees: empty but for links into /usr, which is
+    # mounted read-only when it starts, and an /etc without secrets.
+    a="${r}/srv/agent"
+    rm -rf --one-file-system "${a}"
+    mkdir -p "${a}"/{usr,etc,proc,sys,dev,run/model,tmp,var/tmp,root,home,workspace/io} || return 1
+    for d in bin sbin lib lib32 lib64 libx32; do
+        [ -L "${r}/${d}" ] && cp -P "${r}/${d}" "${a}/${d}"
+    done
+    awk -F: '$1=="agent"{print $3, $4}' "${r}/etc/passwd" > "${a}/etc/ids" && read -r d f < "${a}/etc/ids"; rm -f "${a}/etc/ids"
+    printf 'root:x:0:0::/root:/usr/sbin/nologin\nagent:x:%s:%s::/workspace/io:/bin/bash\nnobody:x:65534:65534::/:/usr/sbin/nologin\n' "${d:-1000}" "${f:-1000}" > "${a}/etc/passwd"
+    printf 'root:x:0:\nagent:x:%s:\nnogroup:x:65534:\n' "${f:-1000}" > "${a}/etc/group"
+    printf '127.0.0.1 localhost agent\n::1 localhost\n' > "${a}/etc/hosts"
+    printf 'agent\n' > "${a}/etc/hostname"
+    printf 'hosts: files\n' > "${a}/etc/nsswitch.conf"
+    printf '# no network\n' > "${a}/etc/resolv.conf"
+    printf '%032d\n' 1 > "${a}/etc/machine-id"
+    cp -L "${r}/usr/lib/os-release" "${a}/etc/os-release" 2>/dev/null || echo 'ID=agent' > "${a}/etc/os-release"
+    # places for the parts of the child's own /etc that programs need (ETC in
+    # sandbox.py): they are mounted at start, so package updates show up
+    for f in $(sed -n '/^ETC = (/,/)/p' "${src}/sandbox.py" | grep -oE '"[^"]+"' | tr -d '"'); do
+        [ -e "${r}/etc/${f}" ] || [ -L "${r}/etc/${f}" ] || continue
+        if [ -d "${r}/etc/${f}" ] && [ ! -L "${r}/etc/${f}" ]; then mkdir -p "${a}/etc/${f}"; else : > "${a}/etc/${f}"; fi
+    done
+    chown -Rh 0:0 "${a}" "${lib}"
+    find "${a}" -type d -exec chmod 0755 {} +; find "${a}" -type f -exec chmod 0644 {} +
+    mk_ok "agent sandbox installed (${state})"
+}
+
+# ------------------------------------------------- files, model, audit ---
+# lib/child-link.py and lib/model-relay.py: the only programs that talk to
+# the child over its socket. They dial; nothing here listens for a child.
+mk_py() { # SCRIPT ARGS... - with a python3 that is not influenced by the caller
+    local p
+    for p in /usr/bin/python3 "${MK_PREFIX}/venv/bin/python3" "$(command -v python3 2>/dev/null)"; do
+        [ -n "${p}" ] && [ -x "${p}" ] && { ${MK_PY_TIMEOUT:+timeout "${MK_PY_TIMEOUT}"} "${p}" -I -B "$@"; return; }
+    done
+    mk_err "python3 is missing"; return 127
+}
+
+# a model server of this host is to be offered to the agent
+mk_model_on_host() { case "${MODEL_ENDPOINT:-}" in ''|child) return 1 ;; *) return 0 ;; esac; }
+
+# what the child's own programs need to know (read from /proc/cmdline there)
+mk_child_words() {
+    local out=""
+    [ "${CHILD_LOCKDOWN:-integrity}" = none ] && out+="mkultra.lockdown=off "
+    mk_model_on_host && out+="mkultra.model=relay "
+    echo "${out% }"
+}
+
+# Refuse to start a child next to a program of this host that listens on a
+# vsock port: the child could connect to it.
+mk_vsock_listeners_ok() {
+    local l
+    mk_have ss || { mk_warn "ss (iproute2) is missing - cannot check for programs that listen on vsock"; return 0; }
+    l="$(ss -H -l -p --vsock 2>/dev/null | grep . || true)"
+    [ -z "${l}" ] && return 0
+    mk_err "a program on this host listens for vsock connections, and a child could reach it - stop it first:"
+    sed 's/^/      /' <<< "${l}" >&2
+    return 1
+}
+
+# mk_files_image DIR IMAGE - IMAGE plus the files of DIR, as a new private
+# file; prints its name, the number of files and their size in bytes.
+mk_files_image() {
+    local dir="$1" image="$2" out note
+    mkdir -p "${MK_RUN}" && out="$(umask 077; mktemp "${MK_RUN}/initrd.XXXXXX")" && note="$(mktemp)" || return 1
+    if { cat "${image}" && mk_py "${MK_ROOT}/lib/child-link.py" pack "${dir}" 2> "${note}"; } > "${out}"; then
+        grep -v '^[0-9]* [0-9]*$' "${note}" >&2
+        echo "${out} $(tail -n 1 "${note}")"
+        rm -f "${note}"; return 0
+    fi
+    cat "${note}" >&2; rm -f "${out}" "${note}"
+    mk_err "could not pack ${dir} for the child"
+    return 1
+}
+
+mk_child_status() { # NAME - the child's last audit result, as text it chose
+    local id; id="$(mk_instance_id "$1")"
+    [[ "${id}" =~ ^[0-9]+$ ]] || return 1
+    MK_PY_TIMEOUT=20 mk_py "${MK_ROOT}/lib/child-link.py" status "${id}" 2>/dev/null
+}
+
+# After a start: 0 the sandbox is proven, 1 it failed, 2 no answer in time
+mk_child_wait_audit() { # NAME
+    local name="$1" end text=""
+    end=$(( $(date +%s) + ${CHILD_AUDIT_WAIT:-60} ))
+    mk_info "waiting for the child to prove its sandbox (up to ${CHILD_AUDIT_WAIT:-60}s)"
+    while [ "$(date +%s)" -lt "${end}" ] && [ "$(mk_instance_status "${name}")" = active ]; do
+        text="$(mk_child_status "${name}")"
+        case "${text}" in
+            PASS*) mk_ok "sandbox audit in the child: $(head -n 1 <<< "${text}")"; return 0 ;;
+            OFF*)  mk_warn "sandbox: ${text}"; return 0 ;;
+            FAIL*) mk_err "the sandbox audit in the child failed:"; grep -v '^  ok ' <<< "${text}" | sed 's/^/      /' >&2; return 1 ;;
+        esac
+        sleep 2
+    done
+    return 2
+}
+
+mk_relay_start() { # NAME
+    local id; id="$(mk_instance_id "$1")"
+    mk_relay_stop
+    mk_model_on_host || return 0
+    [[ "${id}" =~ ^[0-9]+$ ]] || return 1
+    ( umask 077; printf 'MKULTRA_CID=%s\nMODEL_ENDPOINT=%s\nMODEL_NAMES="%s"\n' "${id}" "${MODEL_ENDPOINT}" "${MODEL_NAMES}" > "${MK_RUN}/relay.env" )
+    if systemctl start mkultra-relay.service 2>/dev/null; then mk_ok "the agent can use ${MODEL_NAMES} at ${MODEL_ENDPOINT} (inside: http://127.0.0.1:11434)"
+    else mk_warn "the model relay did not start - look: journalctl -u mkultra-relay"; fi
+}
+mk_relay_stop() {
+    [ -f "${MK_RUN}/relay.env" ] || return 0
+    systemctl stop mkultra-relay.service 2>/dev/null || true
+    rm -f "${MK_RUN}/relay.env"
 }
 
 # ------------------------------------------------------------ smoke test ---
@@ -874,7 +1030,9 @@ EOF
 
 # Memory an in-memory child root needs (MiB): the unpacked image lives on a
 # tmpfs limited to half of the child's memory, plus room to run.
-mk_ramroot_need_mib() { echo $(( ${CHILD_RAMROOT_MIB:-0} * 5 / 2 + 512 )); }
+# Files brought along (MK_LAUNCH_FILES_MIB) are held twice while they are
+# moved to the work folder, which has the same limit of its own.
+mk_ramroot_need_mib() { echo $(( ${CHILD_RAMROOT_MIB:-0} * 5 / 2 + 512 + ${MK_LAUNCH_FILES_MIB:-0} * 5 / 2 )); }
 
 # Size of the movable zone right now (MiB), 0 when there is none / unknown.
 mk_movable_mib() {
@@ -989,7 +1147,7 @@ mk_launch_validate() {
 # ---------------------------------------------------------------- launch ---
 # mk_launch agent|smoke [console]
 mk_launch() {
-    local profile="${1:-agent}" console="${2:-}" name cpus mem devs kernel initrd cmdline
+    local profile="${1:-agent}" console="${2:-}" name cpus mem devs kernel initrd cmdline packed=""
     mk_detect_load
     mk_name_ok "${INSTANCE_NAME:-agent}" || { mk_err "INSTANCE_NAME may only contain letters, digits, _ and - (max 32)"; return 1; }
     case "${profile}" in
@@ -1044,6 +1202,10 @@ mk_launch() {
             mk_launch_validate "${cpus}" "${mem}" || return 1
             devs="$(mk_devices_resolve "$(mk_child_devices)")" || return 1
             kernel=$(mk_child_kernel) || { mk_err "no multikernel kernel image found (HOST_KERNEL_VERSION=${HOST_KERNEL_VERSION:-unset})"; return 1; }
+            if [ -n "${MK_LAUNCH_FILES:-}" ] && [ "${CHILD_ROOT_MODE:-disk}" != ram ]; then
+                mk_err "--files works with an in-memory child only (this one is '${CHILD_ROOT_MODE:-disk}')"; return 1
+            fi
+            mk_vsock_listeners_ok || return 1
             if [ "${CHILD_ROOT_MODE:-disk}" = ram ]; then
                 # the whole child OS as an initramfs (install-child-kernel.sh --ram)
                 initrd="${CHILD_INITRD_PATH:-$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}")}"
@@ -1051,7 +1213,18 @@ mk_launch() {
                 # no root= : the kernel then keeps the unpacked image on a tmpfs, limited to half of the child's memory
                 local rneed; rneed="$(mk_ramroot_need_mib)"
                 [ "$(mk_size_mib "${mem}" 2>/dev/null || echo 0)" -ge "${rneed}" ] || { mk_err "CHILD_MEMORY=${mem} is too small for the in-memory root (${CHILD_RAMROOT_MIB:-?} MiB unpacked): give the child at least $(( (rneed + 1023) / 1024 ))G"; return 1; }
-                cmdline="$(echo "console=mktty0 rdinit=/init rw $(mk_child_hardening) ${CHILD_CMDLINE_EXTRA:-}" | tr -s ' ' | sed 's/ $//')"
+                if [ -n "${MK_LAUNCH_FILES:-}" ]; then
+                    [ -n "${CHILD_SANDBOX:-}" ] || { mk_err "this child image was built before files could be brought along - build it again: sudo bash ${MK_ROOT}/pre-install/install-child-kernel.sh --ram"; return 1; }
+                    packed="$(mk_files_image "${MK_LAUNCH_FILES}" "${initrd}")" || return 1
+                    local fcount fbytes; read -r packed fcount fbytes <<< "${packed}"
+                    initrd="${packed}"; MK_LAUNCH_FILES_MIB=$(( fbytes / 1048576 ))
+                    rneed="$(mk_ramroot_need_mib)"
+                    if [ "$(mk_size_mib "${mem}")" -lt "${rneed}" ]; then
+                        rm -f "${packed}"; mk_err "with ${MK_LAUNCH_FILES_MIB} MiB of files the child needs at least $(( (rneed + 1023) / 1024 ))G (it has ${mem})"; return 1
+                    fi
+                    mk_info "${fcount} file(s) from ${MK_LAUNCH_FILES} go to /workspace/io/in in the child"
+                fi
+                cmdline="$(echo "console=mktty0 rdinit=/init rw $(mk_child_hardening) $(mk_child_words) ${CHILD_CMDLINE_EXTRA:-}" | tr -s ' ' | sed 's/ $//')"
             elif [ "${CHILD_ROOT_MODE:-disk}" = initramfs ]; then
                 initrd="${CHILD_INITRD_PATH:-${MK_STATE}/smoke/initramfs.img}"
                 [ -f "${initrd}" ] || mk_build_smoke_initrd || return 1
@@ -1065,6 +1238,15 @@ mk_launch() {
             ;;
         *) mk_err "unknown profile: ${profile}"; return 1 ;;
     esac
+    local rc=0
+    _mk_launch_start || rc=$?
+    # the files are in the child's memory now, or nowhere
+    [ -z "${packed}" ] || rm -f "${packed}"
+    return "${rc}"
+}
+
+# second half of mk_launch, with its variables
+_mk_launch_start() {
     mk_step "Launching ${profile} instance '${name}'"
     mk_mount_sysfs
     # An earlier child whose CPUs never stopped: the kernel has kept its
@@ -1117,6 +1299,7 @@ mk_launch() {
     fi
     mk_instance_create "${name}" "${cpus}" "${mem}" "${devs}" || return 1
     mk_instance_load "${name}" "${kernel}" "${initrd}" "${cmdline}" || { mk_instance_stop "${name}" >/dev/null 2>&1; return 1; }
+    [ -z "${packed}" ] || rm -f "${packed}"
     # a child that did not come up is removed again (the pool stays, the
     # console log and the kerf log keep the evidence)
     mk_instance_start "${name}" "${console}" || { mk_instance_stop "${name}" >/dev/null 2>&1; return 1; }
@@ -1126,8 +1309,21 @@ mk_launch() {
         if mk_console_alive "${name}" "${MK_ALIVE_WAIT:-15}"; then mk_ok "the child is printing to its console (it is running)"
         else mk_warn "no console output from ${name} after ${MK_ALIVE_WAIT:-15}s - its kernel may not have come up. Look: sudo mkultra console --log ; sudo dmesg | tail -40"; fi
     fi
-    mkdir -p "${MK_RUN}"; echo "${name}" > "${MK_RUN}/active-instance"
+    mkdir -p "${MK_RUN}"; echo "${name}" > "${MK_RUN}/active-instance"; rm -f "${MK_RUN}/fetched-${name}"
     [ "${profile}" = agent ] && echo "${cpus}|${mem}|$(mk_child_devices)" > "${MK_RUN}/active-instance.res"
+    if [ "${profile}" = agent ] && [ -n "${CHILD_SANDBOX:-}" ] && [ "${MK_DRY_RUN:-0}" != 1 ]; then
+        mk_relay_start "${name}"
+        if [ -z "${console}" ]; then
+            local proven=0; mk_child_wait_audit "${name}" || proven=$?
+            if [ "${proven}" = 1 ]; then
+                mk_instance_stop "${name}"; rm -f "${MK_RUN}/active-instance" "${MK_RUN}/active-instance.res"
+                mk_err "the child was stopped: the agent is not run without its sandbox"
+                return 1
+            elif [ "${proven}" = 2 ]; then
+                mk_warn "the child has not reported its audit yet - it starts no agent before that. Look: sudo mkultra audit"
+            fi
+        fi
+    fi
     mk_log INFO "launched ${profile} instance ${name} (cpus ${cpus}, ${mem}, devices '${devs}')"
     return 0
 }

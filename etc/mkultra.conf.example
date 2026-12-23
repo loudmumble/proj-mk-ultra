@@ -57,8 +57,9 @@ AUTOLAUNCH_MAX_FAILURES="2"      # then autolaunch pauses until: mkultra autolau
 
 # ---- Kernel build --------------------------------------------------------------------
 KERNEL_SRC="/opt/multikernel/linux"
-KERNEL_TRACK="latest"            # latest (upstream master + latest kerf) | pinned (commit below + kerf of the same date)
-KERNEL_PINNED_COMMIT="4bc24ec0b394"
+KERNEL_TRACK="pinned"            # pinned (commit below + KERF_PINNED_RELEASE) | latest (upstream master + latest kerf)
+KERNEL_PINNED_COMMIT="af74898a6646"   # upstream tag v7.0-mk6
+KERF_PINNED_RELEASE="0.6.0"      # the kerf release that goes with it
 KERNEL_BUILT_COMMIT=""           # recorded by the build
 KERNEL_BUILT_DATE=""
 KERNEL_BASE_CONFIG="running"     # running | running-local | defconfig
@@ -77,11 +78,20 @@ AUTO_RELAUNCH_AFTER_DESTROY="false"
 PRESERVE_USER_DATA="true"
 PRESERVE_ON_AUTO_DESTROY="false" # true: the automatic response also mounts (read-only) and archives the child's /data
 CHILD_LOCKDOWN="integrity"       # child kernel lockdown: integrity | confidentiality | none
-CHILD_AGENT_SUDO="false"         # true: 'agent' may sudo inside the child (root there can attack the child kernel)
+CHILD_AGENT_SUDO="false"         # true: no sandbox, and 'agent' may sudo inside the child (root there can attack the child kernel)
 ALLOW_DEVICES_WITHOUT_IOMMU="false"  # true: hand devices over with no DMA protection (child can reach all host memory)
 CONSOLE_LOG_MAX_MB="64"          # cap on the captured child console log
 MODULE_SIGNING_ENFORCE="false"
-NSPAWN_IN_CHILD="false"
+CHILD_SANDBOX=""                 # on | off, recorded when the child OS is built: the agent's sandbox in it
+CHILD_AUDIT_WAIT="60"            # seconds a launch waits for the child to prove its sandbox
+
+# ---- Files and model -------------------------------------------------------------------
+# Set the two MODEL_ keys with: sudo mkultra endpoint set ... (it checks them)
+MODEL_ENDPOINT=""                # "" none | child (a model server inside the child) |
+                                 # http://127.0.0.1:PORT or unix:/path (a model server on this host).
+                                 # Nothing beyond this machine is accepted.
+MODEL_NAMES=""                   # the models the agent may use there
+FETCH_MAX_MB="1024"              # most that 'mkultra fetch' takes from the child
 
 # ---- Updates (all off by default) -------------------------------------------------------
 AUTO_UPDATE_MAINSTREAM="false"

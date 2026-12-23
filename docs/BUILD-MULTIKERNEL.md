@@ -35,7 +35,7 @@ bootloader specifics this deployment requires.
 
 | Piece | Location | Purpose |
 |-------|----------|---------|
-| **Pinned commit** | `4bc24ec0b394` | The exact upstream source the validated kernel `7.0.0-mk2-g4bc24ec0b394` was built from. The build script checks out this commit — upstream drift cannot change what you build. |
+| **Pinned commit** | `af74898a6646` (tag `v7.0-mk6`) | The upstream source this project is written and tested against, together with kerf 0.6.0. The build script checks out this commit — upstream drift cannot change what you build. |
 | **Config fragment** | `config/multikernel-proj-mk-ultra.fragment` | The required CONFIG_* deltas, merged via `scripts/kconfig/merge_config.sh`. Never edit upstream files. |
 | **Build script** | `pre-install/build-multikernel.sh` | Fetches the pin → merges the fragment → verifies required flags → builds → installs → creates the BLS boot entry → rebuilds initramfs. |
 | Fork policy | — | **Deferred.** No fork while requirements are config-only. A fork (or patch-queue) is needed only if the multikernel core itself requires source changes. Upstream contribution of the integration is the long-term path. |
@@ -67,7 +67,7 @@ sudo pre-install/build-multikernel.sh --menuconfig --config-only   # review, don
 
 What it does:
 
-1. clone `multikernel/linux` and check out the chosen track: `--track latest` (upstream master, the default - the kernel current kerf releases are developed against) or `--track pinned` (`KERNEL_PINNED_COMMIT`, the reference build). Apply `patches/*.patch` (idempotent; on `latest` a patch that no longer applies is skipped with a warning). The built commit and its date are recorded so the installer can install the matching kerf
+1. clone `multikernel/linux` and check out the chosen track: `--track pinned` (`KERNEL_PINNED_COMMIT`, the default) or `--track latest` (upstream master; it has since renamed the child console, which this project does not follow yet). Apply `patches/*.patch` (idempotent; on `latest` a patch that no longer applies is skipped with a warning). The built commit and its date are recorded so the installer can install the matching kerf
 2. base config from the **running kernel** (upstream's recommended path - keeps your root filesystem, dm-crypt, NVMe and GPU drivers; v1 used vanilla `defconfig`, which lacks e.g. btrfs), clear distro signing-key paths, `LOCALVERSION=-mkultra`
 3. merge `config/multikernel-proj-mk-ultra.fragment`, then enable the child's disk/filesystem drivers from `config/child-drivers.list` as modules wherever the base config has them off (includes the `MEMORY_HOTPLUG` / `MEMORY_HOTREMOVE` / `CONTIG_ALLOC` dependencies without which `CONFIG_MULTIKERNEL` is silently dropped, plus `CONFIG_MKTTY` and both Intel and AMD IOMMU)
 4. verify every required option and that this host's root filesystem driver is present
