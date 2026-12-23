@@ -260,7 +260,7 @@ mk_config_set() {
 # old settings or the new ones, never a mix. Returns 1 (file untouched)
 # when the new file could not be written.
 mk_config_set_many() {
-    local f="${MK_CONF}" tmp key val i n=$# args=("$@") lines="" keys=" "
+    local f="${MK_CONF}" tmp key val i n=$# args=("$@") lines="" keys=" " fd="" rc=0
     [ $(( n % 2 )) -eq 0 ] && [ "${n}" -ge 2 ] || mk_die "mk_config_set_many: KEY VALUE pairs expected"
     for (( i=0; i<n; i+=2 )); do
         key="${args[i]}"; val="${args[i+1]}"
@@ -273,6 +273,18 @@ mk_config_set_many() {
     done
     if [ "${MK_DRY_RUN:-0}" = 1 ] && [ "${MK_DRY_RUN_CONFIG:-0}" = 1 ]; then echo "  [dry-run] set${keys}in ${f}"; return 0; fi
     mkdir -p "$(dirname "${f}")" || { mk_err "cannot create $(dirname "${f}")"; return 1; }
+    # one writer at a time: another one's change must not be lost
+    if mk_have flock && exec {fd}< "$(dirname "${f}")"; then
+        flock -w 60 "${fd}" || { exec {fd}<&-; mk_err "another command is still writing ${f} - nothing was changed"; return 1; }
+    fi
+    _mk_config_write || rc=1
+    [ -z "${fd}" ] || exec {fd}<&-
+    [ "${rc}" = 0 ] || return 1
+    for (( i=0; i<n; i+=2 )); do printf -v "${args[i]}" '%s' "${args[i+1]}"; done
+    return 0
+}
+# the part of mk_config_set_many that reads and writes, with its variables
+_mk_config_write() {
     [ -f "${f}" ] || { : > "${f}" && chmod 0644 "${f}"; } || { mk_err "cannot write ${f}"; return 1; }
     tmp="$(mktemp "${f}.XXXXXX")" || { mk_err "cannot write ${f}"; return 1; }
     # lines passed via the environment: awk -v would interpret the escapes
@@ -281,8 +293,6 @@ mk_config_set_many() {
         { k = $0; if (k ~ /^[A-Z][A-Z0-9_]*=/) { sub(/=.*/, "", k); if (k in want) { if (!(k in done)) { print want[k]; done[k] = 1 }; next } } print }
         END { for (i = 1; i <= m; i++) if (!(order[i] in done)) { print want[order[i]]; done[order[i]] = 1 } }' "${f}" > "${tmp}" \
         && chmod 0644 "${tmp}" && mv -f "${tmp}" "${f}" || { rm -f "${tmp}"; mk_err "could not save to ${f} - nothing was changed"; return 1; }
-    for (( i=0; i<n; i+=2 )); do printf -v "${args[i]}" '%s' "${args[i+1]}"; done
-    return 0
 }
 
 mk_config_get() {

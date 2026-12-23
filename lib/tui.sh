@@ -307,21 +307,9 @@ tui_preset_save() { # cpus mem devs
 # PASSTHROUGH_PCI_DEVICES line is emptied with them: otherwise an empty
 # CHILD_DEVICES would bring the old list back (mk_legacy_config_map).
 tui_config_commit() { # cpus mem devs
-    local tmp k ok=1
-    tmp="$(mktemp "${MK_CONF}.tui.XXXXXX")" || return 1
-    cp -p "${MK_CONF}" "${tmp}" || { rm -f "${tmp}"; return 1; }
-    (
-        mk_config_set CHILD_CPUS "$1" "${tmp}" && mk_config_set CHILD_MEMORY "$2" "${tmp}" && mk_config_set CHILD_DEVICES "$3" "${tmp}" || exit 1
-        if grep -q '^PASSTHROUGH_PCI_DEVICES=' "${tmp}"; then mk_config_set PASSTHROUGH_PCI_DEVICES "" "${tmp}" || exit 1; fi
-    ) >/dev/null 2>&1 || ok=0
-    if [ "${ok}" = 1 ]; then
-        for k in "CHILD_CPUS=$1" "CHILD_MEMORY=$2" "CHILD_DEVICES=$3"; do
-            [ "$(mk_config_get "${k%%=*}" "${tmp}")" = "${k#*=}" ] || ok=0
-        done
-    fi
-    [ "${ok}" = 1 ] && bash -n "${tmp}" 2>/dev/null && mv -f "${tmp}" "${MK_CONF}" && return 0
-    rm -f "${tmp}"
-    return 1
+    local pairs=(CHILD_CPUS "$1" CHILD_MEMORY "$2" CHILD_DEVICES "$3")
+    ! grep -q '^PASSTHROUGH_PCI_DEVICES=' "${MK_CONF}" || pairs+=(PASSTHROUGH_PCI_DEVICES "")
+    ( mk_config_set_many "${pairs[@]}" ) >/dev/null 2>&1
 }
 
 tui_save_default() { # cpus mem devs

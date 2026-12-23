@@ -1136,7 +1136,13 @@ eq "a stop of the same run" "$(rt rt_same)" "0:kerf unload kerf delete "
 eq "a fetch counts for its own run only" "$(rt rt_notes | tr '\n' ' ')" "yes no "
 eq "a running child is asked for its audit every time" "$(rt rt_proven | tr '\n' ' ')" "0 1:2 "
 eq "the proof of a successor is not the proof of this launch" "$(rt rt_swapped)" "3"
-rt_withdraw() { : > "${MK_RUN}/relay.env"; mk_config_set_many() { ls "${MK_RUN}" | grep -c relay.env; }; ( mk_endpoint_withdraw MODEL_ENDPOINT "" ); }
+rt_undo() { mk_instance_stop() { return "${stuck}"; }; : > "${MK_RUN}/active-instance"; stuck=1; mk_run_undo agent A; echo "$?:$(ls "${MK_RUN}" | grep -c active-instance)"; stuck=0; mk_run_undo agent A; echo "$?:$(ls "${MK_RUN}" | grep -c active-instance)"; }
+rt_left() { : > "${MK_RUN}/relay.env"; systemctl() { [ "$1" = is-active ]; }; MODEL_ENDPOINT="" MODEL_NAMES=""; mk_relay_left_over && echo left; rm "${MK_RUN}/relay.env"; mk_relay_left_over || echo none; }
+rt_conf() { local i; MK_CONF="${MK_RUN}/c/x.conf"; mkdir "${MK_RUN}/c"; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do mk_config_set_many "KEY_${i}" "${i}" & done; wait; grep -c '^KEY_' "${MK_CONF}"; }
+eq "a child that could not be stopped stays on record" "$(rt rt_undo | tr '\n' ' ')" "1:1 0:0 "
+eq "a relay that outlived the withdrawal is seen" "$(rt rt_left | tr '\n' ' ')" "left none "
+eq "config changes at the same time are all kept" "$(rt rt_conf)" "12"
+rt_withdraw() { : > "${MK_RUN}/relay.env"; mk_config_set_many() { ls "${MK_RUN}" | grep -c relay.env; :; }; ( mk_endpoint_withdraw MODEL_ENDPOINT "" ); }
 rt_exists() { mk_instance_create agent 1 1G >/dev/null; echo "$?:$(cat "${MK_RUN}/calls" 2>/dev/null)"; }
 rt_off() { mk_instance_status() { echo active; }; mk_child_status() { printf 'OFF no sandbox\n  note  the work folder is in memory: x\n'; }; CHILD_SANDBOX=off; mk_child_wait_audit agent >/dev/null; echo "$?:$(mk_run_has volatile agent && echo noted)"; }
 rt_lock() { local fd; exec {fd}> "${MK_RUN}/children.lock"; flock "${fd}"; MK_CHILDREN_LOCK_WAIT=1 mk_instance_stop agent >/dev/null; echo "$?:$(cat "${MK_RUN}/calls" 2>/dev/null)"; exec {fd}>&-; mk_children_lock; mk_children_locked true; flock -n "${MK_RUN}/children.lock" true || echo held; mk_children_unlock; flock -n "${MK_RUN}/children.lock" true && echo free; }

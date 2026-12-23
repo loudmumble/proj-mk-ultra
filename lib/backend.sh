@@ -1059,9 +1059,12 @@ mk_endpoint_withdraw() {
     local rc=0
     trap '' INT TERM HUP
     mk_relay_stop || rc=1
-    mk_config_set_many "$@" || rc=1
+    mk_config_set_many "$@" || return 1
+    [ "${rc}" = 0 ] || mk_err "the setting is saved, so the next child gets no model from this host"
     return "${rc}"
 }
+# The model was withdrawn, but its relay could not be stopped
+mk_relay_left_over() { ! mk_model_on_host && [ -f "${MK_RUN}/relay.env" ] && systemctl is-active --quiet mkultra-relay.service; }
 
 mk_relay_start() { mk_relay_locked _mk_relay_start "$1"; } # NAME
 _mk_relay_start() {
@@ -1447,8 +1450,8 @@ _mk_launch_start() {
             return 1
         elif [ "${proven}" != 0 ]; then
             [ "${proven}" = 1 ] || mk_err "the child has not reported a sandbox audit within ${CHILD_AUDIT_WAIT:-120}s (more time: CHILD_AUDIT_WAIT in ${MK_CONF}). Look: sudo mkultra console --log ${name}"
-            mk_children_locked mk_run_undo "${name}" "${mark}"
-            mk_err "the child was stopped: the agent is not run without a proven sandbox"
+            if mk_children_locked mk_run_undo "${name}" "${mark}"; then mk_err "the child was stopped: the agent is not run without a proven sandbox"
+            else mk_err "the child has no proven sandbox and could NOT be stopped (see above) - try again: sudo mkultra stop ${name}"; fi
             return 1
         fi
         if [ -n "${attach}" ] && mk_is_tty; then mk_console_attach "${name}" || true; fi
@@ -1457,10 +1460,11 @@ _mk_launch_start() {
     return 0
 }
 
-# This run of the child goes, and what was noted about the active child
+# This run of the child goes, and then what was noted about the active child
 mk_run_undo() { # NAME MARK
-    MK_STOP_ONLY="$1|$2" mk_instance_stop "$1"
-    [ "$(mk_run_mark "$1")" != "$2" ] || rm -f "${MK_RUN}/active-instance" "${MK_RUN}/active-instance.res"
+    [ "$(mk_run_mark "$1")" = "$2" ] || return 0        # another command was faster
+    MK_STOP_ONLY="$1|$2" mk_instance_stop "$1" || return 1
+    rm -f "${MK_RUN}/active-instance" "${MK_RUN}/active-instance.res"
 }
 
 mk_stop_all() { mk_children_locked _mk_stop_all "$@"; } # [release]

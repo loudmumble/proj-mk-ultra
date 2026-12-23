@@ -129,6 +129,7 @@ cmd_status() {
     fi
     [ -f "${MK_RUN}/autolaunch.status" ] && echo "  autolaunch      $(cat "${MK_RUN}/autolaunch.status")"
     [ -f "${MK_STATE}/autolaunch.failures" ] && echo "  failures        $(cat "${MK_STATE}/autolaunch.failures") consecutive (limit ${AUTOLAUNCH_MAX_FAILURES})"
+    ! mk_relay_left_over || echo "  model           WITHDRAWN, but the running child can still use it - run: sudo mkultra endpoint off"
     echo "  watcher         $(systemctl is-active mkultra-watch.service 2>/dev/null || echo n/a)"
 }
 
@@ -585,6 +586,9 @@ _active_name() { # [NAME] -> name of a running instance, or die
     echo "${name}"
 }
 
+# Under the lock: a fetch that ends must not count once a later one has begun
+_fetch_begun() { mk_run_note fetching "$1" "$2" && rm -f "${MK_RUN}/fetched-$1"; } # NAME ATTEMPT
+_fetch_done() { [ "$(cat "${MK_RUN}/fetching-$1" 2>/dev/null)" != "$2" ] || mk_run_note fetched "$1" "$3"; } # NAME ATTEMPT MARK
 cmd_fetch() {
     mk_require_root; mk_load_config
     [ $# -ge 1 ] && [ $# -le 2 ] && [[ "$1" != -* ]] || mk_die "usage: mkultra fetch DIR [NAME]   (DIR is created)"
@@ -597,10 +601,10 @@ cmd_fetch() {
     [ ! -e "${dest}" ] && [ ! -L "${dest}" ] || mk_die "${dest} exists already - name a new folder"
     # counts again when this copy is complete, and not if a later one was begun
     local attempt="$$-${RANDOM}"
-    mk_run_note fetching "${name}" "${attempt}" && rm -f "${MK_RUN}/fetched-${name}" || mk_die "cannot write to ${MK_RUN}"
+    mk_children_locked _fetch_begun "${name}" "${attempt}" || mk_die "cannot note the fetch in ${MK_RUN}"
     mk_py "${MK_ROOT}/lib/child-link.py" fetch "${id}" "${dest}" "${FETCH_MAX_MB}" || rc=$?
     if [ "${rc}" = 0 ]; then
-        [ "$(cat "${MK_RUN}/fetching-${name}" 2>/dev/null)" != "${attempt}" ] || mk_run_note fetched "${name}" "${run}"
+        mk_children_locked _fetch_done "${name}" "${attempt}" "${run}" || mk_warn "the copy is complete, but that could not be noted: a stop will still warn"
         mk_ok "results of ${name} are in ${dest}. They were made by the agent: look at them before you run or open anything"
     elif [ "${rc}" = 4 ]; then mk_die "${dest} does not hold everything (see above). Let the agent finish, then fetch again into another folder"
     else mk_die "the results could not be fetched"; fi
@@ -615,8 +619,8 @@ _warn_unfetched() { # NAME
     [ "$(mk_instance_status "$1")" = active ] || return 0
     ! mk_run_has fetched "$1" || return 0
     # a child on a disk keeps them, unless it had to do without its data
-    # partition (noted at its launch)
-    [ "${CHILD_ROOT_MODE:-}" = ram ] || mk_run_has volatile "$1" || return 0
+    # partition (noted at its launch, or the child says so now)
+    [ "${CHILD_ROOT_MODE:-}" = ram ] || mk_run_has volatile "$1" || mk_child_volatile_note "$(mk_child_status "$1")" || return 0
     mk_warn "the agent's results have not been fetched from $1 - they are gone once it stops (sudo mkultra fetch DIR)"
     mk_is_tty || return 0
     mk_confirm "Stop it anyway?" n || { mk_info "not stopped"; exit 1; }
@@ -634,10 +638,11 @@ cmd_endpoint() {
                 *) echo "${MODEL_ENDPOINT} on this host, models: ${MODEL_NAMES}"
                    echo "inside the sandbox: http://127.0.0.1:11434 (OPENAI_BASE_URL and OLLAMA_HOST are set)" ;;
             esac
+            ! mk_relay_left_over || mk_warn "the running child can still use the model it was started with: its relay did not stop. Run again: sudo mkultra endpoint off"
             return 0 ;;
         off)
             mk_require_root; need_conf
-            mk_relay_locked mk_endpoint_withdraw MODEL_ENDPOINT "" MODEL_NAMES "" || mk_die "the endpoint was not switched off completely (see above)"
+            mk_relay_locked mk_endpoint_withdraw MODEL_ENDPOINT "" MODEL_NAMES "" || mk_die "the model was not withdrawn completely (see above) - run this again"
             mk_ok "the agent has no model" ;;
         set)
             mk_require_root; need_conf; mk_load_config
@@ -649,7 +654,7 @@ cmd_endpoint() {
             done
             if [ "${url}" = child ]; then
                 [ -z "${names}" ] || mk_die "--model is for a server on this host"
-                mk_relay_locked mk_endpoint_withdraw MODEL_ENDPOINT child MODEL_NAMES "" || mk_die "the endpoint was not changed completely (see above)"
+                mk_relay_locked mk_endpoint_withdraw MODEL_ENDPOINT child MODEL_NAMES "" || mk_die "the model on this host was not withdrawn completely (see above) - run this again"
                 mk_ok "the model runs inside the child: put its files into the folder given to 'mkultra launch --files'"
                 return 0
             fi
