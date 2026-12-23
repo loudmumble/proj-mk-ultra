@@ -558,10 +558,23 @@ mk_console_capture() {
     fi
 }
 
+# Every start of a child gets a mark of its own (MK_RUN/run-NAME, written
+# before the child runs). What is known about one run - results fetched, audit
+# passed, work folder in memory - is stored with the mark and so never says
+# anything about a later child of the same name.
+mk_run_mark() { cat "${MK_RUN}/run-$1" 2>/dev/null; } # NAME
+mk_run_note() { mkdir -p "${MK_RUN}" && echo "$3" > "${MK_RUN}/$1-$2"; } # KIND NAME MARK
+mk_run_has() { local m; m="$(mk_run_mark "$2")"; [ -n "${m}" ] && [ "$(cat "${MK_RUN}/$1-$2" 2>/dev/null)" = "${m}" ]; } # KIND NAME
+
+# MK_STOP_ONLY="NAME|MARK": the caller decided about this one run; a child of
+# that name that was started since is not stopped.
 mk_instance_stop() { # NAME
-    local name="$1" i
+    local name="$1" i mark
     mk_instance_exists "${name}" || { mk_info "${name}: not present"; return 0; }
-    [ "${name}" = mkultra-smoke ] || mk_relay_stop
+    mark="$(mk_run_mark "${name}")"
+    case "${MK_STOP_ONLY:-}" in "${name}|"*) mark="${MK_STOP_ONLY#*|}" ;; esac
+    [ "$(mk_run_mark "${name}")" = "${mark}" ] || { mk_warn "${name} was replaced by a new child meanwhile - that one is left running"; return 1; }
+    [ "${name}" = mkultra-smoke ] || mk_relay_stop || true
     mk_info "stopping ${name} (status: $(mk_instance_status "${name}"))"
     if [ "$(mk_instance_status "${name}")" = active ]; then
         mk_kerf kill "${name}" || true
@@ -573,6 +586,8 @@ mk_instance_stop() { # NAME
             mk_warn "${name} did not stop gracefully - forcing"; mk_kerf kill --force "${name}" || true; sleep 1
         fi
     fi
+    # somebody else may have deleted it and started the next one while we waited
+    [ "$(mk_run_mark "${name}")" = "${mark}" ] || { mk_info "${name} has stopped; a new child of that name is left running"; return 1; }
     systemctl stop "mkultra-console-${name}.service" 2>/dev/null || true
     case "$(mk_instance_status "${name}")" in loaded|failed|active) mk_kerf unload "${name}" || true ;; esac
     mk_kerf delete "${name}" || true
@@ -970,7 +985,10 @@ mk_child_wait_audit() { # NAME
         case "${text}" in
             PASS*)
                 mk_ok "sandbox audit in the child: $(head -n 1 <<< "${text}")"
-                mk_child_volatile_note "${text}" && mk_warn "the child found no usable data partition: the agent's work is in memory and is gone at a stop, unless you fetch it"
+                if mk_child_volatile_note "${text}"; then
+                    mk_warn "the child found no usable data partition: the agent's work is in memory and is gone at a stop, unless you fetch it"
+                    mk_run_note volatile "${name}" "$(mk_run_mark "${name}")"
+                fi
                 return 0 ;;
             OFF*)
                 [ "${CHILD_SANDBOX:-}" = off ] || { mk_err "the child has no agent sandbox, but this host expects one (CHILD_SANDBOX=${CHILD_SANDBOX:-})"; return 1; }
@@ -980,6 +998,16 @@ mk_child_wait_audit() { # NAME
         sleep 2
     done
     return 2
+}
+
+# 0: this run of the child has passed its audit (asked for if not known yet).
+# "active" alone only says that its kernel was started.
+mk_child_proven() { # NAME
+    local mark; mark="$(mk_run_mark "$1")"
+    [ -n "${CHILD_SANDBOX:-}" ] && [ "$1" != mkultra-smoke ] && [ "${MK_DRY_RUN:-0}" != 1 ] || return 0
+    mk_run_has proven "$1" && return 0
+    mk_child_wait_audit "$1" || return $?
+    [ -z "${mark}" ] || mk_run_note proven "$1" "${mark}"
 }
 
 mk_child_volatile_note() { grep -q '^  note  the work folder is in memory' <<< "$1"; } # STATUS-TEXT
@@ -992,13 +1020,14 @@ mk_relay_locked() {
     ( flock -w 60 9 || { mk_err "the model relay is being changed by another command"; exit 1; }; "$@" ) 9> "${MK_RUN}/relay.lock"
 }
 
-# KEY=VALUE pairs into the config, then the running relay ends
-mk_endpoint_withdraw() { mk_config_set_many "$@" && mk_relay_stop; }
+# KEY VALUE pairs into the config, then the running relay ends. Run it with
+# mk_relay_locked: a Ctrl+C must not come between the two.
+mk_endpoint_withdraw() { trap '' INT TERM HUP; mk_config_set_many "$@" && mk_relay_stop; }
 
 mk_relay_start() { mk_relay_locked _mk_relay_start "$1"; } # NAME
 _mk_relay_start() {
     local id now; id="$(mk_instance_id "$1")"
-    mk_relay_stop
+    mk_relay_stop || return 1
     mk_model_on_host || return 0
     if [ "${MK_DRY_RUN:-0}" = 1 ]; then echo "  [dry-run] start mkultra-relay.service (${MODEL_ENDPOINT})"; return 0; fi
     # the settings this launch began with may have been withdrawn since
@@ -1012,7 +1041,10 @@ _mk_relay_start() {
 mk_relay_stop() {
     [ -f "${MK_RUN}/relay.env" ] || return 0
     if [ "${MK_DRY_RUN:-0}" = 1 ]; then echo "  [dry-run] stop mkultra-relay.service"; return 0; fi
-    systemctl stop mkultra-relay.service 2>/dev/null || true
+    if ! systemctl stop mkultra-relay.service 2>/dev/null && systemctl is-active --quiet mkultra-relay.service; then
+        mk_err "the model relay could not be stopped: the running child can still use the model. Try again, or: sudo systemctl kill -s KILL mkultra-relay.service"
+        return 1
+    fi
     rm -f "${MK_RUN}/relay.env"
 }
 
@@ -1229,6 +1261,7 @@ mk_launch() {
                     mk_err "instance ${name} is already running${was:+ (CPUs ${was%%|*}, $(cut -d'|' -f2 <<< "${was}"))} - the resources asked for were NOT applied. Stop it first: sudo mkultra stop ${name}"
                     return 3
                 fi
+                mk_child_proven "${name}" || { mk_err "instance ${name} is running, but its sandbox is not proven - look: sudo mkultra audit"; return 1; }
                 mk_ok "instance ${name} is already running${was:+ with CPUs ${was%%|*}, $(cut -d'|' -f2 <<< "${was}")} (stop it first to relaunch: sudo mkultra stop ${name})"
                 mkdir -p "${MK_RUN}"; echo "${name}" > "${MK_RUN}/active-instance"
                 return 0
@@ -1299,6 +1332,7 @@ _mk_launch_start() {
     if mk_instance_exists "${name}"; then
         if [ "$(mk_instance_status "${name}")" = active ]; then
             [ -z "${packed:-}" ] || { mk_err "instance ${name} was started meanwhile - the files were NOT copied"; return 3; }
+            mk_child_proven "${name}" || { mk_err "instance ${name} is running, but its sandbox is not proven"; return 1; }
             mk_ok "instance ${name} is already running (stop it first to relaunch: sudo mkultra stop ${name})"
             mkdir -p "${MK_RUN}"; echo "${name}" > "${MK_RUN}/active-instance"
             return 0
@@ -1346,9 +1380,8 @@ _mk_launch_start() {
     # and the model has to be there when the agent's first session begins.
     local attach=""
     if [ "${profile}" = agent ] && [ -n "${CHILD_SANDBOX:-}" ] && [ -n "${console}" ]; then attach="${console}"; console=""; fi
-    # this run's own mark: results fetched from an earlier child of the same
-    # name say nothing about this one (see _warn_unfetched)
-    if [ "${MK_DRY_RUN:-0}" != 1 ]; then mkdir -p "${MK_RUN}"; echo "$(date +%s)-${BASHPID}-${RANDOM}" > "${MK_RUN}/run-${name}"; fi
+    local mark; mark="$(date +%s)-${BASHPID}-${RANDOM}"
+    [ "${MK_DRY_RUN:-0}" = 1 ] || mk_run_note run "${name}" "${mark}" || return 1
     mk_instance_start "${name}" "${console}" || { mk_instance_stop "${name}" >/dev/null 2>&1; return 1; }
     # "active" only says the start was issued. The first sign of life is
     # console output; say so plainly when there is none.
@@ -1360,10 +1393,11 @@ _mk_launch_start() {
     [ "${profile}" = agent ] && echo "${cpus}|${mem}|$(mk_child_devices)" > "${MK_RUN}/active-instance.res"
     if [ "${profile}" = agent ] && [ -n "${CHILD_SANDBOX:-}" ] && [ "${MK_DRY_RUN:-0}" != 1 ]; then
         mk_relay_start "${name}"
-        local proven=0; mk_child_wait_audit "${name}" || proven=$?
+        local proven=0; mk_child_proven "${name}" || proven=$?
         if [ "${proven}" != 0 ]; then
             [ "${proven}" = 1 ] || mk_err "the child has not reported a sandbox audit within ${CHILD_AUDIT_WAIT:-120}s (more time: CHILD_AUDIT_WAIT in ${MK_CONF}). Look: sudo mkultra console --log ${name}"
-            mk_instance_stop "${name}"; rm -f "${MK_RUN}/active-instance" "${MK_RUN}/active-instance.res"
+            MK_STOP_ONLY="${name}|${mark}" mk_instance_stop "${name}"
+            [ "$(mk_run_mark "${name}")" != "${mark}" ] || rm -f "${MK_RUN}/active-instance" "${MK_RUN}/active-instance.res"
             mk_err "the child was stopped: the agent is not run without a proven sandbox"
             return 1
         fi
@@ -1377,7 +1411,7 @@ mk_stop_all() { # [release]
     local n rc=0
     mk_mount_sysfs
     for n in $(mk_instances); do mk_instance_stop "${n}" || rc=1; done
-    rm -f "${MK_RUN}/active-instance" "${MK_RUN}/active-instance.res"
+    [ -n "$(mk_instances)" ] || rm -f "${MK_RUN}/active-instance" "${MK_RUN}/active-instance.res"
     # devices return to their host drivers when the pool is released
     # (mk_pool_release); while the pool is kept, it keeps them
     if [ "${1:-}" = release ]; then mk_pool_release || rc=1; fi

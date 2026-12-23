@@ -228,6 +228,12 @@ cmd_autolaunch() {
     if mountpoint -q "${MK_SYSFS}" 2>/dev/null; then
         before="$(mk_instances | tr '\n' ' ')"
         if mk_instance_exists "${name}" && [ "$(mk_instance_status "${name}")" = active ]; then
+            if [ "${profile}" = agent ] && ! mk_child_proven "${name}"; then
+                echo $(( fails + 1 )) > "${fails_file}"
+                echo "FAILED: ${name} is running, but its sandbox is not proven" > "${MK_RUN}/autolaunch.status"
+                mk_err "instance ${name} is running, but its sandbox is not proven"
+                return 1
+            fi
             rm -f "${fails_file}"
             echo "ok: ${profile} already running - left as it is${what:+ (boot choice${what#,} NOT applied: stop it and run 'sudo mkultra launch' to change resources)}" > "${MK_RUN}/autolaunch.status"
             mk_info "instance ${name} is already running; nothing changed"
@@ -238,6 +244,8 @@ cmd_autolaunch() {
     # this runs early in boot: let udev finish creating /dev/disk/by-id
     # links (and /dev/mktty) before the child's devices are looked up
     mk_have udevadm && udevadm settle --timeout=30 2>/dev/null || true
+    # the wait for the child's audit has a limit of its own
+    if [ "${profile}" = agent ] && [ -n "${CHILD_SANDBOX:-}" ] && [[ "${CHILD_AUDIT_WAIT}" =~ ^[0-9]+$ ]]; then tmo=$(( tmo + CHILD_AUDIT_WAIT )); fi
     if MK_DEVICE_WAIT=20 timeout "${tmo}" "${SELF}" launch "${profile}"; then
         rm -f "${fails_file}"
         echo "ok: ${profile}${what} running since $(date '+%F %T')" > "${MK_RUN}/autolaunch.status"
@@ -581,10 +589,10 @@ cmd_fetch() {
     [[ "${FETCH_MAX_MB}" =~ ^[1-9][0-9]{0,6}$ ]] || mk_die "FETCH_MAX_MB must be a number of MiB"
     [ ! -e "${dest}" ] && [ ! -L "${dest}" ] || mk_die "${dest} exists already - name a new folder"
     # taken before the transfer: a child started meanwhile has another one
-    run="$(cat "${MK_RUN}/run-${name}" 2>/dev/null)"
+    run="$(mk_run_mark "${name}")"
     mk_py "${MK_ROOT}/lib/child-link.py" fetch "${id}" "${dest}" "${FETCH_MAX_MB}" || rc=$?
     if [ "${rc}" = 0 ]; then
-        echo "${run}" > "${MK_RUN}/fetched-${name}"
+        mk_run_note fetched "${name}" "${run}"
         mk_ok "results of ${name} are in ${dest}. They were made by the agent: look at them before you run or open anything"
     elif [ "${rc}" = 4 ]; then mk_die "${dest} does not hold everything (see above). Let the agent finish, then fetch again into another folder"
     else mk_die "the results could not be fetched"; fi
@@ -593,13 +601,14 @@ cmd_fetch() {
 # An in-memory child takes the agent's results with it. Told at the stop and
 # answered by a person only where there is one: services stop without asking.
 _warn_unfetched() { # NAME
-    local run
-    [ -n "$1" ] && [ -n "${CHILD_SANDBOX}" ] && [ "$1" != mkultra-smoke ] || return 0
+    [ -n "$1" ] || return 0
+    MK_STOP_ONLY="$1|$(mk_run_mark "$1")"       # what is decided here is about this run
+    [ -n "${CHILD_SANDBOX}" ] && [ "$1" != mkultra-smoke ] || return 0
     [ "$(mk_instance_status "$1")" = active ] || return 0
-    run="$(cat "${MK_RUN}/run-$1" 2>/dev/null)"
-    [ -z "${run}" ] || [ "$(cat "${MK_RUN}/fetched-$1" 2>/dev/null)" != "${run}" ] || return 0
-    # a child on a disk keeps them, unless it had to do without its data partition
-    [ "${CHILD_ROOT_MODE:-}" = ram ] || mk_child_volatile_note "$(mk_child_status "$1")" || return 0
+    ! mk_run_has fetched "$1" || return 0
+    # a child on a disk keeps them, unless it had to do without its data
+    # partition (noted at its launch)
+    [ "${CHILD_ROOT_MODE:-}" = ram ] || mk_run_has volatile "$1" || return 0
     mk_warn "the agent's results have not been fetched from $1 - they are gone once it stops (sudo mkultra fetch DIR)"
     mk_is_tty || return 0
     mk_confirm "Stop it anyway?" n || { mk_info "not stopped"; exit 1; }
@@ -620,7 +629,7 @@ cmd_endpoint() {
             return 0 ;;
         off)
             mk_require_root; need_conf
-            mk_relay_locked mk_endpoint_withdraw MODEL_ENDPOINT "" MODEL_NAMES "" || mk_die "endpoint not changed"
+            mk_relay_locked mk_endpoint_withdraw MODEL_ENDPOINT "" MODEL_NAMES "" || mk_die "the endpoint was not switched off completely (see above)"
             mk_ok "the agent has no model" ;;
         set)
             mk_require_root; need_conf; mk_load_config
@@ -632,7 +641,7 @@ cmd_endpoint() {
             done
             if [ "${url}" = child ]; then
                 [ -z "${names}" ] || mk_die "--model is for a server on this host"
-                mk_relay_locked mk_endpoint_withdraw MODEL_ENDPOINT child MODEL_NAMES "" || mk_die "endpoint not changed"
+                mk_relay_locked mk_endpoint_withdraw MODEL_ENDPOINT child MODEL_NAMES "" || mk_die "the endpoint was not changed completely (see above)"
                 mk_ok "the model runs inside the child: put its files into the folder given to 'mkultra launch --files'"
                 return 0
             fi
@@ -1002,7 +1011,7 @@ case "${cmd}" in
             _warn_unfetched "${target}"
             mk_mount_sysfs; rc=0
             mk_instance_stop "${target}" || rc=1
-            [ "$(cat "${MK_RUN}/active-instance" 2>/dev/null)" = "${target}" ] && rm -f "${MK_RUN}/active-instance" "${MK_RUN}/active-instance.res"
+            [ "$(cat "${MK_RUN}/active-instance" 2>/dev/null)" = "${target}" ] && ! mk_instance_exists "${target}" && rm -f "${MK_RUN}/active-instance" "${MK_RUN}/active-instance.res"
             if [ -n "${rel}" ]; then mk_pool_release || rc=1; fi
             exit "${rc}"
         else

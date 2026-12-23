@@ -411,7 +411,8 @@ if [ "${CHILD_AGENT_SUDO}" = true ]; then
     mk_warn "agent has sudo inside the child and runs WITHOUT the sandbox (CHILD_AGENT_SUDO=true)"
 fi
 
-mk_config_set CHILD_SANDBOX "$([ "${CHILD_AGENT_SUDO}" = true ] && echo off || echo on)"
+# saved with the finished child below: until then the config describes the old one
+sandbox="$([ "${CHILD_AGENT_SUDO}" = true ] && echo off || echo on)"
 
 mk_step "Data layout"
 # Only on a fresh data partition. A used one belongs to a child that has
@@ -453,10 +454,8 @@ if [ "${RAM}" = 1 ]; then
     mk_info "unpacked size ${size_mib} MiB - compressing (a minute or two)"
     ( umask 077; MK_GZIP_LEVEL=3 mk_pack_initrd "${R}" "${out}.tmp" ) && mv -f "${out}.tmp" "${out}" || { rm -f "${out}.tmp"; mk_die "packing the image failed"; }
     chmod 0600 "${out}"       # it contains the child's password hashes
-    mk_config_set CHILD_RAMROOT_MIB "${size_mib}"
-    mk_config_set CHILD_NVIDIA_BUILT "${NV_BUILT}"
-    mk_config_set CHILD_DISTRO "${DISTRO}"
-    mk_config_set CHILD_ROOT_MODE ram
+    mk_config_set_many CHILD_RAMROOT_MIB "${size_mib}" CHILD_NVIDIA_BUILT "${NV_BUILT}" CHILD_DISTRO "${DISTRO}" \
+        CHILD_SANDBOX "${sandbox}" CHILD_ROOT_MODE ram || mk_die "the image is ready, but its settings could not be saved"
     mk_ok "in-memory child root: ${out} ($(( $(stat -c %s "${out}") / 1048576 )) MiB packed, ${size_mib} MiB in the child's memory)"
     need=$(( size_mib * 5 / 2 + 512 ))
     [ "$(mk_size_mib "${CHILD_MEMORY:-0}" 2>/dev/null || echo 0)" -ge "${need}" ] || mk_warn "CHILD_MEMORY=${CHILD_MEMORY:-unset} is small for this image: the root may use at most half of the child's memory. Give the child at least $(( (need + 1023) / 1024 ))G (sudo mkultra config set CHILD_MEMORY ...)"
@@ -465,7 +464,6 @@ fi
 mk_step "Child initramfs (built on the host, generic)"
 mk_build_child_initrd "${KVER}"
 
-mk_config_set CHILD_DISTRO "${DISTRO}"
-mk_config_set CHILD_NVIDIA_BUILT "${NV_BUILT}"
-mk_config_set CHILD_ROOT_MODE disk
+mk_config_set_many CHILD_DISTRO "${DISTRO}" CHILD_NVIDIA_BUILT "${NV_BUILT}" CHILD_SANDBOX "${sandbox}" CHILD_ROOT_MODE disk \
+    || mk_die "the child is ready, but its settings could not be saved"
 mk_ok "child OS installed on $(mk_disks_under "${CHILD_ROOT_DEVICE}" | head -1)"

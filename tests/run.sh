@@ -1107,6 +1107,20 @@ if [ "$(id -u)" = 0 ]; then
     eq "relay starts with the stored endpoint" "$(rs http://127.0.0.1:1)" started; rm -rf "${W}/rs"
     eq "an endpoint withdrawn during a launch is not offered" "$(rs '')" none
 fi
+# one run of a child is not the next one
+rt() { ( MK_RUN="${W}/rt"; rm -rf "${MK_RUN}"; mkdir -p "${MK_RUN}"; CHILD_SANDBOX=on
+    mk_instance_exists() { [ -z "${gone:-}" ]; }; mk_instance_status() { echo loaded; }; mk_kerf() { echo "kerf $1" >> "${MK_RUN}/calls"; [ "$1" != delete ] || gone=1; }; systemctl() { :; }; dmesg() { :; }
+    mk_run_note run agent A; "$@" ) 2>/dev/null; }
+rt_replaced() { MK_STOP_ONLY="agent|A"; mk_run_note run agent B; mk_instance_stop agent >/dev/null; echo "$?:$(cat "${MK_RUN}/calls" 2>/dev/null)"; }
+rt_same() { MK_STOP_ONLY="agent|A" mk_instance_stop agent >/dev/null; echo "$?:$(tr '\n' ' ' < "${MK_RUN}/calls")"; }
+rt_notes() { mk_run_note fetched agent A; mk_run_has fetched agent && echo yes; mk_run_note run agent B; mk_run_has fetched agent || echo no; }
+rt_proven() { mk_child_wait_audit() { echo asked >> "${MK_RUN}/asked"; return "${answer}"; }; answer=2; mk_child_proven agent; echo "$?"; answer=0; mk_child_proven agent; mk_child_proven agent; echo "$?:$(grep -c . "${MK_RUN}/asked")"; }
+rt_relay() { : > "${MK_RUN}/relay.env"; systemctl() { [ "$1" = is-active ]; }; mk_relay_stop; echo "$?:$(ls "${MK_RUN}" | grep -c relay.env)"; }
+eq "a stop decided for one run spares its successor" "$(rt rt_replaced)" "1:"
+eq "a stop of the same run" "$(rt rt_same)" "0:kerf unload kerf delete "
+eq "a fetch counts for its own run only" "$(rt rt_notes | tr '\n' ' ')" "yes no "
+eq "a running child counts only with a passed audit, asked once" "$(rt rt_proven | tr '\n' ' ')" "2 0:2 "
+eq "a relay that does not stop is reported and kept on file" "$(rt rt_relay)" "1:1"
 eq "memory check counts the files brought along" "$(CHILD_RAMROOT_MIB=100 MK_LAUNCH_FILES_MIB=100 mk_ramroot_need_mib)" "1012"
 # the child's side, installed into a fake child root
 if [ "$(id -u)" = 0 ]; then
