@@ -558,10 +558,10 @@ mk_console_capture() {
     fi
 }
 
-# Every start of a child gets a mark of its own (MK_RUN/run-NAME, written
-# before the child runs). What is known about one run - results fetched, audit
-# passed, work folder in memory - is stored with the mark and so never says
-# anything about a later child of the same name.
+# Every start of a child gets a mark of its own (MK_RUN/run-NAME, written once
+# the name is taken and before the child runs). What is known about one run - results fetched, work
+# folder in memory - is stored with the mark and so never says anything about
+# a later child of the same name.
 mk_run_mark() { cat "${MK_RUN}/run-$1" 2>/dev/null; } # NAME
 mk_run_note() { mkdir -p "${MK_RUN}" && echo "$3" > "${MK_RUN}/$1-$2"; } # KIND NAME MARK
 mk_run_has() { local m; m="$(mk_run_mark "$2")"; [ -n "${m}" ] && [ "$(cat "${MK_RUN}/$1-$2" 2>/dev/null)" = "${m}" ]; } # KIND NAME
@@ -975,19 +975,21 @@ mk_child_status() { # NAME - the child's last audit result, as text it chose
 }
 
 # After a start: 0 the sandbox is proven (or was never wanted), 1 it failed,
-# 2 no answer in time
-mk_child_wait_audit() { # NAME
-    local name="$1" end text=""
+# 2 no answer in time, 3 it was replaced by another child of that name
+mk_child_wait_audit() { # NAME [MARK of the run that is meant]
+    local name="$1" end text="" mark="${2:-}"
+    [ -n "${mark}" ] || mark="$(mk_run_mark "${name}")"
     end=$(( $(date +%s) + ${CHILD_AUDIT_WAIT:-120} ))
     mk_info "waiting for the child to prove its sandbox (up to ${CHILD_AUDIT_WAIT:-120}s)"
     while [ "$(date +%s)" -lt "${end}" ] && [ "$(mk_instance_status "${name}")" = active ]; do
         text="$(mk_child_status "${name}")"
+        [ "$(mk_run_mark "${name}")" = "${mark}" ] || return 3
         case "${text}" in
             PASS*)
                 mk_ok "sandbox audit in the child: $(head -n 1 <<< "${text}")"
                 if mk_child_volatile_note "${text}"; then
                     mk_warn "the child found no usable data partition: the agent's work is in memory and is gone at a stop, unless you fetch it"
-                    mk_run_note volatile "${name}" "$(mk_run_mark "${name}")"
+                    mk_run_note volatile "${name}" "${mark}"
                 fi
                 return 0 ;;
             OFF*)
@@ -997,17 +999,15 @@ mk_child_wait_audit() { # NAME
         esac
         sleep 2
     done
+    [ "$(mk_run_mark "${name}")" = "${mark}" ] || return 3
     return 2
 }
 
-# 0: this run of the child has passed its audit (asked for if not known yet).
-# "active" alone only says that its kernel was started.
+# A child that runs already counts as launched only if its audit says so now:
+# "active" means that its kernel was started, and a later audit may have failed.
 mk_child_proven() { # NAME
-    local mark; mark="$(mk_run_mark "$1")"
     [ -n "${CHILD_SANDBOX:-}" ] && [ "$1" != mkultra-smoke ] && [ "${MK_DRY_RUN:-0}" != 1 ] || return 0
-    mk_run_has proven "$1" && return 0
-    mk_child_wait_audit "$1" || return $?
-    [ -z "${mark}" ] || mk_run_note proven "$1" "${mark}"
+    mk_child_wait_audit "$1"
 }
 
 mk_child_volatile_note() { grep -q '^  note  the work folder is in memory' <<< "$1"; } # STATUS-TEXT
@@ -1370,8 +1370,12 @@ _mk_launch_start() {
     else
         mk_pool_apply "${cpus}" "${mem}" "${devs}" || return 1
     fi
+    # MK_LAUNCH_MARK: autolaunch, to know afterwards which child it started
+    local mark="${MK_LAUNCH_MARK:-$(date +%s)-${BASHPID}-${RANDOM}}"
+    # after the create: if that fails, the name may be another launch's child
     mk_instance_create "${name}" "${cpus}" "${mem}" "${devs}" || return 1
-    mk_instance_load "${name}" "${kernel}" "${initrd}" "${cmdline}" || { mk_instance_stop "${name}" >/dev/null 2>&1; return 1; }
+    [ "${MK_DRY_RUN:-0}" = 1 ] || mk_run_note run "${name}" "${mark}" || { mk_instance_stop "${name}" >/dev/null 2>&1; return 1; }
+    mk_instance_load "${name}" "${kernel}" "${initrd}" "${cmdline}" || { MK_STOP_ONLY="${name}|${mark}" mk_instance_stop "${name}" >/dev/null 2>&1; return 1; }
     [ -z "${packed}" ] || rm -f "${packed}"
     # a child that did not come up is removed again (the pool stays, the
     # console log and the kerf log keep the evidence)
@@ -1380,9 +1384,7 @@ _mk_launch_start() {
     # and the model has to be there when the agent's first session begins.
     local attach=""
     if [ "${profile}" = agent ] && [ -n "${CHILD_SANDBOX:-}" ] && [ -n "${console}" ]; then attach="${console}"; console=""; fi
-    local mark; mark="$(date +%s)-${BASHPID}-${RANDOM}"
-    [ "${MK_DRY_RUN:-0}" = 1 ] || mk_run_note run "${name}" "${mark}" || return 1
-    mk_instance_start "${name}" "${console}" || { mk_instance_stop "${name}" >/dev/null 2>&1; return 1; }
+    mk_instance_start "${name}" "${console}" || { MK_STOP_ONLY="${name}|${mark}" mk_instance_stop "${name}" >/dev/null 2>&1; return 1; }
     # "active" only says the start was issued. The first sign of life is
     # console output; say so plainly when there is none.
     if [ -z "${console}" ] && [ "${MK_DRY_RUN:-0}" != 1 ] && [ -c /dev/mktty ] && [ "${MK_ALIVE_WAIT:-15}" -gt 0 ]; then
@@ -1393,8 +1395,11 @@ _mk_launch_start() {
     [ "${profile}" = agent ] && echo "${cpus}|${mem}|$(mk_child_devices)" > "${MK_RUN}/active-instance.res"
     if [ "${profile}" = agent ] && [ -n "${CHILD_SANDBOX:-}" ] && [ "${MK_DRY_RUN:-0}" != 1 ]; then
         mk_relay_start "${name}"
-        local proven=0; mk_child_proven "${name}" || proven=$?
-        if [ "${proven}" != 0 ]; then
+        local proven=0; mk_child_wait_audit "${name}" "${mark}" || proven=$?
+        if [ "${proven}" = 3 ]; then
+            mk_err "${name} was stopped and started again by another command while this launch was waiting - that child is left alone"
+            return 1
+        elif [ "${proven}" != 0 ]; then
             [ "${proven}" = 1 ] || mk_err "the child has not reported a sandbox audit within ${CHILD_AUDIT_WAIT:-120}s (more time: CHILD_AUDIT_WAIT in ${MK_CONF}). Look: sudo mkultra console --log ${name}"
             MK_STOP_ONLY="${name}|${mark}" mk_instance_stop "${name}"
             [ "$(mk_run_mark "${name}")" != "${mark}" ] || rm -f "${MK_RUN}/active-instance" "${MK_RUN}/active-instance.res"

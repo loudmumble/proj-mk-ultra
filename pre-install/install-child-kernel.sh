@@ -452,10 +452,16 @@ if [ "${RAM}" = 1 ]; then
     size_mib=$(du -sm "${R}" | cut -f1)
     out="$(mk_ramroot_path "${KVER}")"; mkdir -p "$(dirname "${out}")"
     mk_info "unpacked size ${size_mib} MiB - compressing (a minute or two)"
-    ( umask 077; MK_GZIP_LEVEL=3 mk_pack_initrd "${R}" "${out}.tmp" ) && mv -f "${out}.tmp" "${out}" || { rm -f "${out}.tmp"; mk_die "packing the image failed"; }
+    ( umask 077; MK_GZIP_LEVEL=3 mk_pack_initrd "${R}" "${out}.tmp" ) || { rm -f "${out}.tmp"; mk_die "packing the image failed"; }
+    # the old image comes back if the settings of the new one cannot be saved
+    rm -f "${out}.old"; [ ! -f "${out}" ] || ln "${out}" "${out}.old" || mk_die "cannot keep the previous image"
+    mv -f "${out}.tmp" "${out}" || { rm -f "${out}.tmp" "${out}.old"; mk_die "cannot replace the image"; }
     chmod 0600 "${out}"       # it contains the child's password hashes
     mk_config_set_many CHILD_RAMROOT_MIB "${size_mib}" CHILD_NVIDIA_BUILT "${NV_BUILT}" CHILD_DISTRO "${DISTRO}" \
-        CHILD_SANDBOX "${sandbox}" CHILD_ROOT_MODE ram || mk_die "the image is ready, but its settings could not be saved"
+        CHILD_SANDBOX "${sandbox}" CHILD_ROOT_MODE ram || {
+        if [ -f "${out}.old" ]; then mv -f "${out}.old" "${out}"; else rm -f "${out}"; fi
+        mk_die "the settings of the new image could not be saved - the previous child is unchanged"; }
+    rm -f "${out}.old"
     mk_ok "in-memory child root: ${out} ($(( $(stat -c %s "${out}") / 1048576 )) MiB packed, ${size_mib} MiB in the child's memory)"
     need=$(( size_mib * 5 / 2 + 512 ))
     [ "$(mk_size_mib "${CHILD_MEMORY:-0}" 2>/dev/null || echo 0)" -ge "${need}" ] || mk_warn "CHILD_MEMORY=${CHILD_MEMORY:-unset} is small for this image: the root may use at most half of the child's memory. Give the child at least $(( (need + 1023) / 1024 ))G (sudo mkultra config set CHILD_MEMORY ...)"

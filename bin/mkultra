@@ -223,10 +223,9 @@ cmd_autolaunch() {
     # Run again while the child from an earlier run is up (service restart):
     # leave it alone. It keeps the resources it was started with, so say
     # plainly that this boot's choice was not applied.
-    local name=mkultra-smoke before="" n
+    local name=mkultra-smoke n
     [ "${profile}" = agent ] && name="${INSTANCE_NAME:-agent}"
     if mountpoint -q "${MK_SYSFS}" 2>/dev/null; then
-        before="$(mk_instances | tr '\n' ' ')"
         if mk_instance_exists "${name}" && [ "$(mk_instance_status "${name}")" = active ]; then
             if [ "${profile}" = agent ] && ! mk_child_proven "${name}"; then
                 echo $(( fails + 1 )) > "${fails_file}"
@@ -246,7 +245,8 @@ cmd_autolaunch() {
     mk_have udevadm && udevadm settle --timeout=30 2>/dev/null || true
     # the wait for the child's audit has a limit of its own
     if [ "${profile}" = agent ] && [ -n "${CHILD_SANDBOX:-}" ] && [[ "${CHILD_AUDIT_WAIT}" =~ ^[0-9]+$ ]]; then tmo=$(( tmo + CHILD_AUDIT_WAIT )); fi
-    if MK_DEVICE_WAIT=20 timeout "${tmo}" "${SELF}" launch "${profile}"; then
+    local mark; mark="auto-$(date +%s)-${BASHPID}-${RANDOM}"
+    if MK_LAUNCH_MARK="${mark}" MK_DEVICE_WAIT=20 timeout "${tmo}" "${SELF}" launch "${profile}"; then
         rm -f "${fails_file}"
         echo "ok: ${profile}${what} running since $(date '+%F %T')" > "${MK_RUN}/autolaunch.status"
         [ "${WATCHER_ENABLE}" = true ] && systemctl start mkultra-watch.service 2>/dev/null || true
@@ -254,16 +254,16 @@ cmd_autolaunch() {
     fi
     echo $(( fails + 1 )) > "${fails_file}"
     echo "FAILED at $(date '+%F %T') - see journalctl -u mkultra-launch" > "${MK_RUN}/autolaunch.status"
-    # clean up what this attempt started; instances that were there before
-    # it (and the pool they run in) are not ours to stop
-    if [ -z "${before// /}" ]; then
+    # clean up what this attempt started; other instances, started before or
+    # meanwhile, and the pool they run in are not ours to stop
+    mk_mount_sysfs
+    if [ "$(mk_run_mark "${name}")" = "${mark}" ]; then MK_STOP_ONLY="${name}|${mark}" mk_instance_stop "${name}" >/dev/null 2>&1 || true; fi
+    n="$(mk_instances | tr '\n' ' ')"
+    if [ -z "${n// /}" ]; then
         mk_stop_all release >/dev/null 2>&1 || true
     else
-        for n in $(mk_instances); do
-            case " ${before} " in *" ${n} "*) ;; *) mk_instance_stop "${n}" >/dev/null 2>&1 || true ;; esac
-        done
         [ "$(cat "${MK_RUN}/active-instance" 2>/dev/null)" = "${name}" ] && ! mk_instance_exists "${name}" && rm -f "${MK_RUN}/active-instance"
-        mk_warn "other instances were running before this attempt (${before% }) - they and the pool were left as they are"
+        mk_warn "other instances are there (${n% }) - they and the pool were left as they are"
     fi
     mk_boot_oneshot_host
     notify "isolated agent failed to start (attempt $(( fails + 1 ))/${max}). Host is up; devices returned. Details: sudo mkultra status; journalctl -u mkultra-launch"
@@ -585,11 +585,12 @@ cmd_fetch() {
     [ $# -ge 1 ] && [ $# -le 2 ] && [[ "$1" != -* ]] || mk_die "usage: mkultra fetch DIR [NAME]   (DIR is created)"
     local dest="$1" name id run rc=0
     name="$(_active_name "${2:-}")" || exit 1
+    # before anything else is asked: a child started meanwhile has another one
+    run="$(mk_run_mark "${name}")"
     id="$(mk_instance_id "${name}")"; [[ "${id}" =~ ^[0-9]+$ ]] || mk_die "cannot tell the number of ${name}"
     [[ "${FETCH_MAX_MB}" =~ ^[1-9][0-9]{0,6}$ ]] || mk_die "FETCH_MAX_MB must be a number of MiB"
     [ ! -e "${dest}" ] && [ ! -L "${dest}" ] || mk_die "${dest} exists already - name a new folder"
-    # taken before the transfer: a child started meanwhile has another one
-    run="$(mk_run_mark "${name}")"
+    rm -f "${MK_RUN}/fetched-${name}"           # counts again when this copy is complete
     mk_py "${MK_ROOT}/lib/child-link.py" fetch "${id}" "${dest}" "${FETCH_MAX_MB}" || rc=$?
     if [ "${rc}" = 0 ]; then
         mk_run_note fetched "${name}" "${run}"

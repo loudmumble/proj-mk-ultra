@@ -516,7 +516,20 @@ if [ "$(id -u)" = 0 ] && mkdir -p "${W}/mkfs" && mount -t tmpfs none "${W}/mkfs"
     rm -f "${MK_STATE}/autolaunch.failures"
     FAKE_FAIL=load MK_PROC_CMDLINE="${W}/cmdline" "${ROOT}/bin/mkultra" autolaunch > "${W}/al5.out" 2>&1
     [ -d "${MK_SYSFS}/instances/other" ] && [ ! -d "${MK_SYSFS}/instances/agent" ] && ok "failed autolaunch leaves instances it did not start" || bad "failure cleanup scope" "$(ls "${MK_SYSFS}/instances"; tail -3 "${W}/al5.out")"
-    rm -rf "${MK_SYSFS}/instances/other"; rm -f "${MK_STATE}/autolaunch.failures"; "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
+    # the name is taken before this launch gets it: the mark stays the other one's
+    echo A > "${MK_RUN}/run-agent"; rm -f "${MK_STATE}/autolaunch.failures"
+    FAKE_FAIL=create MK_PROC_CMDLINE="${W}/cmdline" "${ROOT}/bin/mkultra" autolaunch > "${W}/al7.out" 2>&1
+    eq "a launch that did not get the name leaves its run mark" "$(cat "${MK_RUN}/run-agent")" "A"
+    grep -q 'instance exists' "${W}/al7.out" && ok "...and it failed at the create" || bad "create failure" "$(tail -5 "${W}/al7.out")"
+    # another agent takes the name while autolaunch still waits for its own
+    cat > "${W}/taken" <<X
+#!/bin/bash
+mkdir -p "${MK_SYSFS}/instances/agent"; echo active > "${MK_SYSFS}/instances/agent/status"; echo B > "${MK_RUN}/run-agent"; exit 1
+X
+    chmod 755 "${W}/taken"; rm -f "${MK_STATE}/autolaunch.failures"; sed "s|\"\${SELF}\" launch|\"${W}/taken\" launch|; s|^SELF=.*|&|" "${ROOT}/bin/mkultra" > "${ROOT}/bin/.mkultra-test"
+    MK_PROC_CMDLINE="${W}/cmdline" bash "${ROOT}/bin/.mkultra-test" autolaunch > "${W}/al6.out" 2>&1; rm -f "${ROOT}/bin/.mkultra-test"
+    [ -d "${MK_SYSFS}/instances/agent" ] && [ -d "${MK_SYSFS}/instances/other" ] && ok "failed autolaunch leaves a child of the same name that it did not start" || bad "autolaunch and a successor" "$(tail -5 "${W}/al6.out")"
+    rm -rf "${MK_SYSFS}/instances/agent" "${MK_SYSFS}/instances/other"; rm -f "${MK_STATE}/autolaunch.failures"; "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
     "${ROOT}/bin/mkultra" preset list > "${W}/pl.out" 2>&1; grep -q '^  small: CPUs 4-5, 4G, devices none - test' "${W}/pl.out" && ok "preset list" || bad "preset list" "$(cat "${W}/pl.out")"
     "${ROOT}/bin/mkultra" preset save wide --memory 6G --description "six gigs" > "${W}/ps.out" 2>&1
     grep -q '^CHILD_CPUS="4-7"$' "${MK_ETC}/presets.d/wide.conf" && grep -q '^CHILD_MEMORY="6G"$' "${MK_ETC}/presets.d/wide.conf" && ! grep -q CHILD_DEVICES "${MK_ETC}/presets.d/wide.conf" \
@@ -1114,12 +1127,14 @@ rt() { ( MK_RUN="${W}/rt"; rm -rf "${MK_RUN}"; mkdir -p "${MK_RUN}"; CHILD_SANDB
 rt_replaced() { MK_STOP_ONLY="agent|A"; mk_run_note run agent B; mk_instance_stop agent >/dev/null; echo "$?:$(cat "${MK_RUN}/calls" 2>/dev/null)"; }
 rt_same() { MK_STOP_ONLY="agent|A" mk_instance_stop agent >/dev/null; echo "$?:$(tr '\n' ' ' < "${MK_RUN}/calls")"; }
 rt_notes() { mk_run_note fetched agent A; mk_run_has fetched agent && echo yes; mk_run_note run agent B; mk_run_has fetched agent || echo no; }
-rt_proven() { mk_child_wait_audit() { echo asked >> "${MK_RUN}/asked"; return "${answer}"; }; answer=2; mk_child_proven agent; echo "$?"; answer=0; mk_child_proven agent; mk_child_proven agent; echo "$?:$(grep -c . "${MK_RUN}/asked")"; }
+rt_proven() { mk_child_wait_audit() { echo asked >> "${MK_RUN}/asked"; return "${answer}"; }; answer=0; mk_child_proven agent; echo "$?"; answer=1; mk_child_proven agent; echo "$?:$(grep -c . "${MK_RUN}/asked")"; }
+rt_swapped() { mk_instance_status() { echo active; }; mk_child_status() { mk_run_note run agent B; echo "PASS 1 of 1"; }; CHILD_AUDIT_WAIT=2; mk_child_wait_audit agent A >/dev/null; echo "$?"; }
 rt_relay() { : > "${MK_RUN}/relay.env"; systemctl() { [ "$1" = is-active ]; }; mk_relay_stop; echo "$?:$(ls "${MK_RUN}" | grep -c relay.env)"; }
 eq "a stop decided for one run spares its successor" "$(rt rt_replaced)" "1:"
 eq "a stop of the same run" "$(rt rt_same)" "0:kerf unload kerf delete "
 eq "a fetch counts for its own run only" "$(rt rt_notes | tr '\n' ' ')" "yes no "
-eq "a running child counts only with a passed audit, asked once" "$(rt rt_proven | tr '\n' ' ')" "2 0:2 "
+eq "a running child is asked for its audit every time" "$(rt rt_proven | tr '\n' ' ')" "0 1:2 "
+eq "the proof of a successor is not the proof of this launch" "$(rt rt_swapped)" "3"
 eq "a relay that does not stop is reported and kept on file" "$(rt rt_relay)" "1:1"
 eq "memory check counts the files brought along" "$(CHILD_RAMROOT_MIB=100 MK_LAUNCH_FILES_MIB=100 mk_ramroot_need_mib)" "1012"
 # the child's side, installed into a fake child root

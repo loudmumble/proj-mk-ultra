@@ -15,6 +15,8 @@ The three locks of the SUSPICIOUS framework, all set by systemd-nspawn:
 The agent has no network: its namespace holds the loopback device alone.
 """
 
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -29,6 +31,7 @@ IO = f"{RUN}/io"
 HOME = f"{RUN}/home"
 MODEL_DIR = f"{RUN}/model"
 AUDIT_FILE = f"{RUN}/audit"
+LOCK_FILE = f"{RUN}/sandbox.lock"
 PACKED_FILES = "/srv/mkultra-files"     # what 'mkultra launch --files' brought
 CONFIG = "/etc/mkultra-child.json"
 DISK_WORKSPACE = "/data/workspace"
@@ -172,23 +175,64 @@ def nspawn_args(command, tty):
     return args + [f"{LIB}/inside.py"] + command
 
 
+HOLDING = False
+
+
+@contextlib.contextmanager
+def one_at_a_time():
+    """An audit looks at every process in a sandbox. While one is being set up
+    there are helpers in it that still have privileges, so no audit may run
+    then - other than the one that starts it."""
+    global HOLDING
+    if HOLDING:
+        yield
+        return
+    with open(LOCK_FILE, "w", encoding="ascii") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        HOLDING = True
+        try:
+            yield
+        finally:
+            HOLDING = False
+
+
 def start(command, tty=False, **popen):
-    """Start COMMAND in a new sandbox. It runs only after the namespace it is
-    in has been forbidden to create further user namespaces."""
-    proc = subprocess.Popen(nspawn_args(command, tty), **popen)
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline and proc.poll() is None:
-        for pid in sandboxed(proc.pid):
-            # nsenter changes the user namespace alone, so this is still the
-            # child's own /proc; inside, the file is read-only
-            if subprocess.run(["nsenter", "-U", "-t", str(pid), "sh", "-c",
-                               "echo 0 > /proc/sys/user/max_user_namespaces"],
-                              stderr=subprocess.DEVNULL, check=False).returncode == 0:
-                return proc
-        time.sleep(0.05)
-    if proc.poll() is None:
-        proc.kill()
-    return proc
+    """Start COMMAND in a new sandbox. inside.py, the first program in there,
+    runs it only after the namespace it is in has been forbidden to create
+    further user namespaces. That is done once inside.py runs: nspawn and its
+    helpers have given up their privileges by then."""
+    with one_at_a_time():
+        proc = subprocess.Popen(nspawn_args(command, tty), **popen)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and proc.poll() is None:
+            for pid in sandboxed(proc.pid):
+                # nsenter changes the user namespace alone, so this is still
+                # the child's own /proc; inside, the file is read-only
+                if waits_inside(pid) and subprocess.run(
+                        ["nsenter", "-U", "-t", str(pid), "sh", "-c",
+                         "echo 0 > /proc/sys/user/max_user_namespaces"],
+                        stderr=subprocess.DEVNULL, check=False).returncode == 0:
+                    return proc
+            time.sleep(0.05)
+        if proc.poll() is None:
+            proc.kill()
+        return proc
+
+
+def waits_inside(pid):
+    try:
+        return status_of(pid).get("Name") == "inside.py"
+    except OSError:
+        return False                            # it has ended meanwhile
+
+
+def to_check(pid):
+    """All but PID 1 in there: nspawn sets the sandbox up in it, and it keeps
+    the privileges for that until it is done."""
+    try:
+        return status_of(pid).get("NSpid", "").split()[-1:] != ["1"]
+    except OSError:
+        return False
 
 
 def processes():
@@ -319,9 +363,7 @@ def run_probe():
             seen = True
             bad = []
             for pid in sandboxed(proc.pid):
-                # not PID 1 in there: nspawn sets the sandbox up in it, and it
-                # keeps the privileges for that until it is done
-                if status_of(pid).get("NSpid", "").split()[-1:] != ["1"]:
+                if to_check(pid):
                     bad += check_process(pid, uid)
             results.append(("the agent's process, seen from outside", "; ".join(bad)))
             proc.stdin.write(b"\n")
@@ -342,6 +384,11 @@ def run_probe():
 
 
 def audit(quiet=False):
+    with one_at_a_time():
+        return audit_now(quiet)
+
+
+def audit_now(quiet):
     if config().get("sandbox") == "off":
         save("OFF the agent has sudo and no sandbox (CHILD_AGENT_SUDO=true)\n")
         return True
@@ -351,11 +398,8 @@ def audit(quiet=False):
         uid, _ = agent_ids()
         bad = []
         for pid in sandboxed():                 # sandboxes already running
-            try:
-                if status_of(pid).get("NSpid", "").split()[-1:] != ["1"]:
-                    bad += [f"process {pid} {text}" for text in check_process(pid, uid)]
-            except OSError:
-                pass
+            if to_check(pid):
+                bad += [f"process {pid} {text}" for text in check_process(pid, uid)]
         results.append(("every running sandbox process", "; ".join(bad)))
         results += run_probe()
     except Exception as err:  # noqa: BLE001 - an audit that cannot run has failed

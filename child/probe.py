@@ -79,7 +79,11 @@ def dial_out():
 def dial_host():
     with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as sock:
         sock.setsockopt(socket.AF_VSOCK, 9, 1)
-        sock.settimeout(3)
+        # No settimeout(): it makes the connect non-blocking, and the kernel
+        # can then lose the host's refusal (vsock_connect() clears sk_err after
+        # the request is out), so that a closed socket looks connected. One
+        # that blocks succeeds only if there is a connection; the kernel ends
+        # it after 2 seconds.
         sock.connect((0, 1002))
 
 
