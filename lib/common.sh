@@ -193,7 +193,7 @@ mk_config_defaults() {
     : "${AUTO_SYNC_CHILD:=false}"
     : "${NSPAWN_IN_CHILD:=false}"           # v1 profile, superseded by the sandbox every child has (child/)
     : "${CHILD_SANDBOX:=}"                  # on | off, recorded by the child OS build ("" = built before there was one)
-    : "${CHILD_AUDIT_WAIT:=60}"             # seconds a launch waits for the child's sandbox audit
+    : "${CHILD_AUDIT_WAIT:=120}"            # seconds a launch waits for the child's sandbox audit
     : "${MODEL_ENDPOINT:=}"                 # "" | child | http://127.0.0.1:PORT | unix:/path (mkultra endpoint)
     : "${MODEL_NAMES:=}"
     : "${FETCH_MAX_MB:=1024}"

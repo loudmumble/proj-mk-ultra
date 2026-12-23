@@ -2,6 +2,8 @@
 Description=PROJ-MK-ULTRA: link to the host (results, model, audit status)
 Requires=mkultra-setup.service
 After=mkultra-setup.service
+# however often: without it the host cannot see the audit
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/bin/python3 -I /usr/local/lib/mkultra/broker.py

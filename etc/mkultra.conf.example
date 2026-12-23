@@ -83,7 +83,7 @@ ALLOW_DEVICES_WITHOUT_IOMMU="false"  # true: hand devices over with no DMA prote
 CONSOLE_LOG_MAX_MB="64"          # cap on the captured child console log
 MODULE_SIGNING_ENFORCE="false"
 CHILD_SANDBOX=""                 # on | off, recorded when the child OS is built: the agent's sandbox in it
-CHILD_AUDIT_WAIT="60"            # seconds a launch waits for the child to prove its sandbox
+CHILD_AUDIT_WAIT="120"           # seconds a launch waits for the child to prove its sandbox; without proof the child is stopped
 
 # ---- Files and model -------------------------------------------------------------------
 # Set the two MODEL_ keys with: sudo mkultra endpoint set ... (it checks them)

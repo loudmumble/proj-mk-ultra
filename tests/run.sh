@@ -398,7 +398,7 @@ MC="${W}/mc"; mkdir -p "${MC}"; echo a > "${MC}/s"; chmod 4755 "${MC}/s"; echo b
 
 echo "== launch/stop flow with fake kerf (root + tmpfs only)"
 if [ "$(id -u)" = 0 ] && mkdir -p "${W}/mkfs" && mount -t tmpfs none "${W}/mkfs" 2>/dev/null; then
-    mkdir -p "${W}/bin"; cp "${T}/fake-kerf" "${W}/bin/kerf"; export PATH="${W}/bin:${PATH}"
+    mkdir -p "${W}/bin"; cp "${T}/fake-kerf" "${W}/bin/kerf"; printf '#!/bin/sh\n' > "${W}/bin/ss"; chmod 755 "${W}/bin/ss"; export PATH="${W}/bin:${PATH}"
     export MK_SYSFS="${W}/mkfs" FAKE_KERF_LOG="${W}/kerf.calls"
     mkdir -p "${MK_SYSFS}/instances"; : > "${W}/k"; : > "${W}/i"
     mk_config_defaults; CHILD_CPUS="4-7"; CHILD_MEMORY="8G"; CHILD_DEVICES=""; CHILD_ROOT_MODE=disk; CHILD_ROOT_PARTUUID=aa-bb
@@ -410,6 +410,7 @@ if [ "$(id -u)" = 0 ] && mkdir -p "${W}/mkfs" && mount -t tmpfs none "${W}/mkfs"
     grep -q -- "--cmdline=root=PARTUUID=aa-bb rootfstype=ext4 rw rootwait console=mktty0" "${FAKE_KERF_LOG}" && ok "load cmdline" || bad "load cmdline" "$(grep load "${FAKE_KERF_LOG}")"
     : > "${FAKE_KERF_LOG}"
     ( mk_launch agent ) > "${W}/launch2.out" 2>&1; grep -q 'already running' "${W}/launch2.out" && ok "second launch: already running" || bad "second launch" "$(cat "${W}/launch2.out")"
+    ( MK_LAUNCH_FILES=/tmp mk_launch agent ) >/dev/null 2>&1; eq "files for a running child are refused" "$?" 3
     eq "second launch runs no kerf command" "$(wc -l < "${FAKE_KERF_LOG}")" "0"
     ( mk_pool_apply 4-7 8G "" ) > "${W}/pool2.out" 2>&1; grep -q 'pool already holds' "${W}/pool2.out" && ok "pool apply idempotent" || bad "pool idempotent"
     ( mk_pool_covers 4-5 4G ) && ok "pool covers a subset" || bad "pool covers a subset"
@@ -1091,6 +1092,21 @@ mkdir -p "${W}/ssbin"; printf '#!/bin/sh\necho "LISTEN 0 1 *:5000 *:*"\n' > "${W
 ( PATH="${W}/ssbin:${PATH}"; mk_vsock_listeners_ok ) >/dev/null 2>&1 && bad "launch refused next to a vsock listener" || ok "launch refused next to a vsock listener"
 printf '#!/bin/sh\n' > "${W}/ssbin/ss"
 ( PATH="${W}/ssbin:${PATH}"; mk_vsock_listeners_ok ) >/dev/null 2>&1 && ok "launch goes on without a vsock listener" || bad "vsock listener check"
+printf '#!/bin/sh\necho broken >&2; exit 1\n' > "${W}/ssbin/ss"
+( PATH="${W}/ssbin:${PATH}"; mk_vsock_listeners_ok ) >/dev/null 2>&1 && bad "launch refused when ss fails" || ok "launch refused when ss fails"
+wa() { ( mk_instance_status() { echo active; }; mk_child_status() { printf '%s\n' "${ANSWER}"; }; CHILD_SANDBOX="$1"; CHILD_AUDIT_WAIT=1; ANSWER="$2"; mk_child_wait_audit agent ) > "${W}/wa.out" 2>&1; echo $?; }
+eq "audit PASS is proof" "$(wa on 'PASS 3 of 3')" 0
+eq "audit FAIL is refused" "$(wa on 'FAIL 2 of 3')" 1
+eq "no sandbox where one is expected is refused" "$(wa on 'OFF x')" 1
+eq "no sandbox where none is wanted" "$(wa off 'OFF x')" 0
+eq "no answer is no proof" "$(wa on '')" 2
+wa on $'PASS 3 of 3\n  note  the work folder is in memory: x' >/dev/null; grep -q 'gone at a stop' "${W}/wa.out" && ok "missing data partition is reported" || bad "missing data partition"
+( MK_RUN="${W}/dry"; mkdir -p "${MK_RUN}"; : > "${MK_RUN}/relay.env"; MK_DRY_RUN=1 mk_relay_stop >/dev/null; [ -f "${MK_RUN}/relay.env" ] ) && ok "a dry run leaves the relay alone" || bad "relay in a dry run"
+rs() { ( MK_RUN="${W}/rs"; MK_CONF="${W}/rs.conf"; printf 'MODEL_ENDPOINT="%s"\nMODEL_NAMES="m"\n' "$1" > "${MK_CONF}"; chmod 644 "${MK_CONF}"; systemctl() { :; }; mk_instance_id() { echo 3; }; MODEL_ENDPOINT=http://127.0.0.1:1 MODEL_NAMES=m; mk_relay_start agent >/dev/null 2>&1; [ -f "${MK_RUN}/relay.env" ] && echo started || echo none ); }
+if [ "$(id -u)" = 0 ]; then
+    eq "relay starts with the stored endpoint" "$(rs http://127.0.0.1:1)" started; rm -rf "${W}/rs"
+    eq "an endpoint withdrawn during a launch is not offered" "$(rs '')" none
+fi
 eq "memory check counts the files brought along" "$(CHILD_RAMROOT_MIB=100 MK_LAUNCH_FILES_MIB=100 mk_ramroot_need_mib)" "1012"
 # the child's side, installed into a fake child root
 if [ "$(id -u)" = 0 ]; then

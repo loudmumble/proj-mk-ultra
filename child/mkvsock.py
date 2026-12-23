@@ -124,11 +124,12 @@ class Drain:
         self.sock.close()
 
     def read(self, most, timeout=None):
-        """Up to MOST bytes; b'' at the end of the stream."""
+        """Up to MOST bytes; b'' at the end of the stream, OSError if the
+        connection broke instead of ending."""
         with self.cond:
             if not self.cond.wait_for(lambda: self.buf or self.eof, timeout):
                 raise TimeoutError("the child does not answer")
-            if isinstance(self.error, Overflow):
+            if self.error is not None and (isinstance(self.error, Overflow) or not self.buf):
                 raise self.error
             data = bytes(self.buf[:most])
             del self.buf[:most]

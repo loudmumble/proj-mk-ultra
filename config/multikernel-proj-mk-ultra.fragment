@@ -12,6 +12,7 @@ CONFIG_CONTIG_ALLOC=y
 CONFIG_HOTPLUG_CPU=y
 CONFIG_MULTIKERNEL=y
 # the socket between host and child: files out, the model endpoint, kerf exec
+CONFIG_VSOCKETS=y
 CONFIG_MULTIKERNEL_VSOCKETS=y
 # child console (console=mktty0, /dev/mktty on the host)
 CONFIG_MKTTY=y
@@ -50,6 +51,15 @@ CONFIG_SECURITY_LOCKDOWN_LSM_EARLY=y
 CONFIG_MODULE_SIG=y
 CONFIG_MODULE_SIG_ALL=y
 CONFIG_MODULE_SIG_SHA256=y
+# The agent's sandbox in the child (child/sandbox.py, systemd-nspawn)
+CONFIG_NAMESPACES=y
+CONFIG_USER_NS=y
+CONFIG_PID_NS=y
+CONFIG_NET_NS=y
+CONFIG_SECCOMP=y
+CONFIG_SECCOMP_FILTER=y
+# lets 'ss' see programs of the host that a child could reach
+CONFIG_VSOCKETS_DIAG=y
 
 # Config visibility for every check in this repo (zgrep /proc/config.gz)
 CONFIG_IKCONFIG=y

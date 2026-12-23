@@ -531,8 +531,10 @@ $ df -h /data       # the child's data partition
 ```
 
 Note: `agent` is an ordinary user without `sudo` - by design (root inside the
-child could attack the child's kernel, which is the isolation boundary). Log
-in as `root` on the console when you need to administer the child.
+child could attack the child's kernel, which is the isolation boundary). `root`
+is locked. To administer the child, stop it, give root a password of its own
+with `sudo mkultra child-passwd --root`, launch again and log in as `root` on
+the console.
 
 Leave the console with **Ctrl+]** followed by **.** (the child keeps running).
 `sudo mkultra console --log` shows the captured boot log without attaching.

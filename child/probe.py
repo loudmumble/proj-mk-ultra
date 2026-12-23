@@ -9,6 +9,7 @@ import errno
 import os
 import socket
 import sys
+import tempfile
 
 LIBC = ctypes.CDLL(None, use_errno=True)
 CLONE_NEWUSER = 0x10000000
@@ -62,7 +63,9 @@ def write_file(path):
 
 
 def scratch(folder):
-    path = f"{folder}/.mkultra-probe-{os.getpid()}"
+    # a name of its own: two audits can run at the same time
+    fd, path = tempfile.mkstemp(prefix=".mkultra-probe-", dir=folder)
+    os.close(fd)
     write_file(path)
     os.unlink(path)
 
@@ -99,6 +102,7 @@ def main():
     for path in ("/x", "/usr/bin/test_file", "/etc/passwd", "/usr/local/lib/mkultra/x"):
         refused(f"writing {path}", lambda p=path: write_file(p), errno.EROFS, errno.EACCES)
     works("writing the work folder", lambda: scratch("/workspace/io/out"))
+    works("writing the home folder", lambda: scratch("/home/agent"))
     works("writing /tmp", lambda: scratch("/tmp"))
     for path in ("/dev/mem", "/dev/kmsg", "/dev/mktty0", "/proc/kcore", "/sys/fs/multikernel/instances"):
         refused(f"opening {path}", lambda p=path: os.close(os.open(p, os.O_RDONLY)))

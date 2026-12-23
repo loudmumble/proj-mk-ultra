@@ -32,6 +32,10 @@ class Refused(Exception):
     pass
 
 
+class Incomplete(Exception):
+    pass
+
+
 def drop_root():
     """For good: to the user behind sudo, else to nobody."""
     if os.geteuid() != 0:
@@ -158,6 +162,17 @@ class Blocks:
         self.ended = size == 0
         return not self.ended
 
+    def missed(self):
+        """After the archive: what the child says is missing from it."""
+        while self.read(mkvsock.WINDOW):
+            pass
+        size = int.from_bytes(self.drain.read_exact(4, 60), "little")
+        if size > mkvsock.WINDOW:
+            raise Refused("the child broke the protocol")
+        text = self.drain.read_exact(size, 60).decode("utf-8", "replace")
+        mkvsock.send_all(self.sock, b"k")
+        return text.split("\n") if text else []
+
 
 def parts_of(name):
     parts = [p for p in name.split("/") if p not in ("", ".")]
@@ -251,12 +266,17 @@ def fetch(cid, dest, limit_mib):
         stream = Blocks(drain, sock, limit + (limit >> 2) + (1 << 20))
         with tarfile.open(fileobj=stream, mode="r|") as tar:
             files, total, skipped = unpack(tar, dest, limit)
+        missed = stream.missed()
     except Exception:
         print(f"  what had arrived until then is in {show(dest)}", file=sys.stderr)
         raise
     finally:
         drain.close()
     print(f"{files} file(s), {total} bytes" + (f", {skipped} left out" if skipped else ""))
+    for line in missed[:20]:
+        print(f"  not complete: {show(line)}", file=sys.stderr)
+    if missed:
+        raise Incomplete(f"{len(missed)} result(s) could not be read or changed meanwhile")
 
 
 # ----------------------------------------------------------------- status ---
@@ -273,6 +293,8 @@ def status(cid):
             text += data
     finally:
         drain.close()
+    if not text:
+        raise EOFError("the child sent no status")
     print(re.sub(r"[^\n -~]", "?", text.decode("utf-8", "replace")), end="")
 
 
@@ -291,6 +313,9 @@ def main(argv):
         else:
             print("usage: child-link.py pack DIR | fetch CID DEST MB | status CID", file=sys.stderr)
             return 2
+    except Incomplete as err:
+        print(f"  {err}", file=sys.stderr)
+        return 4
     except (Refused, mkvsock.Overflow, EOFError, OSError, MemoryError, tarfile.TarError) as err:
         print(f"  {type(err).__name__}: {err}" if not isinstance(err, Refused) else f"  refused: {err}", file=sys.stderr)
         return 1

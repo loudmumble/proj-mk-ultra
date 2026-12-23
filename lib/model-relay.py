@@ -44,6 +44,8 @@ CHAT_KEYS = frozenset("""
 MESSAGE_KEYS = frozenset("""
     role content name tool_calls tool_call_id tool_name images thinking reasoning_content
     refusal""".split())
+# what mkultra-relay.service hides from the relay (PrivateTmp, ProtectHome)
+HIDDEN = re.compile(r"/+(tmp|var/tmp|home|root|run/user|var/run/user)(/|$)")
 SHOW_KEYS = ("details", "model_info", "capabilities", "parameters", "template")
 GET_PATHS = ("/v1/models", "/api/tags", "/api/version")
 POST_PATHS = ("/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/api/chat",
@@ -65,6 +67,9 @@ def parse_endpoint(url):
             path = path[2:]
         if not re.fullmatch(r"/[A-Za-z0-9._/+@-]{1,100}", path) or ".." in path.split("/"):
             raise ValueError("a UNIX socket is written unix:/path/to/socket")
+        if HIDDEN.match(os.path.normpath(path)):
+            raise ValueError("the relay runs without access to /tmp, /var/tmp, /home, /root and /run/user: "
+                             "let the model server put its socket elsewhere, e.g. in a folder below /run")
         return "unix", path, None
     try:
         parts = urlsplit(url)
@@ -137,11 +142,14 @@ def ask(endpoint, method, path, body=None, timeout=10):
 
 
 def runs_here(endpoint, name):
-    """Ollama can hold names of models that run on its maker's computers."""
+    """Ollama can hold names of models that run on its maker's computers.
+    None: the server gave no clear answer, which is not a yes."""
     status, info = ask(endpoint, "POST", "/api/show", {"model": name})
     if status == 200 and isinstance(info, dict):
         return not (info.get("remote_host") or info.get("remote_model"))
-    return True                                 # not Ollama
+    if status in (404, 405, 501):
+        return True                             # not Ollama: it has no such request
+    return None
 
 
 # ---------------------------------------------------------------- request ---
@@ -291,15 +299,17 @@ class Relay:
                 continue
             self.waiting = False
             drain = mkvsock.Drain(sock, MAX_HEAD + MAX_BODY + 65536)
+            asked = False
             try:
-                if drain.read(1) == b"G":       # waits here until the agent asks
+                asked = drain.read(1) == b"G"   # waits here until the agent asks
+                if asked:
                     self.serve(sock, drain)
-                else:
-                    time.sleep(1)
             except Exception as err:  # noqa: BLE001 - the agent must not be able to end a worker
                 log(f"request ended: {type(err).__name__}: {err}")
             finally:
                 drain.close()
+            if not asked:                       # the child's broker went away
+                time.sleep(1)
 
     def serve(self, sock, drain):
         what = "?"
@@ -312,6 +322,8 @@ class Relay:
             elif method == "POST" and path in POST_PATHS:
                 body = clean(path, read_body(drain, sock, fields, rest), self.names)
                 if not self.local(body["model"]):
+                    if self.checked[body["model"]][1] is None:
+                        raise Bad(502, "the model server does not say where this model runs; try again")
                     raise Bad(403, "this model does not run on this machine")
                 status = self.post(sock, drain, path, body)
             else:
@@ -432,7 +444,12 @@ def test(url, text):
         if name not in there:
             print(f"{name}: not on this server (it has: {', '.join(sorted(map(ascii, there))) or 'none'})")
             bad = 1
-        elif not runs_here(endpoint, name):
+            continue
+        here = runs_here(endpoint, name)
+        if here is None:
+            print(f"{name}: the server does not say where it runs - refused until it does")
+            bad = 1
+        elif not here:
             print(f"{name}: runs on somebody else's computers - refused")
             return 3
         else:

@@ -9,7 +9,8 @@ Runs as root in the child:
 The three locks of the SUSPICIOUS framework, all set by systemd-nspawn:
   identity     a user namespace picked at start; the agent's UID 1000 is an
                unused number outside, no capabilities, no new privileges
-  filesystem   the root is read-only; only the work folder and /tmp are not
+  filesystem   the root is read-only; only the work folder, the agent's home
+               folder and /tmp are not
   syscalls     a deny list on top of nspawn's own allow list
 The agent has no network: its namespace holds the loopback device alone.
 """
@@ -25,11 +26,15 @@ LIB = "/usr/local/lib/mkultra"
 AGENT_ROOT = "/srv/agent"
 RUN = "/run/mkultra"
 IO = f"{RUN}/io"
+HOME = f"{RUN}/home"
 MODEL_DIR = f"{RUN}/model"
 AUDIT_FILE = f"{RUN}/audit"
 PACKED_FILES = "/srv/mkultra-files"     # what 'mkultra launch --files' brought
 CONFIG = "/etc/mkultra-child.json"
 DISK_WORKSPACE = "/data/workspace"
+# Not on the data partition: that one is kept when the child is built again,
+# and what an earlier agent left there must not run at the next login.
+DISK_HOME = "/var/lib/mkultra-home"
 
 SYSCALLS = ("~@privileged @clock @cpu-emulation @obsolete @swap @mount @module "
             "@debug @reboot @raw-io")
@@ -84,16 +89,20 @@ def setup():
     if not os.path.ismount(IO):
         if not in_memory() and os.path.ismount("/data") and os.path.isdir(DISK_WORKSPACE) \
                 and not os.path.islink(DISK_WORKSPACE):
-            subprocess.run(["mount", "--bind", DISK_WORKSPACE, IO], check=True)
-            subprocess.run(["mount", "-o", "remount,bind,nosuid,nodev", IO], check=True)
+            bind(DISK_WORKSPACE, IO)
         else:
             if not in_memory():
                 console("MKULTRA: no data partition - the agent's work folder is in memory and is lost at stop")
-            # a mount of its own: the root of an in-memory child cannot be
-            # mapped into a user namespace, an ordinary tmpfs can
-            subprocess.run(["mount", "-t", "tmpfs", "-o", "nosuid,nodev,mode=0755,size=50%",
-                            "mkultra-io", IO], check=True)
+            in_tmpfs(IO, "50%")
     os.chown(IO, uid, gid)
+    os.makedirs(HOME, exist_ok=True)
+    if not os.path.ismount(HOME):
+        if in_memory():
+            in_tmpfs(HOME, "25%")
+        else:
+            os.makedirs(DISK_HOME, exist_ok=True)
+            bind(DISK_HOME, HOME)
+    os.chown(HOME, uid, gid)
     for name in ("in", "out"):
         path = f"{IO}/{name}"
         # a disk's work folder was the agent's in earlier runs: a link it left
@@ -115,6 +124,18 @@ def setup():
         subprocess.run(["nvidia-modprobe", "-u", "-c", "0"], check=False)
 
 
+def bind(source, target):
+    subprocess.run(["mount", "--bind", source, target], check=True)
+    subprocess.run(["mount", "-o", "remount,bind,nosuid,nodev", target], check=True)
+
+
+def in_tmpfs(target, size):
+    # a mount of its own: the root of an in-memory child cannot be mapped
+    # into a user namespace, an ordinary tmpfs can
+    subprocess.run(["mount", "-t", "tmpfs", "-o", f"nosuid,nodev,mode=0755,size={size}",
+                    "mkultra", target], check=True)
+
+
 def write(path, text, missing_ok=False):
     try:
         with open(path, "w", encoding="ascii") as out:
@@ -134,7 +155,7 @@ def nspawn_args(command, tty):
             "--link-journal=no", "--resolv-conf=off", "--timezone=off",
             "--user=agent", "--chdir=/workspace/io",
             "--bind-ro=/usr", "--tmpfs=/tmp:mode=1777",
-            f"--bind={IO}:/workspace/io:idmap"]
+            f"--bind={IO}:/workspace/io:idmap", f"--bind={HOME}:/home/agent:idmap"]
     for name in ETC:
         if os.path.exists(f"/etc/{name}") and os.path.lexists(f"{AGENT_ROOT}/etc/{name}"):
             args.append(f"--bind-ro=/etc/{name}")
@@ -276,6 +297,15 @@ def check_child():
     return out
 
 
+def notes():
+    """What is no fault of the sandbox but the host has to know."""
+    with open("/proc/mounts", encoding="utf-8") as src:
+        kinds = [line.split()[2] for line in src if line.split()[1] == IO]
+    if not in_memory() and kinds[-1:] == ["tmpfs"]:
+        return ["  note  the work folder is in memory: there is no usable data partition"]
+    return []
+
+
 def run_probe():
     """probe.py in a sandbox like the agent's; its view and ours of it."""
     uid, _ = agent_ids()
@@ -334,7 +364,7 @@ def audit(quiet=False):
     lines = [f"  FAIL  {n}: {d}" if d else f"  ok    {n}" for n, d in results]
     head = f"{'FAIL' if failed else 'PASS'} {len(results) - len(failed)} of {len(results)} checks, " \
            f"{time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}"
-    save("\n".join([head, *lines]) + "\n")
+    save("\n".join([head, *notes(), *lines]) + "\n")
     if failed:
         console("MKULTRA-AUDIT-FAIL " + "; ".join(f"{n}: {d}" for n, d in failed)[:2000])
         stop_everything()

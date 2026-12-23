@@ -543,7 +543,7 @@ ls /dev/sda 2>&1                    # No such file — host NVMe invisible
 |-----------|-------------|
 | Host taint = 0 forever | Host loads nouveau only; NVIDIA modules live only in the child |
 | Child cannot reach host data | Host disks are never handed over; the child runs from its own memory or from a disk of its own |
-| Untrusted code cannot persist | In-memory child: nothing outlives a stop except what you `fetch`. Child on a disk: the agent can write only its work folder (`/data/workspace`), but that folder **does** persist, and so would a change made by root in the child |
+| Untrusted code cannot persist | In-memory child: nothing outlives a stop except what you `fetch`. Child on a disk: the agent can write only its work folder (`/data/workspace`), which **does** persist, also over a rebuild, and its home, which a rebuild replaces, and so would a change made by root in the child |
 | The agent stays in its sandbox | Triple lock inside the child (`child/sandbox.py`), proven at boot, before each session and every five minutes: `sudo mkultra audit` |
 | Memory corruption cannot cross kernels | Boot-time ZONE_MOVABLE reservation + baseline pool, verified by spawn preflight |
 | Devices cannot DMA across boundaries | IOMMU (VT-d/AMD-Vi) + per-device passthrough list |

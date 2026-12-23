@@ -464,6 +464,20 @@ mk_console_filtered() { # KERF ARGS...
     "${py}" -I "${MK_ROOT}/lib/console-filter.py" --charset "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" -- "$@"
 }
 
+# Attach this terminal to a running child. The background capture would
+# compete for the same output, so it pauses meanwhile.
+mk_console_attach() { # NAME - exit status of the console
+    local name="$1" log="${MK_LOG_DIR}/console-$1.log" k rc=0
+    k="$(mk_kerf_bin)" || { mk_err "kerf is not installed"; return 1; }
+    [ -f "${log}" ] && { echo "--- last lines captured so far ---"; tail -n 25 "${log}" | cat -v; echo "---"; }
+    systemctl stop "mkultra-console-${name}.service" 2>/dev/null || true
+    mk_info "attaching to ${name}. Press Enter for a login prompt. Detach: Ctrl+] then ."
+    mk_mount_sysfs
+    mk_console_filtered "${k}" console "${name}" || rc=$?
+    [ "$(mk_instance_status "${name}")" = active ] && mk_console_capture "${name}" >/dev/null
+    return "${rc}"
+}
+
 mk_instance_start() { # NAME [console]
     local name="$1" console="${2:-}" st i
     if [ "${console}" = console ] && mk_is_tty; then
@@ -491,13 +505,7 @@ mk_instance_start() { # NAME [console]
             active)
                 mk_ok "instance ${name} started (status: active)"
                 if [ "${console}" = console ] && mk_is_tty; then
-                    local k; k=$(mk_kerf_bin) || return 0
-                    local log="${MK_LOG_DIR}/console-${name}.log"
-                    systemctl stop "mkultra-console-${name}.service" 2>/dev/null || true
-                    [ -f "${log}" ] && { echo "--- early console output ---"; tail -n 25 "${log}" | cat -v; echo "---"; }
-                    mk_info "attaching to ${name}. Press Enter for a login prompt. Detach: Ctrl+] then ."
-                    mk_console_filtered "${k}" console "${name}" || true
-                    [ "$(mk_instance_status "${name}")" = active ] && mk_console_capture "${name}" >/dev/null
+                    mk_console_attach "${name}" || true
                 fi
                 return 0 ;;
             failed|absent) mk_kerf_explain "instance ${name} went to '${st}' after start"; return 1 ;;
@@ -871,12 +879,12 @@ mk_child_install_sandbox() { # ROOT ram|disk
     # mounted read-only when it starts, and an /etc without secrets.
     a="${r}/srv/agent"
     rm -rf --one-file-system "${a}"
-    mkdir -p "${a}"/{usr,etc,proc,sys,dev,run/model,tmp,var/tmp,root,home,workspace/io} || return 1
+    mkdir -p "${a}"/{usr,etc,proc,sys,dev,run/model,tmp,var/tmp,root,home/agent,workspace/io} || return 1
     for d in bin sbin lib lib32 lib64 libx32; do
         [ -L "${r}/${d}" ] && cp -P "${r}/${d}" "${a}/${d}"
     done
     awk -F: '$1=="agent"{print $3, $4}' "${r}/etc/passwd" > "${a}/etc/ids" && read -r d f < "${a}/etc/ids"; rm -f "${a}/etc/ids"
-    printf 'root:x:0:0::/root:/usr/sbin/nologin\nagent:x:%s:%s::/workspace/io:/bin/bash\nnobody:x:65534:65534::/:/usr/sbin/nologin\n' "${d:-1000}" "${f:-1000}" > "${a}/etc/passwd"
+    printf 'root:x:0:0::/root:/usr/sbin/nologin\nagent:x:%s:%s::/home/agent:/bin/bash\nnobody:x:65534:65534::/:/usr/sbin/nologin\n' "${d:-1000}" "${f:-1000}" > "${a}/etc/passwd"
     printf 'root:x:0:\nagent:x:%s:\nnogroup:x:65534:\n' "${f:-1000}" > "${a}/etc/group"
     printf '127.0.0.1 localhost agent\n::1 localhost\n' > "${a}/etc/hosts"
     printf 'agent\n' > "${a}/etc/hostname"
@@ -921,8 +929,9 @@ mk_child_words() {
 # vsock port: the child could connect to it.
 mk_vsock_listeners_ok() {
     local l
-    mk_have ss || { mk_warn "ss (iproute2) is missing - cannot check for programs that listen on vsock"; return 0; }
-    l="$(ss -H -l -p --vsock 2>/dev/null | grep . || true)"
+    mk_have ss || { mk_err "ss (package iproute2) is missing - cannot check for programs of this host that a child could reach"; return 1; }
+    l="$(ss -H -l -p --vsock 2>&1)" || { mk_err "cannot check for programs of this host that a child could reach: ss: ${l}"; return 1; }
+    l="$(grep . <<< "${l}" || true)"
     [ -z "${l}" ] && return 0
     mk_err "a program on this host listens for vsock connections, and a child could reach it - stop it first:"
     sed 's/^/      /' <<< "${l}" >&2
@@ -950,16 +959,22 @@ mk_child_status() { # NAME - the child's last audit result, as text it chose
     MK_PY_TIMEOUT=20 mk_py "${MK_ROOT}/lib/child-link.py" status "${id}" 2>/dev/null
 }
 
-# After a start: 0 the sandbox is proven, 1 it failed, 2 no answer in time
+# After a start: 0 the sandbox is proven (or was never wanted), 1 it failed,
+# 2 no answer in time
 mk_child_wait_audit() { # NAME
     local name="$1" end text=""
-    end=$(( $(date +%s) + ${CHILD_AUDIT_WAIT:-60} ))
-    mk_info "waiting for the child to prove its sandbox (up to ${CHILD_AUDIT_WAIT:-60}s)"
+    end=$(( $(date +%s) + ${CHILD_AUDIT_WAIT:-120} ))
+    mk_info "waiting for the child to prove its sandbox (up to ${CHILD_AUDIT_WAIT:-120}s)"
     while [ "$(date +%s)" -lt "${end}" ] && [ "$(mk_instance_status "${name}")" = active ]; do
         text="$(mk_child_status "${name}")"
         case "${text}" in
-            PASS*) mk_ok "sandbox audit in the child: $(head -n 1 <<< "${text}")"; return 0 ;;
-            OFF*)  mk_warn "sandbox: ${text}"; return 0 ;;
+            PASS*)
+                mk_ok "sandbox audit in the child: $(head -n 1 <<< "${text}")"
+                mk_child_volatile_note "${text}" && mk_warn "the child found no usable data partition: the agent's work is in memory and is gone at a stop, unless you fetch it"
+                return 0 ;;
+            OFF*)
+                [ "${CHILD_SANDBOX:-}" = off ] || { mk_err "the child has no agent sandbox, but this host expects one (CHILD_SANDBOX=${CHILD_SANDBOX:-})"; return 1; }
+                mk_warn "sandbox: ${text}"; return 0 ;;
             FAIL*) mk_err "the sandbox audit in the child failed:"; grep -v '^  ok ' <<< "${text}" | sed 's/^/      /' >&2; return 1 ;;
         esac
         sleep 2
@@ -967,10 +982,28 @@ mk_child_wait_audit() { # NAME
     return 2
 }
 
-mk_relay_start() { # NAME
-    local id; id="$(mk_instance_id "$1")"
+mk_child_volatile_note() { grep -q '^  note  the work folder is in memory' <<< "$1"; } # STATUS-TEXT
+
+# mk_relay_locked COMMAND... - one change of the relay or of the endpoint at
+# a time: 'endpoint off' must also hold for a launch that is under way.
+mk_relay_locked() {
+    if [ "${MK_DRY_RUN:-0}" = 1 ]; then "$@"; return; fi
+    mkdir -p "${MK_RUN}" || return 1
+    ( flock -w 60 9 || { mk_err "the model relay is being changed by another command"; exit 1; }; "$@" ) 9> "${MK_RUN}/relay.lock"
+}
+
+# KEY=VALUE pairs into the config, then the running relay ends
+mk_endpoint_withdraw() { mk_config_set_many "$@" && mk_relay_stop; }
+
+mk_relay_start() { mk_relay_locked _mk_relay_start "$1"; } # NAME
+_mk_relay_start() {
+    local id now; id="$(mk_instance_id "$1")"
     mk_relay_stop
     mk_model_on_host || return 0
+    if [ "${MK_DRY_RUN:-0}" = 1 ]; then echo "  [dry-run] start mkultra-relay.service (${MODEL_ENDPOINT})"; return 0; fi
+    # the settings this launch began with may have been withdrawn since
+    now="$(unset MODEL_ENDPOINT MODEL_NAMES; mk_load_config >/dev/null 2>&1; echo "${MODEL_ENDPOINT:-}|${MODEL_NAMES:-}")"
+    [ "${now}" = "${MODEL_ENDPOINT}|${MODEL_NAMES}" ] || { mk_warn "the model endpoint was changed during this launch: this child gets no model"; return 0; }
     [[ "${id}" =~ ^[0-9]+$ ]] || return 1
     ( umask 077; printf 'MKULTRA_CID=%s\nMODEL_ENDPOINT=%s\nMODEL_NAMES="%s"\n' "${id}" "${MODEL_ENDPOINT}" "${MODEL_NAMES}" > "${MK_RUN}/relay.env" )
     if systemctl start mkultra-relay.service 2>/dev/null; then mk_ok "the agent can use ${MODEL_NAMES} at ${MODEL_ENDPOINT} (inside: http://127.0.0.1:11434)"
@@ -978,6 +1011,7 @@ mk_relay_start() { # NAME
 }
 mk_relay_stop() {
     [ -f "${MK_RUN}/relay.env" ] || return 0
+    if [ "${MK_DRY_RUN:-0}" = 1 ]; then echo "  [dry-run] stop mkultra-relay.service"; return 0; fi
     systemctl stop mkultra-relay.service 2>/dev/null || true
     rm -f "${MK_RUN}/relay.env"
 }
@@ -1185,6 +1219,10 @@ mk_launch() {
             # other resources while it runs changes nothing: say so with a
             # distinct result (3) instead of reporting this launch as done.
             if mk_instance_exists "${name}" && [ "$(mk_instance_status "${name}")" = active ]; then
+                if [ -n "${MK_LAUNCH_FILES:-}" ]; then
+                    mk_err "instance ${name} is already running - the files were NOT copied. Stop it first: sudo mkultra stop ${name}"
+                    return 3
+                fi
                 local was want
                 was="$(cat "${MK_RUN}/active-instance.res" 2>/dev/null)"; want="${cpus}|${mem}|$(mk_child_devices)"
                 if [ -n "${MK_LAUNCH_CPUS:-}${MK_LAUNCH_MEMORY:-}${MK_LAUNCH_DEVICES+x}" ] && [ "${was}" != "${want}" ]; then
@@ -1260,6 +1298,7 @@ _mk_launch_start() {
     # anything else is the remains of an earlier attempt and is rebuilt.
     if mk_instance_exists "${name}"; then
         if [ "$(mk_instance_status "${name}")" = active ]; then
+            [ -z "${packed:-}" ] || { mk_err "instance ${name} was started meanwhile - the files were NOT copied"; return 3; }
             mk_ok "instance ${name} is already running (stop it first to relaunch: sudo mkultra stop ${name})"
             mkdir -p "${MK_RUN}"; echo "${name}" > "${MK_RUN}/active-instance"
             return 0
@@ -1302,6 +1341,14 @@ _mk_launch_start() {
     [ -z "${packed}" ] || rm -f "${packed}"
     # a child that did not come up is removed again (the pool stays, the
     # console log and the kerf log keep the evidence)
+    #
+    # With a sandbox the console comes last: first the child has to prove it,
+    # and the model has to be there when the agent's first session begins.
+    local attach=""
+    if [ "${profile}" = agent ] && [ -n "${CHILD_SANDBOX:-}" ] && [ -n "${console}" ]; then attach="${console}"; console=""; fi
+    # this run's own mark: results fetched from an earlier child of the same
+    # name say nothing about this one (see _warn_unfetched)
+    if [ "${MK_DRY_RUN:-0}" != 1 ]; then mkdir -p "${MK_RUN}"; echo "$(date +%s)-${BASHPID}-${RANDOM}" > "${MK_RUN}/run-${name}"; fi
     mk_instance_start "${name}" "${console}" || { mk_instance_stop "${name}" >/dev/null 2>&1; return 1; }
     # "active" only says the start was issued. The first sign of life is
     # console output; say so plainly when there is none.
@@ -1309,20 +1356,18 @@ _mk_launch_start() {
         if mk_console_alive "${name}" "${MK_ALIVE_WAIT:-15}"; then mk_ok "the child is printing to its console (it is running)"
         else mk_warn "no console output from ${name} after ${MK_ALIVE_WAIT:-15}s - its kernel may not have come up. Look: sudo mkultra console --log ; sudo dmesg | tail -40"; fi
     fi
-    mkdir -p "${MK_RUN}"; echo "${name}" > "${MK_RUN}/active-instance"; rm -f "${MK_RUN}/fetched-${name}"
+    mkdir -p "${MK_RUN}"; echo "${name}" > "${MK_RUN}/active-instance"
     [ "${profile}" = agent ] && echo "${cpus}|${mem}|$(mk_child_devices)" > "${MK_RUN}/active-instance.res"
     if [ "${profile}" = agent ] && [ -n "${CHILD_SANDBOX:-}" ] && [ "${MK_DRY_RUN:-0}" != 1 ]; then
         mk_relay_start "${name}"
-        if [ -z "${console}" ]; then
-            local proven=0; mk_child_wait_audit "${name}" || proven=$?
-            if [ "${proven}" = 1 ]; then
-                mk_instance_stop "${name}"; rm -f "${MK_RUN}/active-instance" "${MK_RUN}/active-instance.res"
-                mk_err "the child was stopped: the agent is not run without its sandbox"
-                return 1
-            elif [ "${proven}" = 2 ]; then
-                mk_warn "the child has not reported its audit yet - it starts no agent before that. Look: sudo mkultra audit"
-            fi
+        local proven=0; mk_child_wait_audit "${name}" || proven=$?
+        if [ "${proven}" != 0 ]; then
+            [ "${proven}" = 1 ] || mk_err "the child has not reported a sandbox audit within ${CHILD_AUDIT_WAIT:-120}s (more time: CHILD_AUDIT_WAIT in ${MK_CONF}). Look: sudo mkultra console --log ${name}"
+            mk_instance_stop "${name}"; rm -f "${MK_RUN}/active-instance" "${MK_RUN}/active-instance.res"
+            mk_err "the child was stopped: the agent is not run without a proven sandbox"
+            return 1
         fi
+        if [ -n "${attach}" ] && mk_is_tty; then mk_console_attach "${name}" || true; fi
     fi
     mk_log INFO "launched ${profile} instance ${name} (cpus ${cpus}, ${mem}, devices '${devs}')"
     return 0

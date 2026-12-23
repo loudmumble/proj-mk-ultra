@@ -120,7 +120,7 @@ Supported distribution families (validated by the automated tests, not yet on re
 
 ### Files and model
 
-The agent works in `/workspace/io`: what you brought is in `in`, what it wants to hand back goes to `out`. Everything else it sees is read-only, apart from `/tmp`.
+The agent works in `/workspace/io`: what you brought is in `in`, what it wants to hand back goes to `out`. Its home folder and `/tmp` are writable too, but are not fetched. Everything else it sees is read-only.
 
 ```bash
 sudo mkultra launch --files ~/task          # copied; links are copied as links, never followed
@@ -129,11 +129,11 @@ sudo mkultra fetch ~/task-results           # a new folder, owned by you
 sudo mkultra stop --all
 ```
 
-`fetch` runs as you, not as root. It takes plain files, folders and links that stay inside the folder, drops setuid bits, and stops at `FETCH_MAX_MB` (1024). The contents are the agent's: look before you run anything. With a child disk the work folder is `/data/workspace` on that disk and stays; `--files` is for the in-memory child only.
+`fetch` runs as you, not as root. It takes plain files, folders and links that stay inside the folder, drops setuid bits, and stops at `FETCH_MAX_MB` (1024). If a file could not be read or changed during the copy, it says so and does not count as fetched. The contents are the agent's: look before you run anything. With a child disk the work folder is `/data/workspace` on that disk and stays, even when the child OS is built again: after a compromise treat it as hostile, and format the data partition if you want a clean start. The agent's home is on the root partition and is replaced with it. `--files` is for the in-memory child only.
 
 The model server is one of these, never another machine:
 
-- **on this host** - `sudo mkultra endpoint set http://127.0.0.1:11434 --model NAME` (repeat `--model` for more; `unix:/path/to/socket` works too). Inside the sandbox it is at `http://127.0.0.1:11434`, and `OPENAI_BASE_URL` and `OLLAMA_HOST` are set. A small service without root (`mkultra-relay`) dials the child and passes on chat, completion and embedding requests for the models you named. It writes each request anew, refuses everything else (other models, model downloads, images by link, models that Ollama runs on its maker's computers), and systemd allows it no address but loopback.
+- **on this host** - `sudo mkultra endpoint set http://127.0.0.1:11434 --model NAME` (repeat `--model` for more; `unix:/path/to/socket` works too, but not below `/tmp`, `/home`, `/root` or `/run/user`, which the relay cannot see). Inside the sandbox it is at `http://127.0.0.1:11434`, and `OPENAI_BASE_URL` and `OLLAMA_HOST` are set. A small service without root (`mkultra-relay`) dials the child and passes on chat, completion and embedding requests for the models you named. It writes each request anew, refuses everything else (other models, model downloads, images by link, models that Ollama runs on its maker's computers), and systemd allows it no address but loopback.
 - **inside the child** - `sudo mkultra endpoint set child`. The server runs next to the agent in the sandbox; bring the program and the model file with `--files`, and count them twice in the child's memory.
 
 `sudo mkultra endpoint show | test | off` do what they say. A change applies to the next launch.

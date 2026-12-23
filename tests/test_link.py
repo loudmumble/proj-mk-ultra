@@ -190,8 +190,10 @@ class ResultsOut(unittest.TestCase):
             thread.start()
             drain = mkvsock.Drain(here, 2 * mkvsock.WINDOW)
             try:
-                with tarfile.open(fileobj=link.Blocks(drain, here, limit), mode="r|") as tar:
+                stream = link.Blocks(drain, here, limit)
+                with tarfile.open(fileobj=stream, mode="r|") as tar:
                     done = link.unpack(tar, self.dest, limit)
+                self.missed = stream.missed()
                 with open(f"{out}/big", "rb") as a, open(f"{self.dest}/big", "rb") as b:
                     self.assertEqual(a.read(), b.read())
                 return done
@@ -201,6 +203,80 @@ class ResultsOut(unittest.TestCase):
 
     def test_broker_to_host(self):
         self.assertEqual(self.both_ends(), (1, 300000, 0))
+        self.assertEqual(self.missed, [])
+
+    def collect(self, change):
+        """What the broker archives while CHANGE(entry) runs before each entry."""
+        missed, data, real = [], io.BytesIO(), broker.add
+
+        def add(tar, folder, entry, *rest):
+            change(entry)
+            real(tar, folder, entry, *rest)
+
+        broker.add = add
+        self.addCleanup(setattr, broker, "add", real)
+        with tarfile.open(fileobj=data, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+            top = os.open(self.dest, os.O_RDONLY)
+            broker.add_folder(tar, top, "", 0, missed)
+            os.close(top)
+        data.seek(0)
+        with tarfile.open(fileobj=data) as tar:
+            return {m.name: tar.extractfile(m).read() if m.isreg() else None for m in tar}, missed
+
+    def test_folder_swapped_for_a_link(self):
+        secret = f"{self.tmp.name}/secret"
+        os.makedirs(f"{self.dest}/d")
+        os.mkdir(secret)
+        for folder in (secret, f"{self.dest}/d"):
+            with open(f"{folder}/f", "w", encoding="ascii") as out:
+                out.write(os.path.basename(folder))
+
+        def swap(entry):
+            if entry == "f":                    # the broker is in 'd' already
+                os.rename(f"{self.dest}/d", f"{self.dest}/e")
+                os.symlink(secret, f"{self.dest}/d")
+
+        self.assertEqual(self.collect(swap)[0]["d/f"], b"d")
+
+    def test_missing_and_changed_results_are_reported(self):
+        for name in ("a", "b", "c"):
+            with open(f"{self.dest}/{name}", "wb") as out:
+                out.write(b"x" * 10)
+        got, missed = self.collect(lambda entry: os.unlink(f"{self.dest}/b") if entry == "b" else None)
+        self.assertEqual(sorted(got), ["a", "c"])
+        self.assertEqual(len(missed), 1)
+        self.assertTrue(missed[0].startswith("b: "))
+        real = broker.Exactly.read
+
+        def read(this, count):                  # the agent cuts the file now
+            os.truncate(f"{self.dest}/a", 4)
+            return real(this, count)
+
+        broker.Exactly.read = read
+        self.addCleanup(setattr, broker.Exactly, "read", real)
+        got, missed = self.collect(lambda entry: None)
+        self.assertEqual((len(got["a"]), missed), (10, ["a: changed while it was read"]))
+
+    def test_very_deep_folders_do_not_end_the_archive(self):
+        path = self.dest
+        for _ in range(broker.MAX_DEPTH + 5):
+            path += "/d"
+            os.mkdir(path)
+        with open(f"{self.dest}/z", "wb") as out:
+            out.write(b"z")
+        got, missed = self.collect(lambda entry: None)
+        self.assertEqual((got["z"], len(missed)), (b"z", 1))
+
+    def test_a_broken_connection_is_no_clean_end(self):
+        class Broken:
+            def settimeout(self, _):
+                pass
+
+            def recv(self, _):
+                raise ConnectionResetError(104, "reset")
+
+        with self.assertRaises(ConnectionResetError):
+            mkvsock.Drain(Broken(), 100).read(10, 5)
 
     def test_broker_to_host_over_the_limit(self):
         with self.assertRaises(link.Refused):
@@ -229,7 +305,8 @@ class Model(http.server.BaseHTTPRequestHandler):
         else:
             answer = {"ok": True}
         data = json.dumps(answer).encode()
-        self.send_response(302 if body.get("prompt") == "redirect" else 200)
+        broken = self.path == "/api/show" and body["model"] == "unclear"
+        self.send_response(500 if broken else 302 if body.get("prompt") == "redirect" else 200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -245,7 +322,7 @@ class ModelRelay(unittest.TestCase):
         cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model)
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         endpoint = relay.parse_endpoint(f"http://127.0.0.1:{cls.server.server_port}")
-        cls.relay = relay.Relay(3, endpoint, ["demo:7b", "far"])
+        cls.relay = relay.Relay(3, endpoint, ["demo:7b", "far", "unclear"])
         relay.log = lambda text: None
 
     @classmethod
@@ -287,7 +364,7 @@ class ModelRelay(unittest.TestCase):
         for url in ("https://api.example.com", "http://192.168.1.2:11434", "http://0.0.0.0:1", "http://127.0.0.1", "http://127.1:80",
                     "http://127.0.0.1:80/v1", "http://127.0.0.1:80@example.com:80", "http://u:p@127.0.0.1:80", "http://localhost.example.com:80",
                     "http://[::ffff:8.8.8.8]:80", "http://2130706433:80", "http://127.0.0.1:99999", "http://127.0.0.1:80?x", "unix:relative",
-                    "unix:/a/../b", "unix:/a b", "file:///etc/passwd", "", "http://127.0.0.1:80\nX=1", "child"):
+                    "unix:/a/../b", "unix:/a b", "unix:/tmp/m.sock", "unix:///home/u/m.sock", "unix://run/user/1/m", "unix:/run/./user/1/m", "file:///etc/passwd", "", "http://127.0.0.1:80\nX=1", "child"):
             with self.assertRaises(ValueError, msg=url):
                 relay.parse_endpoint(url)
 
@@ -310,7 +387,7 @@ class ModelRelay(unittest.TestCase):
 
     def test_lists_name_only_what_is_offered(self):
         status, body = self.send(b"GET /v1/models HTTP/1.1\r\n\r\n")
-        self.assertEqual((status, [m["id"] for m in json.loads(body)["data"]]), (200, ["demo:7b", "far"]))
+        self.assertEqual((status, [m["id"] for m in json.loads(body)["data"]]), (200, ["demo:7b", "far", "unclear"]))
 
     def test_show_names_no_host_files(self):
         status, body = self.post("/api/show", {"name": "demo:7b"})
@@ -326,6 +403,7 @@ class ModelRelay(unittest.TestCase):
         self.assertEqual(self.post("/api/chat", {"model": "other", "messages": []})[0], 404)
         self.assertEqual(self.post("/api/chat", {"messages": []})[0], 404)
         self.assertEqual(self.post("/api/chat", {"model": "far", "messages": []})[0], 403)
+        self.assertEqual(self.post("/api/chat", {"model": "unclear", "messages": []})[0], 502)
 
     def test_nothing_to_fetch_for_the_server(self):
         inline = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}

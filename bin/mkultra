@@ -559,16 +559,7 @@ cmd_console() {
         tail -n 200 -f "${log}" | cat -v
         return 0
     fi
-    # Interactive: the background capture and an attached console would
-    # compete for the same output, so pause the capture while attached.
-    [ -f "${log}" ] && { echo "--- last lines captured so far ---"; tail -n 25 "${log}" | cat -v; echo "---"; }
-    systemctl stop "mkultra-console-${name}.service" 2>/dev/null || true
-    mk_info "attaching to ${name}. Press Enter for a login prompt. Detach: Ctrl+] then ."
-    local k; k="$(mk_kerf_bin)" || mk_die "kerf is not installed"
-    mk_mount_sysfs
-    mk_console_filtered "${k}" console "${name}"
-    [ "$(mk_instance_status "${name}")" = active ] && mk_console_capture "${name}" >/dev/null
-    return 0
+    mk_console_attach "${name}"
 }
 
 # ------------------------------------------- files, model and audit ---
@@ -584,22 +575,31 @@ _active_name() { # [NAME] -> name of a running instance, or die
 cmd_fetch() {
     mk_require_root; mk_load_config
     [ $# -ge 1 ] && [ $# -le 2 ] && [[ "$1" != -* ]] || mk_die "usage: mkultra fetch DIR [NAME]   (DIR is created)"
-    local dest="$1" name id
+    local dest="$1" name id run rc=0
     name="$(_active_name "${2:-}")" || exit 1
     id="$(mk_instance_id "${name}")"; [[ "${id}" =~ ^[0-9]+$ ]] || mk_die "cannot tell the number of ${name}"
     [[ "${FETCH_MAX_MB}" =~ ^[1-9][0-9]{0,6}$ ]] || mk_die "FETCH_MAX_MB must be a number of MiB"
     [ ! -e "${dest}" ] && [ ! -L "${dest}" ] || mk_die "${dest} exists already - name a new folder"
-    if mk_py "${MK_ROOT}/lib/child-link.py" fetch "${id}" "${dest}" "${FETCH_MAX_MB}"; then
-        date +%s > "${MK_RUN}/fetched-${name}"
+    # taken before the transfer: a child started meanwhile has another one
+    run="$(cat "${MK_RUN}/run-${name}" 2>/dev/null)"
+    mk_py "${MK_ROOT}/lib/child-link.py" fetch "${id}" "${dest}" "${FETCH_MAX_MB}" || rc=$?
+    if [ "${rc}" = 0 ]; then
+        echo "${run}" > "${MK_RUN}/fetched-${name}"
         mk_ok "results of ${name} are in ${dest}. They were made by the agent: look at them before you run or open anything"
+    elif [ "${rc}" = 4 ]; then mk_die "${dest} does not hold everything (see above). Let the agent finish, then fetch again into another folder"
     else mk_die "the results could not be fetched"; fi
 }
 
 # An in-memory child takes the agent's results with it. Told at the stop and
 # answered by a person only where there is one: services stop without asking.
 _warn_unfetched() { # NAME
-    [ -n "$1" ] && [ "${CHILD_ROOT_MODE:-}" = ram ] && [ -n "${CHILD_SANDBOX}" ] && [ "$1" != mkultra-smoke ] || return 0
-    [ "$(mk_instance_status "$1")" = active ] && [ ! -f "${MK_RUN}/fetched-$1" ] || return 0
+    local run
+    [ -n "$1" ] && [ -n "${CHILD_SANDBOX}" ] && [ "$1" != mkultra-smoke ] || return 0
+    [ "$(mk_instance_status "$1")" = active ] || return 0
+    run="$(cat "${MK_RUN}/run-$1" 2>/dev/null)"
+    [ -z "${run}" ] || [ "$(cat "${MK_RUN}/fetched-$1" 2>/dev/null)" != "${run}" ] || return 0
+    # a child on a disk keeps them, unless it had to do without its data partition
+    [ "${CHILD_ROOT_MODE:-}" = ram ] || mk_child_volatile_note "$(mk_child_status "$1")" || return 0
     mk_warn "the agent's results have not been fetched from $1 - they are gone once it stops (sudo mkultra fetch DIR)"
     mk_is_tty || return 0
     mk_confirm "Stop it anyway?" n || { mk_info "not stopped"; exit 1; }
@@ -620,8 +620,8 @@ cmd_endpoint() {
             return 0 ;;
         off)
             mk_require_root; need_conf
-            mk_config_set MODEL_ENDPOINT ""; mk_config_set MODEL_NAMES ""
-            mk_relay_stop; mk_ok "the agent has no model" ;;
+            mk_relay_locked mk_endpoint_withdraw MODEL_ENDPOINT "" MODEL_NAMES "" || mk_die "endpoint not changed"
+            mk_ok "the agent has no model" ;;
         set)
             mk_require_root; need_conf; mk_load_config
             url="${1:-}"; [ -n "${url}" ] || mk_die "usage: mkultra endpoint set child | http://127.0.0.1:PORT | unix:/PATH  --model NAME..."
@@ -632,7 +632,7 @@ cmd_endpoint() {
             done
             if [ "${url}" = child ]; then
                 [ -z "${names}" ] || mk_die "--model is for a server on this host"
-                mk_config_set MODEL_ENDPOINT child; mk_config_set MODEL_NAMES ""; mk_relay_stop
+                mk_relay_locked mk_endpoint_withdraw MODEL_ENDPOINT child MODEL_NAMES "" || mk_die "endpoint not changed"
                 mk_ok "the model runs inside the child: put its files into the folder given to 'mkultra launch --files'"
                 return 0
             fi
@@ -641,7 +641,7 @@ cmd_endpoint() {
             local rc=0
             mk_py "${relay}" test "${url}" "${names}" 2>&1 | sed 's/^/      /'; rc="${PIPESTATUS[0]}"
             [ "${rc}" != 3 ] || mk_die "endpoint not changed: the agent may only use models that run on this machine"
-            mk_config_set MODEL_ENDPOINT "${url}"; mk_config_set MODEL_NAMES "${names}"
+            mk_relay_locked mk_config_set_many MODEL_ENDPOINT "${url}" MODEL_NAMES "${names}" || mk_die "endpoint not changed"
             mk_ok "the agent may use ${names} at ${url}"
             [ "${rc}" = 0 ] || mk_warn "saved, but the server is not ready for it (see above) - try again with: sudo mkultra endpoint test"
             [ -z "$(cat "${MK_RUN}/active-instance" 2>/dev/null)" ] || mk_info "applies to the next launch" ;;
