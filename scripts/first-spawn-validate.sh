@@ -70,7 +70,7 @@ case "${1:-}" in
             tailpart="$(tail -c 1048576 "${log}" | tr -d '\000' | cat -v)"
             if grep -q 'Linux version' <<< "${tailpart}"; then pass "console: the child kernel booted"
             else revw "console: no kernel banner captured yet (${log})"; fi
-            if [ "${CHILD_ROOT_MODE:-disk}" = disk ]; then
+            if [ "${CHILD_ROOT_MODE:-ram}" = disk ]; then
                 if grep -q 'ROOT NOT FOUND' <<< "${tailpart}"; then fail "console: the child did not find its root disk (the list of disks it saw is in ${log})"
                 elif grep -q 'mkultra-initrd: mounting' <<< "${tailpart}"; then pass "console: the child found and mounted its root disk"
                 else revw "console: no root-mount message captured yet"; fi

@@ -9,7 +9,7 @@ disks) come from that machine's scan - never from another machine.
 
 ```bash
 sudo bash ./install            # scan -> packages -> kernel -> kerf -> resources -> devices
-                          # -> child disk -> child OS -> protection -> boot entries
+                          # -> where the child lives (in memory: no second disk) -> child OS -> protection -> boot entries
 # reboot, choose "PROJ-MK-ULTRA - host only"
 sudo bash ./install            # resumes: smoke test (tiny child, no devices)
 ```
@@ -89,9 +89,9 @@ The custom launch picks from the scan (refreshed once per boot):
   the launch finds out.
 - **Devices**: GPUs, USB, network and storage controllers from the scan,
   with what the host loses with each (keyboard, display, network). A
-  controller carrying the host's root disk is never offered, and a choice
-  that would take both the host's network and its keyboard/display is
-  refused. The child's own disk always goes with it.
+  controller carrying the host's root disk is never offered, and when
+  the child gets the screen or keyboard, the host keeps its network adapter.
+  The disk of a child that has one always goes with it.
 
 The choice can then be launched (with or without attaching the console),
 saved as a preset (which also gets its own boot menu entry: once the
@@ -132,7 +132,8 @@ sudo mkultra stop --all --release         # kill -> unload -> delete -> pool rel
 | autolaunch failed at boot | `journalctl -u mkultra-launch`; host is up, devices returned, next boot is host-only once |
 | "boot parameters not used" message | an `mkultra.preset=` / `cpus=` / `memory=` / `devices=` value was invalid, a device was not one already saved, or the preset changed since the boot menu was written (`sudo mkultra boot-entries refresh`); the preset's value or the saved setting was used. `journalctl -u mkultra-launch` names each one; `sudo mkultra preset list` shows broken presets |
 | autolaunch "skipped" | 2 failures in a row; fix, then `sudo mkultra autolaunch --reset` |
-| keyboard/display gone | expected if those PCI devices were handed over - use SSH; `sudo mkultra stop --all --release` returns them |
+| keyboard/display gone | expected if those PCI devices were handed over: Ctrl+Alt+Del on the child's keyboard, or `sudo mkultra stop` over SSH, returns them |
+| screen comes back to the host after a launch | the child could not light it; the reason: `journalctl -u mkultra-handover`, `sudo mkultra console --log` |
 
 Always attach: `sudo mkultra report`.
 

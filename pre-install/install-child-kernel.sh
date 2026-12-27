@@ -35,7 +35,10 @@
 #
 # Usage: sudo pre-install/install-child-kernel.sh [--ram] [--distro auto|arch|debian|fedora]
 #                         [--nvidia | --no-nvidia]
-#                         [--password-file FILE | --no-password] [--dry-run]
+#                         [--password-file FILE | --no-password | --keep-password]
+#                         [--dry-run]
+# --keep-password: the password of the current in-memory image stays.
+# MK_CHILD_BUILD_DEVICES="PCI ...": build for these devices instead of CHILD_DEVICES.
 
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,17 +48,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SCRIPT_DIR}/../lib/backend.sh"
 mk_load_config
 
-DISTRO="${CHILD_DISTRO:-auto}"; PWFILE=""; NOPW=0; RAM=0; NV="${CHILD_NVIDIA:-auto}"
+DISTRO="${CHILD_DISTRO:-auto}"; PWFILE=""; NOPW=0; KEEPPW=""; RAM=0; NV="${CHILD_NVIDIA:-auto}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --distro) DISTRO="$2"; shift ;;
         --password-file) PWFILE="$2"; shift ;;
         --no-password) NOPW=1 ;;
+        --keep-password) KEEPPW=1 ;;
         --ram) RAM=1 ;;
         --nvidia) NV=true ;;
         --no-nvidia) NV=false ;;
         --dry-run) MK_DRY_RUN=1 ;;
-        -h|--help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) mk_die "unknown option: $1" ;;
     esac
     shift
@@ -70,14 +74,26 @@ mk_detect_load
 case "${DISTRO}" in arch|debian|fedora) ;; *) mk_die "unsupported child distro '${DISTRO}' (arch|debian|fedora)" ;; esac
 
 # PCI devices the child is configured to get, and whether one is an NVIDIA GPU
-child_pci_devices() { local d; for d in ${CHILD_DEVICES:-}; do mk_is_pci "${d}" && echo "${d}"; done; return 0; }
+# that NVIDIA's open modules support (Turing and later; nouveau drives the rest)
+child_pci_devices() { local d; for d in ${MK_CHILD_BUILD_DEVICES-${CHILD_DEVICES:-}}; do mk_is_pci "${d}" && echo "${d}"; done; return 0; }
 has_nvidia_gpu() {
-    local d
+    local d id
     for d in $(child_pci_devices); do
         [ "$(cat "/sys/bus/pci/devices/${d}/vendor" 2>/dev/null)" = 0x10de ] \
-            && [[ "$(cat "/sys/bus/pci/devices/${d}/class" 2>/dev/null)" == 0x03* ]] && return 0
+            && [[ "$(cat "/sys/bus/pci/devices/${d}/class" 2>/dev/null)" == 0x03* ]] || continue
+        id="$(cat "/sys/bus/pci/devices/${d}/device" 2>/dev/null)"
+        [[ "${id}" =~ ^0x[0-9a-fA-F]+$ ]] && [ $(( id )) -ge $(( 0x1e00 )) ] && return 0
     done
     return 1
+}
+# Every module that can drive a PCI device, whichever driver has it now: the
+# pool may hold it, and the host may use another driver than the child will.
+device_modules() { # PCI
+    local m
+    m="$(basename "$(readlink -f "/sys/bus/pci/devices/$1/driver/module" 2>/dev/null)" 2>/dev/null || true)"
+    { [ -z "${m}" ] || [ "${m}" = module ] || echo "${m}"
+      modprobe -S "${KVER}" -R "$(cat "/sys/bus/pci/devices/$1/modalias" 2>/dev/null)" 2>/dev/null || true
+    } | sort -u
 }
 case "${NV}" in
     auto) if has_nvidia_gpu; then NV=true; else NV=false; fi ;;
@@ -85,7 +101,7 @@ case "${NV}" in
     *) mk_die "CHILD_NVIDIA must be auto, true or false (is '${NV}')" ;;
 esac
 if [ "${NV}" = true ] && [ "${DISTRO}" != arch ]; then
-    mk_warn "the NVIDIA driver for the child is only implemented for an Arch child so far - continuing without it (the GPU will be visible in the child but not usable for compute)"
+    mk_warn "the NVIDIA driver for the child is only implemented for an Arch child so far - continuing without it (nouveau drives the screen; no compute)"
     NV=false
 fi
 if [ "${MK_DRY_RUN:-0}" = 1 ]; then
@@ -115,6 +131,10 @@ done
 if [ "${RAM}" = 0 ] && mountpoint -q "${MK_SYSFS}" 2>/dev/null && [ -n "$(mk_instances)" ]; then mk_die "a child instance exists - stop it first: sudo mkultra stop --all --release"; fi
 case "${CHILD_ROOT_FS}" in ext4|btrfs|xfs|f2fs) ;; *) mk_die "unsupported CHILD_ROOT_FS '${CHILD_ROOT_FS}'" ;; esac
 if [ -n "${PWFILE}" ] || [ "${NOPW}" = 0 ]; then mk_have openssl || mk_die "openssl is needed to set the child password (install it, or use --no-password)"; fi
+
+if [ -n "${KEEPPW}" ]; then
+    KEEPPW="$(mk_ramroot_password)" || mk_die "the current image has no password to keep"
+fi
 
 if [ "${RAM}" = 1 ]; then
     # a build directory on a filesystem that allows device nodes, setuid
@@ -252,9 +272,7 @@ elif [ "${RAM}" = 1 ] && [ -n "$(child_pci_devices)" ] && [ "${MK_DRY_RUN:-0}" !
     # in-memory child: only the firmware files the handed-over devices'
     # drivers name (the whole of /lib/firmware would cost ~1 GB of memory)
     fwn=0
-    for d in $(child_pci_devices); do
-        mod="$(basename "$(readlink -f "/sys/bus/pci/devices/${d}/driver/module" 2>/dev/null)" 2>/dev/null || true)"
-        [ -n "${mod}" ] || continue
+    for mod in $(for d in $(child_pci_devices); do device_modules "${d}"; done | sort -u); do
         while IFS= read -r fw; do
             [ -n "${fw}" ] || continue
             for f in /lib/firmware/${fw} /lib/firmware/${fw}.zst /lib/firmware/${fw}.xz; do
@@ -264,6 +282,16 @@ elif [ "${RAM}" = 1 ] && [ -n "$(child_pci_devices)" ] && [ "${MK_DRY_RUN:-0}" !
         done < <(modinfo -k "${KVER}" -F firmware "${mod}" 2>/dev/null)
     done
     mk_info "firmware for the child's devices: ${fwn} file(s) copied"
+    for d in $(child_pci_devices); do
+        [[ "$(cat "/sys/bus/pci/devices/${d}/class" 2>/dev/null)" == 0x03* ]] || continue
+        mods="$(device_modules "${d}" | tr '\n' ' ')"
+        if [ -n "${mods// /}" ]; then
+            mk_ok "graphics card ${d}: the child gets ${mods% }"
+            # shellcheck disable=SC2086
+            [ "${fwn}" -gt 0 ] || [ -z "$(for mod in ${mods}; do modinfo -k "${KVER}" -F firmware "${mod}" 2>/dev/null; done)" ] \
+                || mk_warn "this host has no firmware for it - install linux-firmware (Arch, Fedora) or firmware-linux (Debian, Kali) and build the child again"
+        else mk_warn "kernel ${KVER} has no driver for graphics card ${d}: the child cannot use its screen"; fi
+    done
 fi
 
 # ----- NVIDIA open kernel modules, for the child only ------------------------
@@ -308,10 +336,13 @@ build_nvidia_arch() {
     done < <(find "${src}" -name 'nvidia*.ko' -type f)
     rm -rf "${bdir}"
     [ "${n}" -gt 0 ] || { mk_warn "NVIDIA: the build produced no modules (see ${log})"; return 1; }
-    # the child loads them at its own boot; nouveau must not grab the card first
+    [ -f "${R}/lib/modules/${KVER}/updates/nvidia/nvidia-drm.ko" ] || mk_warn "NVIDIA: the build has no nvidia-drm module, so the child uses nouveau for the screen"
+    # The child loads them at its own boot; nouveau must not grab the card
+    # first. nvidia_drm is the one that shows a picture: without it the card
+    # computes and the screen stays dark. child/screen.py falls back to nouveau.
     mkdir -p "${R}/etc/modules-load.d" "${R}/etc/modprobe.d"
-    printf '%s\n' nvidia nvidia_uvm > "${R}/etc/modules-load.d/mkultra-nvidia.conf"
-    printf '%s\n' 'blacklist nouveau' 'options nouveau modeset=0' > "${R}/etc/modprobe.d/mkultra-nvidia.conf"
+    printf '%s\n' nvidia nvidia_uvm nvidia_modeset nvidia_drm > "${R}/etc/modules-load.d/mkultra-nvidia.conf"
+    printf '%s\n' 'blacklist nouveau' 'options nvidia_drm modeset=1 fbdev=1' > "${R}/etc/modprobe.d/mkultra-nvidia.conf"
     mk_ok "NVIDIA open modules ${ver}: ${n} module(s) installed into the child (not on the host)"
     NV_BUILT="${ver}"
 }
@@ -319,7 +350,7 @@ NV_BUILT=""
 if [ "${NV}" = true ]; then
     mk_step "NVIDIA driver for the child"
     if [ "${MK_DRY_RUN:-0}" = 1 ]; then echo "  [dry-run] would download nvidia-open-dkms, compile its modules against ${KVER} and install them into the child"
-    else build_nvidia_arch || mk_warn "the child is built WITHOUT NVIDIA kernel modules: the GPU will be visible in it (lspci) but not usable for compute"; fi
+    else build_nvidia_arch || mk_warn "the child is built WITHOUT NVIDIA kernel modules: nouveau drives the screen, and the GPU is not usable for compute"; fi
 fi
 mk_run depmod -b "${R}" "${KVER}"
 
@@ -354,6 +385,19 @@ mkdir -p "${R}/etc/systemd/system/getty.target.wants"
 systemctl --root="${R}" enable serial-getty@mktty0.service >/dev/null 2>&1 || \
     ln -sf /usr/lib/systemd/system/serial-getty@.service "${R}/etc/systemd/system/getty.target.wants/serial-getty@mktty0.service" 2>/dev/null || true
 
+# The child's own screen and keyboard, when it is given a graphics card.
+systemctl --root="${R}" enable getty@tty1.service >/dev/null 2>&1 || \
+    ln -sf /usr/lib/systemd/system/getty@.service "${R}/etc/systemd/system/getty.target.wants/getty@tty1.service" 2>/dev/null || true
+[ "${DISTRO}" != "${DET_DISTRO_FAMILY}" ] || for f in vconsole.conf default/keyboard; do   # the same keyboard layout
+    [ ! -f "/etc/${f}" ] || [ ! -d "$(dirname "${R}/etc/${f}")" ] || cp -L "/etc/${f}" "${R}/etc/${f}"
+done
+for d in $(child_pci_devices); do
+    [[ "$(cat "/sys/bus/pci/devices/${d}/class" 2>/dev/null)" == 0x03* ]] || continue
+    mkdir -p "${R}/etc/issue.d"
+    printf '%s\n' 'PROJ-MK-ULTRA: this is the isolated child. Log in as agent.' \
+        'Ctrl+Alt+Del stops it and gives screen and keyboard back to the host.' '' > "${R}/etc/issue.d/mkultra.issue"
+done
+
 mk_step "Network: none (structural) + child-side drop-all firewall"
 for s in NetworkManager.service systemd-networkd.service systemd-networkd.socket systemd-networkd-wait-online.service \
          systemd-resolved.service wpa_supplicant.service iwd.service dhcpcd.service sshd.service ssh.service sshd.socket ssh.socket \
@@ -379,7 +423,7 @@ systemctl --root="${R}" enable nftables.service >/dev/null 2>&1 || mk_warn "coul
 mk_step "Accounts"
 pw=""
 if [ -n "${PWFILE}" ]; then pw="$(cat "${PWFILE}")"; shred -u "${PWFILE}" 2>/dev/null || rm -f "${PWFILE}"
-elif [ "${NOPW}" = 0 ] && mk_is_tty; then
+elif [ "${NOPW}" = 0 ] && [ -z "${KEEPPW}" ] && mk_is_tty; then
     while :; do
         read -r -s -p "  child password for 'agent': " pw; echo
         read -r -s -p "  again: " pw2; echo
@@ -395,7 +439,10 @@ if ! grep -q '^agent:' "${R}/etc/passwd"; then
     sh_agent=/bin/bash; [ -x "${R}/bin/bash" ] || [ -x "${R}/usr/bin/bash" ] || sh_agent=/bin/sh
     useradd -R "${R}" -m -s "${sh_agent}" agent || mk_die "could not create the user 'agent' in the child"
 fi
-if [ -n "${pw}" ]; then
+if [ -n "${KEEPPW}" ]; then
+    _mk_child_shadow_field "${R}" '!' root && _mk_child_shadow_field "${R}" "${KEEPPW}" agent || mk_die "could not set the child password"
+    mk_ok "the password of agent is the one of the previous image; root is locked in the child"
+elif [ -n "${pw}" ]; then
     printf '%s' "${pw}" | mk_child_set_password "${R}" || mk_die "could not set the child password"
     mk_ok "password set for agent; root is locked in the child"
 else
@@ -403,7 +450,7 @@ else
     if [ "${RAM}" = 1 ]; then mk_warn "no password given - console login is disabled in this image (rebuild it with a password to log in)"
     else mk_warn "no password given - console login disabled; set one later: sudo mkultra child-passwd"; fi
 fi
-unset pw pw2
+unset pw pw2 KEEPPW
 mk_step "Agent sandbox"
 mk_child_install_sandbox "${R}" "$([ "${RAM}" = 1 ] && echo ram || echo disk)" || mk_die "could not install the agent's sandbox in the child"
 if [ "${CHILD_AGENT_SUDO}" = true ]; then
@@ -458,7 +505,8 @@ if [ "${RAM}" = 1 ]; then
     mv -f "${out}.tmp" "${out}" || { rm -f "${out}.tmp" "${out}.old"; mk_die "cannot replace the image"; }
     chmod 0600 "${out}"       # it contains the child's password hashes
     mk_config_set_many CHILD_RAMROOT_MIB "${size_mib}" CHILD_NVIDIA_BUILT "${NV_BUILT}" CHILD_DISTRO "${DISTRO}" \
-        CHILD_SANDBOX "${sandbox}" CHILD_ROOT_MODE ram || {
+        CHILD_SANDBOX "${sandbox}" CHILD_ROOT_MODE ram \
+        CHILD_BUILD_VERSION "${MK_CHILD_BUILD_VERSION}" CHILD_BUILT_FOR "$(child_pci_devices | tr '\n' ' ' | sed 's/ $//')" || {
         if [ -f "${out}.old" ]; then mv -f "${out}.old" "${out}"; else rm -f "${out}"; fi
         mk_die "the settings of the new image could not be saved - the previous child is unchanged"; }
     rm -f "${out}.old"
@@ -471,5 +519,6 @@ mk_step "Child initramfs (built on the host, generic)"
 mk_build_child_initrd "${KVER}"
 
 mk_config_set_many CHILD_DISTRO "${DISTRO}" CHILD_NVIDIA_BUILT "${NV_BUILT}" CHILD_SANDBOX "${sandbox}" CHILD_ROOT_MODE disk \
+    CHILD_BUILD_VERSION "${MK_CHILD_BUILD_VERSION}" CHILD_BUILT_FOR "$(child_pci_devices | tr '\n' ' ' | sed 's/ $//')" \
     || mk_die "the child is ready, but its settings could not be saved"
 mk_ok "child OS installed on $(mk_disks_under "${CHILD_ROOT_DEVICE}" | head -1)"

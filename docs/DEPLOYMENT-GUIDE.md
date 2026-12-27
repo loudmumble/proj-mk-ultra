@@ -56,7 +56,7 @@ piece of untrusted state dies with the child.
 | Windows concept | Linux equivalent here | What it does |
 |-----------------|----------------------|--------------|
 | `C:\` drive | `/` (the root filesystem) | Where the OS lives |
-| D: drive, USB stick | `/dev/sdb` (a second disk) | The child's dedicated disk |
+| D: drive, USB stick | `/dev/sdb` (a second disk) | The child's dedicated disk, if you choose one (by default it needs none) |
 | Boot menu (F8 at startup) | **systemd-boot** (`/boot/loader/`) | Picks which kernel starts |
 | Registry | Config files (`/etc/`) | System settings |
 | Device Manager | `lspci`, `lsusb` | Lists hardware |
@@ -80,7 +80,7 @@ application menu → Terminal.
 | Architecture | x86_64 only | x86_64 |
 | CPU | IOMMU-capable (Intel VT-d / AMD-Vi), 4+ cores | Intel i9-14900KF (24 cores / 32 threads) |
 | RAM | 16GB | 128GB (4×32GB) |
-| Disks | 2+ physical disks | Host NVMe + 32GB SD card (USB reader) |
+| Disks | 1 (the child runs in memory; a second one only for a child on a disk) | Host NVMe + 32GB SD card (USB reader) |
 | GPU | One display-capable GPU | NVIDIA RTX 4090 (nouveau on host) |
 | Boot mode | UEFI (GPT) | systemd-boot |
 
@@ -88,7 +88,8 @@ Notes:
 - The reference build uses an **Intel "F"-series CPU (no integrated
   graphics)** — the display GPU is also the compute GPU. Sections 6 and 13
   cover the GPU driver arrangement this forces.
-- **SD card first** is the recommended entry path: it is recyclable and
+- **A child on a disk is optional.** The default child is in memory. If you
+  want one on a disk, start with an **SD card**: it is recyclable and
   replaceable. If anything fails, re-flash and retry at zero cost. Graduate
   to a dedicated NVMe only after the SD card test passes.
 
@@ -194,7 +195,7 @@ reboot between steps 1-4:
      cat /proc/sys/kernel/tainted                           # 0
 6. Boot the host VM (8GB) if you work through a VM.
 7. Transfer the LATEST repo state to the host (section 8).
-8. Insert the SD card and confirm its device name (section 8).
+8. Only for a child on a disk: insert the SD card and confirm its device name (section 8).
 9. sudo ./install (section 8).
 ```
 
@@ -349,7 +350,7 @@ running the wizard, confirm the host copy matches your newest build (re-tar
 from your working VM/dev machine, or `git pull` on the host). A stale host
 copy silently runs older preflights and older documentation.
 
-**Confirm the target disk name.** `TARGET_DISK` in `/etc/mkultra/mkultra.conf`
+**Confirm the target disk name (only for a child on a disk).** `TARGET_DISK` in `/etc/mkultra/mkultra.conf`
 is the bare device name (`sdb`). After inserting the SD card, run `lsblk` and
 confirm it enumerated as expected — the disk-selection logic uses the
 configured name when that block device exists and falls back to interactive
@@ -375,13 +376,16 @@ The wizard walks 8 phases; the interactive prompts:
    SUSPICIOUS layers plus update plumbing.
 8. **Final verification** — checks scripts, config completeness, spawn path.
 
-Answer the target-disk prompt carefully: it is the **SD card / secondary
+If you chose a child on a disk, answer the target-disk prompt carefully: it is the **SD card / secondary
 disk**, never the host's root disk. `partition-disk.sh` requires typing
 `YES` before it touches anything.
 
 ---
 
-## 9. What the SD Card Deployment Creates
+## 9. What a Child on an SD Card Creates
+
+A child in memory creates none of this: its image is one file on the host
+(`/var/lib/mkultra/child/`), and what runs is gone when the child stops.
 
 ```
 /dev/sdb (32GB SD card)
@@ -446,20 +450,31 @@ What the spawn does:
 
 What you experience depends on the display mode — choose deliberately:
 
-**Display-handoff (default: `PASSTHROUGH_PCI_DEVICES="01:00.0"` — the GPU):**
-spawn hands the GPU to the child — the screen blanks at child boot, then the
-**child owns the display** and its boot messages scroll. This is the
-Qubes-style takeover: the child IS the machine; the host is a headless
-launch-pad (SSH is the host's control channel — verify it is up BEFORE the
-handoff). On child exit the device returns and udev rebinds the driver.
-Append the USB controller for USB-root child deployments
-(`PASSTHROUGH_PCI_DEVICES="01:00.0 00:14.0"`) — the child then also gets
-keyboard/mouse/SD reader. Marked FIRST-SPAWN VALIDATION: the multikernel
-core's handling of bound devices at handoff is unproven until the first
-real spawn — `SPAWN_KEEP_BOUND=true` (default) keeps host drivers bound
-and lets the core manage the handoff itself.
+**Display-handoff (`CHILD_DEVICES` has the GPU, and the USB controllers for
+the keyboard):** the child takes over the screen and the keyboard. This is
+the Qubes-style takeover: the child IS the machine; the host is a headless
+launch-pad. Selecting everything is fine: the launch leaves out what the
+host needs for itself (the controller of its own disk; its network adapter
+when screen or keyboard go) and says so.
 
-**Headless-child (`PASSTHROUGH_PCI_DEVICES=""` or any non-GPU slot):** the
+1. `sudo mkultra launch` asks once, then closes the host's desktop. A
+   graphics card cannot be taken from under one. The rest runs on its own
+   (`journalctl -u mkultra-handover`), so the closing terminal does no harm.
+2. The child gets the devices and lights the screen: its boot messages, then
+   a login prompt (user `agent`).
+3. If the child has no picture within `CHILD_SCREEN_WAIT` seconds, or does
+   not prove its sandbox, it is stopped, the host takes every device back and
+   starts its desktop again.
+4. **Ctrl+Alt+Del on the child's keyboard** ends the child, and the host's
+   desktop comes back. Over SSH: `sudo mkultra stop`.
+
+The child image holds drivers and firmware for the devices it was built for.
+If the selection changed since, or an older version built the image, the
+launch builds it again first and keeps the password. Some graphics cards
+(mostly AMD) cannot be reset by software; such a card may stay dark until the
+machine is restarted, whichever side had it last.
+
+**Headless-child (`CHILD_DEVICES=""` or no GPU in it):** the
 child has NO display device — its boot messages go nowhere visible. The
 host keeps the GPU and its session; you interact with the child through the
 tools that reach it (instance sysfs status; a future serial/vsock console).
@@ -629,7 +644,7 @@ the multikernel approach puts the isolation in the Linux kernel itself with
 no hypervisor layer — smaller trusted computing base, native performance.
 
 **Q: Can the child infect the host through the SD card?**
-A: The child's poisoned filesystem cannot leapfrog to the host: different
+A: A child in memory has no SD card or disk. With one: the child's poisoned filesystem cannot leapfrog to the host: different
 kernel, different partition, and (with leapfrog enabled) a different
 filesystem whose metadata the payload was not built for. The host may mount
 `/dev/sdb3` (user data) read-only for inspection — by design.
@@ -639,12 +654,13 @@ A: The response layer destroys the child, preserves user data, writes forensic
 logs, and (optionally) relaunches a clean child. Host state is untouched.
 
 **Q: Where do my files actually live?**
-A: `/dev/sdb3` — the persistent partition. Child rebuilds and destructions
+A: In memory, gone when the child stops: `mkultra launch --files DIR` brings
+files in and `mkultra fetch DIR` takes results out. For a child on a disk:
+`/dev/sdb3` — the persistent partition. Child rebuilds and destructions
 never touch it. Back it up from the host with `mount /dev/sdb3 /mnt/...`.
 
 **Q: Can I run this on a laptop?**
-A: Yes, if it meets section 3 (IOMMU-capable, 2 disks or a large SD card).
-The SD card path exists precisely for machines you cannot repartition.
+A: Yes, if it meets section 3 (IOMMU-capable). One disk is enough.
 
 **Q: What belongs in this repository — and what doesn't?**
 A: Curated documentation (`docs/`), scripts, and configuration. Raw session

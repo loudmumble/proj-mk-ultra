@@ -41,3 +41,10 @@ NF_TABLES
 NF_TABLES_INET=y
 NF_TABLES_IPV4=y
 NF_TABLES_IPV6=y
+# a screen and a keyboard handed to the child (the drivers of this machine's
+# graphics cards are added by build-multikernel.sh)
+DRM
+DRM_FBDEV_EMULATION=y
+FRAMEBUFFER_CONSOLE=y
+HID_GENERIC
+USB_HID

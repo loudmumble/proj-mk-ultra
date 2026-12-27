@@ -141,7 +141,13 @@ mk_config_defaults() {
     : "${CHILD_CMDLINE_EXTRA:=}"
     : "${CHILD_KERNEL_PATH:=}"          # "" = auto (multikernel kernel)
     : "${CHILD_INITRD_PATH:=}"          # "" = generated child initramfs
-    : "${CHILD_ROOT_MODE:=disk}"        # disk | ram (full OS in memory) | initramfs (busybox only)
+    # ram (full OS in memory, no disk) | disk (one of its own) | initramfs (busybox
+    # only). A disk is never assumed: without a recorded one the child is in memory.
+    [ "${CHILD_ROOT_MODE:-disk}" != disk ] || [ -n "${CHILD_DISK:-}${CHILD_ROOT_DEVICE:-}${CHILD_ROOT_UUID:-}${CHILD_ROOT_PARTUUID:-}" ] || CHILD_ROOT_MODE=ram
+    : "${CHILD_ROOT_MODE:=disk}"
+    : "${CHILD_BUILD_VERSION:=0}"       # recorded by the child OS build: MK_CHILD_BUILD_VERSION then
+    : "${CHILD_BUILT_FOR:=}"            # and the devices it has drivers and firmware for
+    : "${CHILD_SCREEN_WAIT:=90}"        # seconds the child has to light the screen it was given
     : "${SMOKE_CMDLINE_EXTRA:=}"        # extra kernel options for the smoke-test child (debugging)
     : "${POOL_HEADROOM_MB:=128}"        # the pool is reserved this much larger than the child's memory
     : "${CHILD_NVIDIA:=auto}"           # NVIDIA driver in the child: auto (when an NVIDIA GPU is handed over) | true | false

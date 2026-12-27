@@ -1,0 +1,12 @@
+[Unit]
+Description=PROJ-MK-ULTRA: the screen of a handed-over graphics card
+After=systemd-udev-trigger.service systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/mkultra/screen.py
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

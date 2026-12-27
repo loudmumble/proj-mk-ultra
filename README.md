@@ -43,7 +43,7 @@ The installer scans the machine first and pre-fills every answer from what it fi
 3. **Kernel** - use an installed multikernel kernel or build one: the *pinned* commit this project is tested with (default) or *latest* upstream; base config = your running kernel, plus the drivers a child disk needs
 4. **kerf** - the upstream multikernel tool matching that kernel (release 0.6.0 for the pinned kernel, else its source from the same days), in an isolated venv at `/opt/mkultra/venv`
 5. **CPU / memory split** - recommended split shown; CPU 0 always stays with the host
-6. **Devices** - optional whole-PCI-device handoff; anything holding your root disk is not offered; losing keyboard/display/network needs a typed confirmation
+6. **Devices** - optional whole-PCI-device handoff; anything holding your root disk is not offered. With the graphics card and the USB controllers the child takes over the screen and keyboard; Ctrl+Alt+Del in the child gives them back, and so does a child that cannot light the screen
 7. **Where the child OS lives** - in memory (first choice, no disk needed), or on a disk of its own (host disks are never listed; type `WIPE-<disk>`), or no OS at all: a busybox shell for testing the kernel
 8. **Child OS** - Arch / Debian / Fedora bootstrap, password for the child console
 9. **Protection** - watcher, daily audit, auto-stop on violation, module signing; default boot entry
@@ -82,6 +82,7 @@ If any step fails: `sudo mkultra report` writes one `.tar.gz` under `/root/` wit
 | Choose at boot from a menu | choose **PROJ-MK-ULTRA - choose at boot**: a menu on the screen, before the desktop, offers the saved settings, each preset, other CPUs and memory, or host only |
 | Menu for all of the below | `sudo mkultra tui` (see [the menu](docs/LAUNCH-RUNBOOK.md#the-menu-mkultra-tui)) |
 | Start it from a host-only boot | `sudo mkultra launch` (`--console` to attach) |
+| Give it the screen and keyboard | select the graphics card and the USB controllers in the installer (step 6), then `sudo mkultra launch`: the desktop closes and the child's login appears. Ctrl+Alt+Del brings the desktop back, and so does a child that cannot light the screen (see [Display-handoff](docs/DEPLOYMENT-GUIDE.md#10-spawning-the-child)) |
 | One launch with other CPUs / memory | `sudo mkultra launch --cpus 4-7 --memory 16G` (or `--preset NAME`; add `--check` to only validate). Saved config is unchanged; memory is capped by the zone reserved at boot |
 | Give the agent files (in-memory child) | `sudo mkultra launch --files DIR` - a copy, in the child at `/workspace/io/in` |
 | Take the results | `sudo mkultra fetch NEWDIR` - from `/workspace/io/out`, **before** a stop |

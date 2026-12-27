@@ -128,6 +128,7 @@ cmd_status() {
         echo "  multikernel fs  not mounted"
     fi
     [ -f "${MK_RUN}/autolaunch.status" ] && echo "  autolaunch      $(cat "${MK_RUN}/autolaunch.status")"
+    [ ! -f "${MK_RUN}/handover.failed" ] || echo "  last handover   gave the screen back: $(tr '\n' ' ' < "${MK_RUN}/handover.failed" | tr -s ' ')"
     [ -f "${MK_STATE}/autolaunch.failures" ] && echo "  failures        $(cat "${MK_STATE}/autolaunch.failures") consecutive (limit ${AUTOLAUNCH_MAX_FAILURES})"
     ! mk_relay_left_over || echo "  model           WITHDRAWN, but the running child can still use it - run: sudo mkultra endpoint off"
     echo "  watcher         $(systemctl is-active mkultra-watch.service 2>/dev/null || echo n/a)"
@@ -186,6 +187,49 @@ _autolaunch_undo() { # NAME MARK
         [ "$(cat "${MK_RUN}/active-instance" 2>/dev/null)" = "$1" ] && ! mk_instance_exists "$1" && rm -f "${MK_RUN}/active-instance"
         mk_warn "other instances are there (${n% }) - they and the pool were left as they are"
     fi
+}
+
+# ---------------------------------------------- giving the screen away ---
+# The terminal this was typed in is about to go with the desktop, so the
+# launch itself runs as a unit of its own (mkultra-handover). This part says
+# what will happen, asks once, and shows the progress for as long as it can.
+handover_launch() { # SCREENS DEVICES original launch arguments...
+    local screens="$1" devs="$2" d rd other="" args=() env=() v want="" tail_pid rc=0 unit=mkultra-handover
+    shift 2
+    for v in "$@"; do if [ "${v}" = --console ]; then want=1; else args+=("${v}"); fi; done
+    echo
+    echo "  The child takes over this machine's screen (graphics card ${screens})."
+    echo "    - The desktop on this host is closed. Save your work first."
+    echo "    - In about a minute the child's login appears on the screen: user agent."
+    echo "    - Ctrl+Alt+Del ends the child and brings this host back."
+    [ "${CHILD_ROOT_MODE:-ram}" != ram ] || echo "      Its memory is gone then: take results out before, over SSH: mkultra fetch DIR"
+    mk_keyboard_in "${devs}" || mk_warn "the keyboard stays with the host: you will see the child, but not be able to type into it"
+    echo "    - If the child cannot light the screen, the host takes it back by itself."
+    for rd in $(lsblk -dno NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}'); do
+        d="$(mk_pci_of_dev "${rd}" 2>/dev/null)"
+        case " ${devs} " in *" ${d:-none} "*) [ "/dev/${rd}" = "$(readlink -f "${CHILD_DISK:-/none}")" ] || other+="/dev/${rd} " ;; esac
+    done
+    [ -z "${other}" ] || mk_warn "these disks go to the child with their controller, which can read and change them: ${other% }"
+    echo
+    mk_confirm "Start now?" y || { mk_info "nothing was started"; return 0; }
+    if ! mk_have systemd-run || ! mk_have journalctl; then
+        trap '' HUP PIPE
+        MK_HANDOVER_RUN=1 mk_launch agent
+        return
+    fi
+    ! systemctl is-active --quiet "${unit}.service" || { mk_err "a handover is already going on: journalctl -fu ${unit}"; return 1; }
+    systemctl reset-failed "${unit}.service" 2>/dev/null || true
+    for v in $(compgen -e | grep -E '^(MK_|SUDO_|LANG$|LC_)'); do env+=("--setenv=${v}=${!v}"); done
+    journalctl -f -n 0 -o cat -u "${unit}" 2>/dev/null &
+    tail_pid=$!
+    systemd-run --quiet --collect --wait --same-dir --unit="${unit}" "${env[@]}" --setenv=MK_HANDOVER_RUN=1 \
+        "${SELF}" launch "${args[@]}" || rc=$?
+    sleep 1; kill "${tail_pid}" 2>/dev/null; wait "${tail_pid}" 2>/dev/null
+    if [ "${rc}" = 0 ]; then
+        mk_ok "the child has the screen. Its console from here: sudo mkultra console   End it: sudo mkultra stop"
+        if [ -n "${want}" ] && mk_is_tty; then mk_console_attach "${INSTANCE_NAME:-agent}" || true; fi
+    else mk_err "the launch failed; this host has its screen back. Details: journalctl -u ${unit}"; fi
+    return "${rc}"
 }
 
 cmd_autolaunch() {
@@ -261,11 +305,12 @@ cmd_autolaunch() {
     mk_have udevadm && udevadm settle --timeout=30 2>/dev/null || true
     # the wait for the child's audit has a limit of its own
     if [ "${profile}" = agent ] && [ -n "${CHILD_SANDBOX:-}" ] && [[ "${CHILD_AUDIT_WAIT}" =~ ^[0-9]+$ ]]; then tmo=$(( tmo + CHILD_AUDIT_WAIT )); fi
+    [[ ! "${CHILD_SCREEN_WAIT}" =~ ^[0-9]+$ ]] || tmo=$(( tmo + CHILD_SCREEN_WAIT ))
     local mark; mark="auto-$(date +%s)-${BASHPID}-${RANDOM}"
-    if MK_LAUNCH_MARK="${mark}" MK_DEVICE_WAIT=20 timeout "${tmo}" "${SELF}" launch "${profile}"; then
+    if MK_HANDOVER_RUN=1 MK_LAUNCH_MARK="${mark}" MK_DEVICE_WAIT=20 timeout "${tmo}" "${SELF}" launch "${profile}"; then
         rm -f "${fails_file}"
         echo "ok: ${profile}${what} running since $(date '+%F %T')" > "${MK_RUN}/autolaunch.status"
-        [ "${WATCHER_ENABLE}" = true ] && systemctl start mkultra-watch.service 2>/dev/null || true
+        [ "${WATCHER_ENABLE}" = true ] && systemctl --no-block start mkultra-watch.service 2>/dev/null || true
         return 0
     fi
     echo $(( fails + 1 )) > "${fails_file}"
@@ -442,7 +487,7 @@ cmd_pool() {
                      shift
                  fi
                  if [ "${2:-}" = --with-devices ]; then
-                     local devs; devs="$(mk_devices_resolve "$(mk_child_devices)")" || return 1
+                     local devs; devs="$(mk_launch_devices)" || return 1
                      mk_pool_apply "${CHILD_CPUS}" "${CHILD_MEMORY}" "${devs}"
                  else mk_pool_apply "${CHILD_CPUS}" "${CHILD_MEMORY}" ""; fi ;;
         release) mk_pool_release ;;
@@ -511,7 +556,7 @@ cmd_report() {
     "${SELF}" status > "${dir}/status.txt" 2>&1
     cat /proc/cmdline > "${dir}/cmdline.txt"
     dmesg > "${dir}/dmesg.txt" 2>&1
-    journalctl -b --no-pager -u mkultra-pool -u mkultra-launch -u mkultra-watch -u mkultra-audit -u mkultra-relay > "${dir}/journal-mkultra.txt" 2>&1
+    journalctl -b --no-pager -u mkultra-pool -u mkultra-launch -u mkultra-watch -u mkultra-audit -u mkultra-relay -u mkultra-handover -u mkultra-guard > "${dir}/journal-mkultra.txt" 2>&1
     journalctl -b -k --no-pager | grep -iE 'multikernel|kexec|iommu|DMAR|AMD-Vi|pool|mktty' > "${dir}/journal-kernel-mk.txt" 2>&1
     # earlier boots: a boot that hung or was powered off can only be read from
     # the journal of a later one
@@ -523,7 +568,7 @@ cmd_report() {
             { head -n 3 "${jtmp}"; echo '[...]'; grep -iE 'multikernel|mk_|kexec|pool|mktty|nouveau|hung|blocked for|watchdog|lockup|rcu.*stall|BUG|Oops|panic|Call Trace' "${jtmp}" | tail -n 150; echo '[... last 120 lines]'; tail -n 120 "${jtmp}"; } > "${dir}/prev-boot-${b}-kernel.txt" 2>&1
         fi
         rm -f "${jtmp}"
-        journalctl -b "-${b}" --no-pager -u mkultra-pool -u mkultra-launch -u mkultra-watch 2>/dev/null | tail -n 80 > "${dir}/prev-boot-${b}-mkultra.txt" 2>&1
+        journalctl -b "-${b}" --no-pager -u mkultra-pool -u mkultra-launch -u mkultra-watch -u mkultra-handover -u mkultra-guard 2>/dev/null | tail -n 80 > "${dir}/prev-boot-${b}-mkultra.txt" 2>&1
     done
     cp -r "${MK_LOG_DIR}" "${dir}/logs" 2>/dev/null
     cp "${MK_STATE}"/smoke-*.log "${MK_STATE}/install.state" "${dir}/" 2>/dev/null
@@ -824,13 +869,23 @@ cmd_doctor() {
         *) d_fail "unknown CHILD_ROOT_MODE '${CHILD_ROOT_MODE}'" "use disk, ram or initramfs" ;;
     esac
     local devs=""
-    if devs="$(mk_devices_resolve "$(mk_child_devices)" 2>&1)"; then
+    [ ! -f "${MK_RUN}/handover.failed" ] || d_warn "the last launch gave the screen back: $(tr '\n' ' ' < "${MK_RUN}/handover.failed" | tr -s ' ')"
+    if devs="$(mk_launch_devices)"; then
         if [ -z "${devs}" ]; then d_ok "no devices are handed to the child"
         else
             mk_info "devices for the child: ${devs}"
             if [ -z "$(ls /sys/kernel/iommu_groups 2>/dev/null)" ]; then d_fail "the IOMMU is not active, so the launch will refuse these devices" "enable VT-d / AMD-Vi in the firmware and boot a PROJ-MK-ULTRA entry"
             elif mk_device_preflight "${devs}"; then d_ok "device checks passed"
             else d_fail "a device check failed (see above)" "fix the device selection: sudo bash ./install  ('Change settings', step 6/7)"; fi
+            local why
+            if why="$(mk_child_image_misfit "${devs}")"; then d_warn "the next 'sudo mkultra launch' builds the child again first (a few minutes): ${why}"
+            else d_ok "the child image has the drivers for these devices"; fi
+            if [ -n "$(mk_screens_in "${devs}")" ]; then
+                why="$(mk_gpus_without_driver "$(mk_screens_in "${devs}")")"
+                [ -z "${why}" ] || d_fail "the kernel has no driver for graphics card ${why}" "sudo mkultra launch  (offers to add it; needs a restart)"
+                if mk_keyboard_in "${devs}"; then d_ok "the child takes over the screen and the keyboard; Ctrl+Alt+Del in the child gives them back"
+                else d_warn "the child takes over the screen, but the keyboard stays with the host: nobody could type into the child"; fi
+            fi
             # an NVIDIA GPU is only useful to the child with NVIDIA's driver in the child image
             local nd nvgpu=""
             for nd in ${devs}; do
@@ -838,10 +893,10 @@ cmd_doctor() {
             done
             if [ -n "${nvgpu}" ] && [ "${CHILD_ROOT_MODE:-}" != initramfs ]; then
                 if [ -n "${CHILD_NVIDIA_BUILT:-}" ]; then d_ok "the child image carries NVIDIA's open driver ${CHILD_NVIDIA_BUILT} for ${nvgpu}"
-                else d_warn "NVIDIA GPU ${nvgpu} goes to the child, but the child image has no NVIDIA driver: it will be visible there, not usable for compute. Rebuild the child system: sudo bash ./install  ('Change settings', step 8)"; fi
+                else d_warn "NVIDIA GPU ${nvgpu} goes to the child, but the child image has no NVIDIA driver of its own: nouveau drives the screen, and the card is not usable for compute"; fi
             fi
         fi
-    else d_fail "devices do not resolve: ${devs}" "check the child disk is plugged in, or re-run the installer's device step"; fi
+    else d_fail "devices do not resolve (see above)" "re-run the installer's device step"; fi
 
     mk_step "Protection"
     if [ "${CHILD_LOCKDOWN}" = none ] || [ "${AUTO_DESTROY_ON_DETECTION}" != true ]; then d_warn "TEST profile (child lockdown: ${CHILD_LOCKDOWN}, automatic stop: ${AUTO_DESTROY_ON_DETECTION}) - fine for bring-up; afterwards: sudo mkultra profile hardened"
@@ -907,7 +962,7 @@ case "${cmd}" in
     smoke-test|smoke) cmd_smoke "$@" ;;
     launch)
         mk_require_root; need_conf; mk_load_config
-        profile=agent; console=""; check=""; preset=""; o_cpus=""; o_mem=""; g_cpus=""; g_mem=""; g_preset=""; o_files=""
+        launch_args=("$@"); profile=agent; console=""; check=""; preset=""; o_cpus=""; o_mem=""; g_cpus=""; g_mem=""; g_preset=""; o_files=""
         usage='usage: mkultra launch [agent|smoke] [--console] [--no-devices | --devices "PCI ..."] [--cpus LIST] [--memory SIZE] [--preset NAME] [--files DIR] [--check]'
         while [ $# -gt 0 ]; do
             case "$1" in
@@ -963,7 +1018,7 @@ case "${cmd}" in
             mk_info "for this launch only: CPUs ${MK_LAUNCH_CPUS:-${CHILD_CPUS:-?}}, memory ${MK_LAUNCH_MEMORY:-${CHILD_MEMORY:-?}}${preset:+ (preset ${preset})}  (saved setting: CPUs ${CHILD_CPUS:-none}, memory ${CHILD_MEMORY:-none})"
         fi
         if [ -n "${MK_LAUNCH_DEVICES+x}" ]; then
-            [ "${CHILD_ROOT_MODE:-disk}" = disk ] && [ -n "${CHILD_DISK:-}" ] && mk_info "the child's own disk (${CHILD_DISK}) is still handed over: it boots from it"
+            [ "${CHILD_ROOT_MODE:-ram}" = disk ] && [ -n "${CHILD_DISK:-}" ] && mk_info "the child's own disk (${CHILD_DISK}) is still handed over: it boots from it"
             mk_info "devices for this launch only: ${MK_LAUNCH_DEVICES:-none}  (saved setting: ${CHILD_DEVICES:-none})"
         fi
         if [ -n "${check}" ]; then
@@ -976,8 +1031,10 @@ case "${cmd}" in
             # (read-only; nothing is handed over)
             c_devs=""
             if [ -n "$(mk_child_devices)" ]; then
-                if c_devs="$(MK_DEVMAP_READONLY=1 mk_devices_resolve "$(mk_child_devices)")"; then
+                if c_devs="$(MK_DEVMAP_READONLY=1 mk_launch_devices)"; then
                     [ -z "${c_devs}" ] || mk_device_preflight "${c_devs}" || rc=1
+                    c_why="$(mk_child_image_misfit "${c_devs}")" && mk_info "the launch builds the child again first: ${c_why}"
+                    [ -z "$(mk_screens_in "${c_devs}")" ] || mk_info "the child takes over this machine's screen"
                 else rc=1; c_devs="(unresolved: $(mk_child_devices))"; fi
             fi
             echo "  plan            CPUs ${c_cpus}  memory ${c_mem}  devices ${c_devs:-none}"
@@ -986,11 +1043,41 @@ case "${cmd}" in
             [ "${rc}" = 0 ] && mk_ok "this launch fits" || mk_err "this launch would be refused"
             exit "${rc}"
         fi
+        if [ "${profile}" = agent ] && [ "${MK_HANDOVER_RUN:-0}" != 1 ] && [ "${MK_DRY_RUN:-0}" != 1 ] && [ -n "$(mk_child_devices)" ] \
+           && [ "$(mk_mount_sysfs >/dev/null 2>&1; mk_instance_status "${INSTANCE_NAME:-agent}")" != active ]; then
+            mk_detect_load
+            h_devs="$(mk_launch_devices)" || exit 1
+            h_screens="$(mk_screens_in "${h_devs}")"
+            if [ -n "${h_screens}" ]; then
+                # everything that can refuse or take long comes before the question
+                mk_launch_validate "${MK_LAUNCH_CPUS:-${CHILD_CPUS:-}}" "${MK_LAUNCH_MEMORY:-${CHILD_MEMORY:-}}" || exit 1
+                mk_device_preflight "${h_devs}" || exit 1
+                h_no="$(mk_gpus_without_driver "${h_screens}")"
+                if [ -n "${h_no}" ]; then
+                    # shellcheck disable=SC2086
+                    if mk_kernel_add_gpu ${h_no}; then exit 0; fi
+                    mk_child_can_show "${h_devs}" || exit 1
+                    mk_warn "the child can light the screen, but this host cannot take it back without a restart"
+                fi
+                mk_child_image_ready "${h_devs}" || exit 1
+                rc=0; handover_launch "${h_screens}" "${h_devs}" "${launch_args[@]}" || rc=$?
+                exit "${rc}"
+            fi
+        fi
         # 3: a child is already running with other resources (nothing changed)
         mk_launch "${profile}" "${console}"; rc=$?
+        # the terminal went with the desktop: keep the reason for the next look
+        if [ "${MK_HANDOVER_RUN:-0}" = 1 ]; then
+            rm -f "${MK_RUN}/handover.failed"
+            [ "${rc}" = 0 ] || { date '+%F %T'; journalctl "_SYSTEMD_INVOCATION_ID=${INVOCATION_ID:-none}" -o cat 2>/dev/null | grep -E '✗|the child cannot|not reported' | sed 's/\x1b\[[0-9;]*m//g; s/^ *✗ */  /' | tail -n 4; } > "${MK_RUN}/handover.failed"
+        fi
         [ "${rc}" = 0 ] || exit "${rc}"
-        [ "${profile}" = agent ] && [ "${WATCHER_ENABLE}" = true ] && systemctl start mkultra-watch.service 2>/dev/null
+        [ "${profile}" = agent ] && [ "${WATCHER_ENABLE}" = true ] && systemctl --no-block start mkultra-watch.service 2>/dev/null
         exit 0 ;;
+    _guard)        # mkultra-guard.service: NAME MARK (see mk_guard_start)
+        mk_require_root; mk_load_config; mk_detect_load
+        [ $# -eq 2 ] && mk_name_ok "$1" || exit 1
+        mk_guard_run "$1" "$2"; exit ;;
     fetch)         cmd_fetch "$@" ;;
     endpoint)      cmd_endpoint "$@" ;;
     child-passwd)

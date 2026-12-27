@@ -10,7 +10,7 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/backend.sh"
 mk_child_root_mount() {
     local mode="${1:-ro}" m opts=""
-    [ "${CHILD_ROOT_MODE:-disk}" = disk ] && [ -b "${CHILD_ROOT_DEVICE:-}" ] || { mk_err "no child root disk configured or present"; return 1; }
+    [ "${CHILD_ROOT_MODE:-ram}" = disk ] && [ -b "${CHILD_ROOT_DEVICE:-}" ] || { mk_err "no child root disk configured or present"; return 1; }
     if mountpoint -q "${MK_SYSFS}" 2>/dev/null && [ -n "$(mk_instances)" ]; then mk_err "a child instance exists - stop it first: sudo mkultra stop --all --release"; return 1; fi
     mk_dev_mounted "${CHILD_ROOT_DEVICE}" && { mk_err "${CHILD_ROOT_DEVICE} is already mounted"; return 1; }
     m=$(mktemp -d /run/mkultra-check.XXXXXX) || return 1

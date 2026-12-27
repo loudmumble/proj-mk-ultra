@@ -164,6 +164,15 @@ configure() {
         esac
         added+="${o%%=*} "
     done < "${MK_ROOT}/config/child-drivers.list"
+    # The graphics cards of this machine, whatever drives them now: with
+    # NVIDIA's own driver on the host, running-local would leave nouveau out,
+    # and neither the host nor a child could light the screen.
+    for o in $(cat /sys/bus/pci/devices/*/uevent 2>/dev/null | awk -F= '$1=="PCI_CLASS"{g=($2 ~ /^3[0-9A-F][0-9A-F][0-9A-F][0-9A-F]$/)} $1=="PCI_ID" && g{print substr($2,1,4)}' | sort -u); do
+        case "${o}" in 10DE) o="DRM_NOUVEAU" ;; 1002) o="DRM_AMDGPU DRM_RADEON" ;; 8086) o="DRM_I915 DRM_XE" ;; *) continue ;; esac
+        for o in ${o}; do
+            grep -qE "^CONFIG_${o}=(y|m)$" .config || { scripts/config --module "${o}"; added+="${o} "; }
+        done
+    done
     [ -n "${added}" ] && mk_info "enabled for the child: ${added}"
     mk_run make -s olddefconfig
     if [ "${MENU}" = true ] && mk_is_tty; then make menuconfig; fi

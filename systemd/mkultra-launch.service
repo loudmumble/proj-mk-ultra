@@ -23,7 +23,7 @@ ExecStart=@PREFIX@/bin/mkultra autolaunch
 # no --release at shutdown: see mkultra-pool.service
 ExecStop=@PREFIX@/bin/mkultra stop --all --quiet
 # the "choose at boot" menu (at most 60s countdown + 2 min) + the launch
-TimeoutStartSec=480
+TimeoutStartSec=600
 TimeoutStopSec=90
 
 [Install]

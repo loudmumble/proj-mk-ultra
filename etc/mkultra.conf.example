@@ -19,7 +19,8 @@ KERF_CPU_IDS="apic"       # kerf --cpus takes physical ids (x86: APIC ids); "log
 DEVICE_UNBIND_FIRST="false"   # true: unbind host drivers before pooling (the kernel normally detaches them itself)
 
 # ---- Child root ---------------------------------------------------------------
-CHILD_ROOT_MODE="disk"    # disk | ram (full child OS held in memory, no disk, nothing persists)
+CHILD_ROOT_MODE="ram"     # ram (full child OS held in memory: no disk needed, nothing persists)
+                          # | disk (a disk of its own, see CHILD_DISK)
                           # | initramfs (no disk: tiny busybox child)
 CHILD_NVIDIA="auto"       # NVIDIA's open driver inside the child: auto (when an NVIDIA GPU is
                           # among CHILD_DEVICES) | true | false. Built for the multikernel
@@ -84,6 +85,7 @@ CONSOLE_LOG_MAX_MB="64"          # cap on the captured child console log
 MODULE_SIGNING_ENFORCE="false"
 CHILD_SANDBOX=""                 # on | off, recorded when the child OS is built: the agent's sandbox in it
 CHILD_AUDIT_WAIT="120"           # seconds a launch waits for the child to prove its sandbox; without proof the child is stopped
+CHILD_SCREEN_WAIT="90"           # seconds the child has to light the screen it was given; otherwise the host takes it back
 
 # ---- Files and model -------------------------------------------------------------------
 # Set the two MODEL_ keys with: sudo mkultra endpoint set ... (it checks them)

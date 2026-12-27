@@ -59,11 +59,11 @@ sudo grub-mkconfig -o /boot/grub/grub.cfg
 - [ ] x86_64 architecture confirmed
 - [ ] 8+ CPU cores available (4 for host, 4 for child)
 - [ ] 16GB+ RAM installed
-- [ ] 2 physical disks connected (host + child/SD card)
+- [ ] The host's disk is enough. Only for a child on a disk: a second disk or SD card
 - [ ] IOMMU groups visible: `ls /sys/kernel/iommu_groups/`
 - [ ] SD card inserted (if testing on removable storage)
 
-### Disk Identification (IMPORTANT)
+### Disk Identification (only for a child on a disk)
 - [ ] Identify host disk (DO NOT FORMAT): `lsblk` - root partition shows where / is mounted
 - [ ] Identify child disk (WILL BE FORMATTED): secondary disk, typically /dev/sdb
 - [ ] Set TARGET_DISK in config if needed: `TARGET_DISK="sdb"` in /etc/mkultra/mkultra.conf
@@ -119,8 +119,7 @@ sudo grub-mkconfig -o /boot/grub/grub.cfg
 
 ### Verify Detection Output
 - [ ] Host kernel version displayed
-- [ ] Child disk identified (/dev/sdb or SD card)
-- [ ] User data partition identified (/dev/sdb3)
+- [ ] Only for a child on a disk: child disk (/dev/sdb or SD card) and user data partition (/dev/sdb3) identified
 - [ ] IOMMU groups listed
 
 ---
@@ -414,7 +413,7 @@ sudo grub-mkconfig -o /boot/grub/grub.cfg
 ## Test Phase 13: End-to-End Workflow
 
 ### Complete Installation
-- [ ] Boot from SD card or secondary disk
+- [ ] Boot "PROJ-MK-ULTRA - host only"
 - [ ] Run 2_setup.sh
 - [ ] Complete all 8 phases
 - [ ] Verify installation summary

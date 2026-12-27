@@ -23,9 +23,10 @@ The test is split into stages so a failure is easy to locate:
 - **Stage 1b - a full OS without a disk:** the child's whole operating system
   is held in its memory. No disk is erased and no device leaves the host, so
   this tests a real userspace (systemd, login) with the fewest moving parts.
-- **Stage 2 - real child:** give the child its own disk and OS, start it by
-  hand, log in; only then let the "isolated agent" boot entry start it.
-- **Stage 3 - GPU handoff (AMD Arch machine):** give the child the AMD GPU.
+- **Stage 2 - a child on a disk (optional):** only if the child should keep
+  its system between runs. Give it its own disk and OS, start it by hand, log in; only then let the "isolated agent" boot entry start it.
+- **Stage 3 - screen and keyboard:** give the child the GPU and the USB
+  controllers. Works with a child in memory: no second disk.
 
 At any point, if something fails: run `sudo mkultra report` and bring back the
 file it prints (see [Bringing results back](#bringing-results-back)). Your
@@ -42,11 +43,11 @@ usual system.
   your real hardware's IOMMU, firmware or devices.
 - 16 GB RAM or more, 4 or more CPU threads, 40 GB free disk space (the kernel
   build), internet access.
-- For stage 2: a spare disk the child can own - a USB 3 stick/SSD (32 GB+)
+- For stage 2 only, which is optional: a spare disk the child can own - a USB 3 stick/SSD (32 GB+)
   is fine for testing. **It will be erased.**
-- For stage 3: a way to reach the host while the GPU is gone. Either a second
-  GPU / integrated graphics for the host's screen, or a second computer you
-  can SSH from.
+- For stage 3: nothing more. Ctrl+Alt+Del on the child's keyboard ends the
+  child and brings the host's screen back, and so does a child that cannot
+  light the screen. A second computer with SSH is a useful extra.
 - About 1-3 hours for stage 1 (most of it is the kernel build).
 
 ### Rehearsing in a virtual machine (optional, untested by this project)
@@ -282,8 +283,8 @@ Check these lines:
 
 - `Running kernel  ... (multikernel: yes)`
 - `IOMMU  active=yes` (if `no`: recheck the firmware IOMMU setting, section 1.
-  Not needed for stage 1. **Required for stages 2 and 3**: the child's disk
-  controller and GPU are devices, and the launch refuses to hand any device
+  Not needed for stage 1. **Required for stages 2 and 3**: a GPU, a USB
+  controller and the controller of a child's disk are devices, and the launch refuses to hand any device
   over without an active IOMMU, because the child could otherwise reach all
   host memory through it)
 
@@ -461,7 +462,9 @@ signed modules or the lockdown option - `sudo mkultra doctor` names it.
 
 ---
 
-## 5. Stage 2 - a real child with its own disk and OS
+## 5. Stage 2 (optional) - a child with its own disk and OS
+
+Skip this if the child runs in memory; nothing after it depends on it.
 
 1. Plug in the disk for the child (USB SSD/stick). Make sure it does not
    contain anything you need.
@@ -493,7 +496,7 @@ Menu "PROJ-MK-ULTRA is installed" → **Change settings**. Then:
 The child disk is added to the child's devices automatically (the child must
 own the disk it boots from, and with it the controller the disk is attached
 to). **If your keyboard or network is on that same controller**, the
-installer warns you and asks you to type `HEADLESS`. In that case either plug the child disk into a different USB
+installer says so and asks. In that case either plug the child disk into a different USB
 port/controller (a port on the other side of the case, or a USB-C port, is
 often a different controller - re-run the step and compare), or make sure SSH
 works first (section 2).
@@ -569,8 +572,7 @@ Requirements before you start:
 
 - Stage 2 works on this machine.
 - `sudo mkultra detect` shows `IOMMU active=yes`.
-- You can reach the host another way: integrated graphics / a second GPU for
-  the host's display, **or** SSH from another computer (test it now:
+- Useful, not required: SSH from another computer (test it now:
   `ssh <user>@<ip>` from the other computer).
 - Arch: `sudo pacman -S --needed linux-firmware` (amdgpu firmware is copied
   into the child from the host).
@@ -580,12 +582,14 @@ Steps:
 1. `sudo bash ~/proj-mk-ultra/install` → **Change settings**.
 2. Step 6, Devices: tick the line `GPU: ... (amdgpu)`. The next screen shows
    the devices that must go with it (its HDMI/DP audio function) - Enter.
-3. Read the "AMD graphics card" screen. If the GPU drives your screen, the
-   installer asks you to type `HEADLESS`.
-4. Step 7: choose **Keep the current child disk**.
-5. Finish the screens, reboot, choose **PROJ-MK-ULTRA - isolated agent**.
-6. The host's screen goes dark when the child takes the GPU (if it was the
-   only GPU). From the second computer:
+   Tick the USB controllers too: without them you cannot type into the child.
+3. Read the "AMD graphics card" screen and the one that lists what the host
+   does without meanwhile.
+4. Step 7: keep the first line (**In memory**, or your current child disk).
+5. Finish the screens, reboot, choose **PROJ-MK-ULTRA - host only**, then
+   `sudo mkultra launch`.
+6. The desktop closes and the child's login appears on the screen. If it does
+   not, the desktop comes back by itself. To look from a second computer:
 
 ```
 $ ssh <user>@<ip>
@@ -597,7 +601,7 @@ $ sudo mkultra console
 In the child: `lspci -k | grep -A3 -i vga` should show `Kernel driver in use:
 amdgpu`, and a monitor plugged into that GPU shows the child's console.
 
-7. Give it back: `sudo mkultra stop --all --release`. **Known AMD
+7. Give it back: Ctrl+Alt+Del in the child, or `sudo mkultra stop`. **Known AMD
    limitation:** many AMD GPUs cannot be reset without a reboot, so the card
    may not return to the host until you reboot. That is expected.
 

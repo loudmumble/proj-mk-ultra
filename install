@@ -355,7 +355,7 @@ step_devices() {
     done <<< $'GPUS\nNICS\nUSB_CONTROLLERS\nSTORAGE_CONTROLLERS'
     local sel=""
     if [ "${#items[@]}" -gt 0 ]; then
-        sel=$(ui_checklist "$(T 6 'Devices for the child (optional)')" "Hand whole PCI devices to the child. RECOMMENDED FOR THE FIRST TEST: select nothing - the child runs headless and the smoke test never uses devices anyway. You can add devices later by running the installer again.\n\nWhile the child runs, the host cannot use a handed-over device. Space toggles, Enter confirms.${skipped:+\n\nNot offered (the host needs them):\n${skipped}}" "${items[@]}") || ui_cancelled
+        sel=$(ui_checklist "$(T 6 'Devices for the child (optional)')" "Hand whole PCI devices to the child.\n\n- With the graphics card and the USB controllers the child takes over this machine's screen and keyboard. Ctrl+Alt+Del in the child gives them back.\n- With nothing selected the child has no screen of its own; use it with: sudo mkultra console\n\nThe network adapter is best left with the host. While the child runs, the host cannot use a handed-over device. Space toggles, Enter confirms.${skipped:+\n\nNot offered (the host needs them):\n${skipped}}" "${items[@]}") || ui_cancelled
     fi
     # Devices in the same IOMMU group must move together (e.g. a GPU and
     # its HDMI audio function). Add the group peers, but never bridges.
@@ -379,8 +379,8 @@ step_devices() {
     if [ -n "${sel}" ] && [ "${DET_IOMMU_ACTIVE}" != yes ]; then
         ui_msg "$(T 6 'IOMMU required for devices')" "The IOMMU is not active on the kernel you are running now.\n\nA device handed to the child without an IOMMU could read and write ALL of the host's memory, so the launch will REFUSE to hand over devices until the IOMMU is active.\n\nYour selection is saved. After rebooting into a PROJ-MK-ULTRA entry check:  sudo mkultra detect  ->  IOMMU active=yes. If it says no, enable VT-d (Intel) / IOMMU or AMD-Vi (AMD) in the firmware setup."
     fi
-    [ -n "${amdgpu}" ] && ui_msg "$(T 6 'AMD graphics card')" "You selected an AMD GPU (${amdgpu}).\n\n- The child gets the amdgpu driver and firmware copied from this host.\n- Many AMD GPUs cannot be fully reset after use. When the child stops, the card may NOT come back to the host until the next reboot. That is expected, not damage.\n- If this is your only GPU, the screen goes dark while the child runs: use SSH from another computer, or the child's own display output."
-    [ -n "${nvgpu}" ] && ui_msg "$(T 6 'NVIDIA graphics card')" "You selected an NVIDIA GPU (${nvgpu}). The host should drive its display with nouveau only (no proprietary module on the host - it would taint the host kernel and trigger the watcher).\n\nIn the child, NVIDIA's own module is unsigned and will NOT load with the default child hardening (module.sig_enforce). README.md, 'Host taint policy', explains the two ways to use it."
+    [ -n "${amdgpu}" ] && ui_msg "$(T 6 'AMD graphics card')" "You selected an AMD GPU (${amdgpu}).\n\n- The child gets the amdgpu driver and firmware copied from this host.\n- Many AMD GPUs cannot be fully reset after use. When the child stops, the card may NOT come back to the host until the next reboot. That is expected, not damage.\n- If this is the GPU your screen is connected to, the child shows its login there."
+    [ -n "${nvgpu}" ] && ui_msg "$(T 6 'NVIDIA graphics card')" "You selected an NVIDIA GPU (${nvgpu}). The host should drive its display with nouveau only (no proprietary module on the host - it would taint the host kernel and trigger the watcher).\n\nIn the child, a card from the RTX 20 / GTX 16 series on gets NVIDIA's open driver, compiled and signed for the child kernel (Arch child); older cards use nouveau."
     # one way into the host must remain (network for SSH, or keyboard+screen)
     local lock
     if lock="$(mk_devices_lockout "${sel}")"; then
@@ -397,9 +397,9 @@ step_devices() {
         [ -n "$(annot "${holds}")" ] && risky+="  ${s}$(annot "${holds}")\n"
     done
     if [ -n "${risky}" ]; then
-        local how="SSH on this host is NOT running - enable it first (see step 1) or you may lock yourself out."
-        [ "${DET_SSHD_ACTIVE}" = yes ] && how="SSH on this host is running - make sure you can log in from another computer before launching."
-        ui_typed_confirm "$(T 6 'You will lose host access')" "While the child runs, the HOST loses:\n${risky}\n${how}\n\nTo get everything back: sudo mkultra stop --all --release (over SSH), or reboot and pick a normal entry." HEADLESS \
+        local how="SSH on this host is not running. It is not needed, but a useful second way in."
+        [ "${DET_SSHD_ACTIVE}" = yes ] && how="SSH on this host is running: a second way in from another computer."
+        ui_yesno "$(T 6 'The child takes these over')" "While the child runs, the host does without:\n${risky}\nThe launch closes the host's desktop first. To get everything back: Ctrl+Alt+Del on the child's keyboard, or 'sudo mkultra stop' over SSH. If the child cannot light the screen, the host takes it back by itself.\n\n${how}\n\nHand them over?" y \
             || { mk_warn "device selection cancelled - none selected"; sel=""; }
     fi
     # entries that are not PCI addresses (put there by hand, e.g. a /dev
@@ -511,7 +511,7 @@ step_childos() {
     mk_detect_load
     # nothing to install on: the disk step chose "keep" or "none"
     [ "${CHILDOS_SKIP}" = 1 ] && return 0
-    case "${CHILD_ROOT_MODE:-disk}" in disk|ram) ;; *) mark childos; return 0 ;; esac
+    case "${CHILD_ROOT_MODE:-ram}" in disk|ram) ;; *) mark childos; return 0 ;; esac
     local d avail=() ramarg=()
     [ "${CHILD_ROOT_MODE}" = ram ] && ramarg=(--ram)
     if mk_have debootstrap; then

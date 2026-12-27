@@ -128,7 +128,7 @@ mk_child_devices() {
     # one launch with a different device set (mkultra launch --no-devices /
     # --devices "..."): the saved configuration is not changed
     [ -n "${MK_LAUNCH_DEVICES+x}" ] && out="${MK_LAUNCH_DEVICES}"
-    if [ "${CHILD_ROOT_MODE:-disk}" = disk ] && [ -n "${CHILD_DISK:-}" ]; then
+    if [ "${CHILD_ROOT_MODE:-ram}" = disk ] && [ -n "${CHILD_DISK:-}" ]; then
         case " ${out} " in *" ${CHILD_DISK} "*) ;; *) out+=" ${CHILD_DISK}" ;; esac
     fi
     echo "${out# }"
@@ -200,6 +200,339 @@ mk_devices_sanitize() { # "dev dev ..."
         else keep+="${d} "; fi
     done
     echo "${keep% }"
+}
+
+# ------------------------------------------- what the host can give away ---
+_mk_dev() { echo "${MK_SYSROOT:-}/sys/bus/pci/devices/$1"; }
+_mk_dev_class() { cat "$(_mk_dev "$1")/class" 2>/dev/null; }
+_mk_dev_driver() { [ ! -e "$(_mk_dev "$1")/driver" ] || basename "$(readlink -f "$(_mk_dev "$1")/driver")"; }
+# the others in its IOMMU group that the host uses; one without a driver of the
+# host does no DMA and may stay, a bridge always does
+_mk_dev_group() {
+    local p
+    for p in $(ls "$(_mk_dev "$1")/iommu_group/devices" 2>/dev/null); do
+        [ "${p}" != "$1" ] || continue
+        case "$(_mk_dev_class "${p}")" in 0x0600*|0x0604*) continue ;; esac
+        case "$(_mk_dev_driver "${p}")" in ''|pcieport|"${MK_LEASE_DRIVER}") continue ;; esac
+        echo "${p}"
+    done
+}
+mk_is_gpu() { [[ "$(_mk_dev_class "$1")" == 0x03* ]]; }
+
+# mk_devices_usable "pci pci ..." - the part of a device list that can go to a
+# child, on stdout; what stays and why, on stderr. A selection of "everything"
+# is a fair wish: what the host needs for itself is left out of it, so that a
+# machine whose only disk is the host's own can launch with all the rest.
+#   - the controller of a disk the host runs from
+#   - the network adapter the host is reached through, when its screen or
+#     keyboard goes: one way in has to stay
+#   - a device whose IOMMU group holds a network adapter that is not given
+#     away: a group moves as a whole. Other members of a group are added.
+#   - a device the IOMMU does not confine, while it confines others
+mk_devices_usable() {
+    local d p list="" out="" iommu
+    iommu="$(ls "${MK_SYSROOT:-}/sys/kernel/iommu_groups" 2>/dev/null | head -1)"
+    for d in $1; do
+        if [ ! -e "$(_mk_dev "${d}")" ]; then
+            # named for this launch: not something to pass over
+            [ -z "${MK_LAUNCH_DEVICES+x}" ] || { mk_err "${d} is not in this machine"; return 1; }
+            mk_warn "${d} is not in this machine any more - left out"; continue
+        fi
+        case "$(_mk_dev_class "${d}")" in 0x0600*|0x0604*) mk_info "${d} is a bridge - it stays with the host" >&2; continue ;; esac
+        if [ -n "${iommu}" ] && [ ! -e "$(_mk_dev "${d}")/iommu_group" ] && [ "${ALLOW_DEVICES_WITHOUT_IOMMU:-false}" != true ]; then
+            mk_warn "${d} stays with the host: the IOMMU does not confine it, so the child could reach all host memory through it"; continue
+        fi
+        list+="${d} "
+    done
+    list="$(mk_devices_sanitize "${list}")"
+    if mk_devices_lockout "${list}" >/dev/null && [ "${ALLOW_HOST_LOCKOUT:-false}" != true ]; then
+        for d in ${list}; do
+            if [[ "$(mk_device_holds "${d}")" == *default-network* ]]; then
+                mk_warn "network adapter ${d} stays with the host: it is the way in while the child has the screen or the keyboard"
+            else out+="${d} "; fi
+        done
+        list="${out% }"
+    fi
+    # groups first lose what cannot go, then gain what has to come along
+    out=""
+    for d in ${list}; do
+        for p in $(_mk_dev_group "${d}"); do
+            case " ${list} " in *" ${p} "*) continue ;; esac
+            case "$(_mk_dev_class "${p}")" in 0x02*)
+                mk_warn "${d} stays with the host: the IOMMU can only move it together with network adapter ${p}"; continue 2 ;;
+            esac
+        done
+        out+="${d} "
+    done
+    list="${out% }"
+    for d in ${list}; do
+        for p in $(_mk_dev_group "${d}"); do
+            case " ${list} " in *" ${p} "*) continue ;; esac
+            mk_info "${p} goes with ${d}: the IOMMU can only move them together" >&2
+            list+=" ${p}"
+        done
+    done
+    echo "${list}"
+}
+
+# The graphics cards that show the host's picture: those with a monitor. Of
+# one whose driver cannot tell, the firmware's choice counts.
+mk_screen_gpus() {
+    local s p known=" " out=""
+    for s in "${MK_SYSROOT:-}"/sys/class/drm/card*-*/status; do
+        p="$(readlink -f "$(dirname "${s}")" | grep -oE "${MK_PCI_RE}" | tail -1)"
+        [ -n "${p}" ] || continue
+        case "$(cat "${s}" 2>/dev/null)" in
+            connected) out+="${p} " ;;
+            disconnected) known+="${p} " ;;
+        esac
+    done
+    for s in "${MK_SYSROOT:-}"/sys/bus/pci/devices/*; do
+        p="$(basename "${s}")"
+        case "${known}" in *" ${p} "*) continue ;; esac
+        [ "$(cat "${s}/boot_vga" 2>/dev/null)" = 1 ] && [ "$(_mk_dev_driver "${p}")" != "${MK_LEASE_DRIVER}" ] && out+="${p} "
+    done
+    tr ' ' '\n' <<< "${out}" | awk 'NF && !seen[$0]++' | tr '\n' ' ' | sed 's/ $//'
+}
+# those of them that are in a device list
+mk_screens_in() { # "pci pci ..."
+    local d out=""
+    for d in $(mk_screen_gpus); do case " $1 " in *" ${d} "*) out+="${d} " ;; esac; done
+    echo "${out% }"
+}
+# does the child get a keyboard with these devices? (only what the scan saw)
+mk_keyboard_in() { # "pci pci ..."
+    local d
+    for d in $1; do [[ "$(mk_device_holds "${d}")" == *keyboard* ]] && return 0; done
+    return 1
+}
+
+# ------------------------------------------- handing the screen over ---
+# A graphics card cannot leave the host while a desktop draws on it: the
+# driver waits for, or trips over, the programs that hold it open. So the
+# desktop is closed first, and started again when the card is back. What was
+# closed is written down before anything is.
+MK_HANDOVER="${MK_RUN}/handover"
+mk_handover_nodes() { # "pci pci ..." -> the device nodes of their graphics and sound
+    local d f n
+    for d in $1; do
+        find "$(readlink -f "$(_mk_dev "${d}")")" \( -path '*/drm/*' -o -path '*/sound/*' -o -path '*/graphics/*' -o -path '*/video4linux/*' \) -name uevent 2>/dev/null \
+            | while read -r f; do n="$(sed -n 's/^DEVNAME=//p' "${f}")"; [ -z "${n}" ] || echo "/dev/${n#/dev/}"; done
+    done | sort -u
+}
+mk_handover_users() { # NODES -> PIDs that hold one open, without this program and its parents
+    local n args=() p own=" 1 "
+    for n in $1; do args+=(-o -lname "${n}"); done
+    [ "${#args[@]}" -gt 0 ] || return 0
+    p=$$
+    while [ "${p:-0}" -gt 1 ]; do own+="${p} "; p="$(awk '/^PPid:/{print $2}' "/proc/${p}/status" 2>/dev/null)"; done
+    find /proc/[0-9]*/fd -maxdepth 1 -type l \( "${args[@]:1}" \) 2>/dev/null | cut -d/ -f3 | sort -un \
+        | while read -r p; do case "${own}" in *" ${p} "*) ;; *) echo "${p}" ;; esac; done
+}
+# A card without a driver of its own shows the firmware's picture, which the
+# host would go on writing to: DRIVER/DEVICE of what draws it
+mk_firmware_screens() { # "pci pci ..."
+    local d s
+    for d in $1; do
+        for s in "$(_mk_dev "${d}")"/{simple-framebuffer,efi-framebuffer,vesa-framebuffer}.*/driver; do
+            [ -e "${s}" ] && echo "$(basename "$(readlink -f "${s}")")/$(basename "$(dirname "${s}")")"
+        done
+    done
+    return 0
+}
+# A keyboard that stays with the host (its USB controller cannot move without
+# the host's disk or network) has to work as the way back too: until then,
+# Ctrl+Alt+Del there stops the child instead of restarting the machine.
+MK_SYSTEMD_RUN="${MK_SYSTEMD_RUN:-/run/systemd/system}"
+mk_handover_key() { # on|off
+    [ -d "${MK_SYSTEMD_RUN}" ] || return 0
+    rm -f "${MK_SYSTEMD_RUN}/ctrl-alt-del.target" "${MK_SYSTEMD_RUN}/mkultra-giveback.service"
+    if [ "$1" = on ]; then
+        printf '%s\n' '[Unit]' 'Description=PROJ-MK-ULTRA: stop the child that has the screen' '[Service]' 'Type=oneshot' \
+            "ExecStart=${MK_ROOT}/bin/mkultra stop --all" > "${MK_SYSTEMD_RUN}/mkultra-giveback.service"
+        printf '%s\n' '[Unit]' 'Description=PROJ-MK-ULTRA: Ctrl+Alt+Del while a child has the screen' \
+            'Wants=mkultra-giveback.service' 'StopWhenUnneeded=yes' > "${MK_SYSTEMD_RUN}/ctrl-alt-del.target"
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+}
+mk_handover_begin() { # "pci pci ..."
+    local nodes pids p i units="" sig=TERM u
+    nodes="$(mk_handover_nodes "$1" | tr '\n' ' ')"
+    if mk_have systemctl; then
+        u="$(systemctl show -p Id --value display-manager.service 2>/dev/null)"
+        # active, or this boot is about to start it (and it will find no screen)
+        if systemctl is-active --quiet display-manager.service 2>/dev/null \
+           || { [ "$(systemctl is-system-running 2>/dev/null)" = starting ] && [ "$(systemctl show -p LoadState --value display-manager.service 2>/dev/null)" = loaded ] && [ "$(systemctl get-default 2>/dev/null)" = graphical.target ]; }; then units+="${u} "; fi
+        if [ -n "$(mk_handover_users "${nodes}")" ]; then      # an automatic login on a text console would start the desktop again
+            units+="$(systemctl list-units --plain --no-legend --state=active 'getty@tty*.service' 2>/dev/null | awk '{print $1}' | tr '\n' ' ')"
+        fi
+    fi
+    mkdir -p "${MK_RUN}"
+    { echo "devices=$1"; echo "units=${units% }"; echo "firmware=$(mk_firmware_screens "$1" | tr '\n' ' ' | sed 's/ $//')"; } > "${MK_HANDOVER}" || return 1
+    mk_handover_key on
+    if [ -n "${units}" ]; then
+        mk_info "closing the desktop (${units% })"
+        # shellcheck disable=SC2086
+        timeout 30 systemctl stop ${units} 2>/dev/null || true
+    fi
+    for (( i=0; i<30; i++ )); do
+        pids="$(mk_handover_users "${nodes}" | tr '\n' ' ')"
+        if [ -z "${pids// /}" ]; then
+            for p in $(mk_firmware_screens "$1"); do echo "${p#*/}" > "/sys/bus/platform/drivers/${p%/*}/unbind" 2>/dev/null; done
+            return 0
+        fi
+        [ "${i}" -lt 16 ] || sig=KILL
+        for p in ${pids}; do
+            # logind lets go by itself once the session is over
+            [ "$(cat "/proc/${p}/comm" 2>/dev/null)" = systemd-logind ] || kill "-${sig}" "${p}" 2>/dev/null
+        done
+        sleep 0.5
+    done
+    # a sound server that keeps coming back lets go when its card disappears
+    for p in $(mk_handover_users "$(tr ' ' '\n' <<< "${nodes}" | grep -v '^/dev/snd/' | tr '\n' ' ')"); do
+        [ "$(cat "/proc/${p}/comm" 2>/dev/null)" = systemd-logind ] || { mk_err "process ${p} ($(cat "/proc/${p}/comm" 2>/dev/null)) does not let go of the graphics card - it stays with the host"; return 1; }
+    done
+}
+# The devices are back with the host (or never left): its desktop too.
+mk_handover_end() {
+    local units p d m firmware=""
+    [ -f "${MK_HANDOVER}" ] || return 0
+    # The firmware's picture does not survive another kernel using the card. A
+    # host that ran on it (Arch's nvidia-utils keeps nouveau from loading by
+    # itself) needs the real driver now, by name.
+    for d in $(sed -n 's/^devices=//p' "${MK_HANDOVER}"); do
+        mk_is_gpu "${d}" || continue
+        for m in $(mk_gpu_driver "${d}"); do
+            [ -z "$(_mk_dev_driver "${d}")" ] || break
+            mk_info "loading ${m} for graphics card ${d}"; modprobe "${m}" 2>/dev/null
+        done
+        [ -n "$(_mk_dev_driver "${d}")" ] || firmware="$(sed -n 's/^firmware=//p' "${MK_HANDOVER}")"
+    done
+    for p in ${firmware}; do echo "${p#*/}" > "/sys/bus/platform/drivers/${p%/*}/bind" 2>/dev/null; done
+    units="$(sed -n 's/^units=//p' "${MK_HANDOVER}")"
+    rm -f "${MK_HANDOVER}"
+    mk_handover_key off
+    [ -n "${units}" ] || return 0
+    mk_have udevadm && udevadm settle --timeout=15 2>/dev/null
+    mk_info "starting the desktop again (${units})"
+    # shellcheck disable=SC2086
+    { systemctl reset-failed ${units}; systemctl --no-block start ${units}; } 2>/dev/null || true
+}
+# No child is left: a screen that was handed over goes back to the host at
+# once, not only when the pool is released. CPUs and memory stay in the pool.
+mk_devices_home() {
+    local POOL_CPUS="" POOL_PHYS="" POOL_MEMORY="" POOL_DEVICES=""
+    [ -f "${MK_HANDOVER}" ] && [ -z "$(mk_instances)" ] || return 0
+    # shellcheck disable=SC1090
+    [ ! -f "${MK_POOL_ENV}" ] || . "${MK_POOL_ENV}" 2>/dev/null
+    if [ -n "${POOL_DEVICES}" ]; then
+        mk_info "giving the screen and the other devices back to the host"
+        if mk_pool_apply "${POOL_CPUS}" "${POOL_MEMORY}" ""; then mk_devices_reclaim
+        else mk_pool_release; return; fi            # ends the handover itself
+    fi
+    mk_handover_end
+}
+
+# After a handover: 0 the child shows a picture, 1 it does not
+mk_child_wait_screen() { # NAME MARK
+    local end line
+    end=$(( $(date +%s) + ${CHILD_SCREEN_WAIT:-90} ))
+    mk_info "waiting for the child to light the screen (up to ${CHILD_SCREEN_WAIT:-90}s)"
+    while [ "$(date +%s)" -lt "${end}" ] && [ "$(mk_instance_status "$1")" = active ] && [ "$(mk_run_mark "$1")" = "$2" ]; do
+        line="$(mk_child_status "$1" | sed -n 's/^  screen  //p' | tail -1)"
+        case "${line}" in
+            on\ *) mk_ok "the child shows its login on ${line#on }"; return 0 ;;
+            off*)  mk_err "the child cannot light the screen: ${line#off }"; return 1 ;;
+            none)  mk_err "the child does not see the graphics card"; return 1 ;;
+        esac
+        sleep 2
+    done
+    mk_err "the child has not reported a picture on the screen"
+    return 1
+}
+
+# ---------------------------------------- does the child image fit? ---
+# 2: with screen.py, the drivers of the handed-over devices, NVIDIA's display module
+MK_CHILD_BUILD_VERSION=2
+mk_child_image_misfit() { # "pci pci ..." -> the reason, and 0, when the child has to be built again for them
+    local d miss=""
+    [ -n "$1" ] || return 1
+    case "${CHILD_ROOT_MODE:-ram}" in initramfs) return 1 ;; esac
+    if [ "${CHILD_ROOT_MODE:-ram}" = ram ]; then
+        # /dev/disk names and the like were resolved by the caller
+        for d in $1; do case " ${CHILD_BUILT_FOR:-} " in *" ${d} "*) ;; *) miss+="${d} " ;; esac; done
+    fi
+    if [ "${CHILD_BUILD_VERSION:-0}" -lt "${MK_CHILD_BUILD_VERSION}" ] 2>/dev/null; then
+        # a child on a disk has all drivers; only the screen needs the new parts
+        [ "${CHILD_ROOT_MODE:-ram}" = ram ] || [ -n "$(mk_screens_in "$1")" ] || return 1
+        echo "it was built by an older version, which did not prepare a child for its own screen and devices"; return 0
+    fi
+    [ -n "${miss}" ] || return 1
+    echo "it has no drivers for ${miss% }"
+}
+# The agent's password hash in the current in-memory image
+mk_ramroot_password() {
+    local img hash
+    img="$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}")"
+    [ -f "${img}" ] || return 1
+    if mk_have cpio; then hash="$(gzip -dc "${img}" 2>/dev/null | cpio -i --quiet --to-stdout etc/shadow ./etc/shadow 2>/dev/null)"
+    else hash="$(gzip -dc "${img}" 2>/dev/null | bsdtar -xOf - --include etc/shadow --include ./etc/shadow 2>/dev/null)"; fi
+    hash="$(awk -F: '$1=="agent"{print $2; exit}' <<< "${hash}")"
+    [[ "${hash}" =~ ^\$6\$[A-Za-z0-9./]{1,16}\$[A-Za-z0-9./]{60,100}$ ]] || return 1
+    echo "${hash}"
+}
+# Can the installed kernel drive this graphics card at all? The child runs the
+# same kernel, and the host needs the driver to get its picture back.
+mk_gpu_driver() { # PCI -> module names, without the old framebuffer drivers
+    modprobe -S "${HOST_KERNEL_VERSION:-$(uname -r)}" -R "$(cat "$(_mk_dev "$1")/modalias" 2>/dev/null)" 2>/dev/null | grep -vE 'fb$|^snd' | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
+mk_gpus_without_driver() { # "pci pci ..."
+    local d out=""
+    for d in $1; do if mk_is_gpu "${d}" && [ -z "$(mk_gpu_driver "${d}")" ]; then out+="${d} "; fi; done
+    echo "${out% }"
+}
+# A kernel without the driver ('running-local' leaves out what was not loaded)
+# gets it: the same configuration, built again on top of the last build.
+mk_kernel_add_gpu() { # PCI...
+    mk_warn "the kernel ${HOST_KERNEL_VERSION:-} was built without a driver for graphics card $*"
+    mk_is_tty || { mk_err "add it with: sudo mkultra launch  (in a terminal)"; return 1; }
+    mk_confirm "Add the driver to the kernel now (compiles for a while, then needs a restart)?" y || return 1
+    bash "${MK_ROOT}/pre-install/build-multikernel.sh" --base running || { mk_err "the kernel could not be built"; return 1; }
+    mk_load_config
+    mk_config_set CHILD_BUILD_VERSION 0         # the child has the modules of the kernel before
+    [ ! -f "${MK_BOOT_ENV}" ] || mk_boot_entries_write || mk_warn "boot entries not refreshed: sudo mkultra boot-entries refresh"
+    if [ -n "$(mk_gpus_without_driver "$*")" ]; then mk_err "the new kernel still has no driver for $*"; return 1; fi
+    mk_ok "the kernel has the driver now. Restart, choose 'PROJ-MK-ULTRA - host only', and run: sudo mkultra launch"
+}
+
+# mk_child_image_ready "pci pci ..." - build the child again when it does not
+# fit. Not where a time limit or a dark screen would get in the way (a start at
+# boot, the handover itself): there it is an error that says what to do.
+mk_child_image_ready() {
+    local why
+    why="$(mk_child_image_misfit "$1")" || return 0
+    if [ "${MK_DRY_RUN:-0}" = 1 ]; then mk_info "[dry-run] the child would be built again: ${why}"; return 0; fi
+    if [ "${MK_HANDOVER_RUN:-0}" = 1 ]; then
+        mk_err "the child has to be built again: ${why}. Start 'PROJ-MK-ULTRA - host only' and run: sudo mkultra launch"
+        return 1
+    fi
+    mk_step "Building the child again (a few minutes): ${why}"
+    mk_child_rebuild "$1" || { mk_err "the child could not be built again - nothing was changed on this host's screen or devices"; return 1; }
+}
+# mk_child_rebuild "pci pci ..." - build it again for these devices. In memory
+# nothing is lost; a child on a disk loses its system partition, so ask.
+mk_child_rebuild() {
+    local args=(--distro "${CHILD_DISTRO:-auto}")
+    if [ "${CHILD_ROOT_MODE:-ram}" = ram ]; then
+        args+=(--ram)
+        if mk_ramroot_password >/dev/null; then args+=(--keep-password)
+        elif ! mk_is_tty; then args+=(--no-password); fi
+    else
+        mk_is_tty || return 1
+        mk_confirm "Building it again erases the child's system partition (its /data stays). Go on?" n || return 1
+    fi
+    MK_CHILD_BUILD_DEVICES="$1" bash "${MK_ROOT}/pre-install/install-child-kernel.sh" "${args[@]}" || return 1
+    mk_load_config
 }
 
 mk_device_preflight() {
@@ -425,6 +758,7 @@ _mk_pool_release() {
         [ -n "${rec}" ] && [ "${MK_DRY_RUN:-0}" != 1 ] && echo "${rec}" > "${MK_POOL_ENV}"
         mk_kerf_explain "kerf could not release the pool"; return 1; }
     mk_devices_reclaim
+    mk_handover_end
     mk_ok "pool released"
 }
 
@@ -635,6 +969,8 @@ _mk_instance_stop() {
         mk_warn "  ${leak#*] }"
         mk_warn "the pool is smaller until the host is rebooted - reboot before the next launch"
     fi
+    mk_devices_home
+    return 0
 }
 
 # Has the child written anything to its console since this start?
@@ -881,7 +1217,7 @@ mk_child_cmdline() {
     elif [ -n "${CHILD_ROOT_DEVICE:-}" ]; then root="root=${CHILD_ROOT_DEVICE}"; fi
     # rd.luks=0 etc only matter for CHILD_INITRD_BUILDER=distro: a host-built
     # initramfs must not wait for the HOST's encrypted/LVM root.
-    echo "${root} rootfstype=${CHILD_ROOT_FS:-ext4} rw rootwait console=mktty0 rd.luks=0 luks=0 rd.lvm=0 rd.md=0 $(mk_child_hardening) $(mk_child_words) ${CHILD_CMDLINE_EXTRA:-}" | tr -s ' ' | sed 's/^ //;s/ $//'
+    echo "${root} rootfstype=${CHILD_ROOT_FS:-ext4} rw rootwait $(mk_child_consoles "${1:-}") rd.luks=0 luks=0 rd.lvm=0 rd.md=0 $(mk_child_hardening) $(mk_child_words) ${CHILD_CMDLINE_EXTRA:-}" | tr -s ' ' | sed 's/^ //;s/ $//'
 }
 
 # The child KERNEL is the isolation boundary: nothing below it confines it
@@ -908,7 +1244,7 @@ mk_child_install_sandbox() { # ROOT ram|disk
     [ "${CHILD_AGENT_SUDO:-false}" = true ] && state=off
     mkdir -p "${lib}" "${r}/etc/sudoers.d" "${r}/etc/systemd/system"/{multi-user,timers}.target.wants || return 1
     chmod 0755 "${r}/usr/local/lib" "${lib}"
-    install -m 0755 "${src}/sandbox.py" "${src}/inside.py" "${src}/probe.py" "${src}/broker.py" "${src}/login" "${lib}/" || return 1
+    install -m 0755 "${src}/sandbox.py" "${src}/inside.py" "${src}/probe.py" "${src}/broker.py" "${src}/screen.py" "${src}/login" "${lib}/" || return 1
     install -m 0644 "${src}/mkvsock.py" "${lib}/" || return 1
     printf '{"root": "%s", "sandbox": "%s"}\n' "${mode}" "${state}" > "${r}/etc/mkultra-child.json" || return 1
     for u in "${src}"/units/*; do
@@ -1230,7 +1566,7 @@ mk_launch_validate() {
         mk_err "memory size '${mem}' is not valid (use e.g. 8G or 4096M)"; rc=1
     elif [ "${mib}" -lt 512 ]; then
         mk_err "memory ${mem} is too small for a child kernel (at least 512M)"; rc=1
-    elif [ "${CHILD_ROOT_MODE:-disk}" = ram ] && [ "${mib}" -lt "$(mk_ramroot_need_mib)" ]; then
+    elif [ "${CHILD_ROOT_MODE:-ram}" = ram ] && [ "${mib}" -lt "$(mk_ramroot_need_mib)" ]; then
         mk_err "memory ${mem} is too small for the in-memory root (${CHILD_RAMROOT_MIB:-?} MiB unpacked): give the child at least $(( ($(mk_ramroot_need_mib) + 1023) / 1024 ))G"; rc=1
     elif [ "${LIM_ZONE_KNOWN}" = 1 ] && [ "${mib}" -gt "${LIM_MEM_MAX_MIB}" ] && [ -z "${MK_LAUNCH_MEMORY:-}" ] && [ "${mem}" = "${CHILD_MEMORY:-}" ]; then
         # the saved memory, not a value picked for this launch: a plain
@@ -1313,13 +1649,15 @@ mk_launch() {
             # takes anything away from the host (a saved memory size above
             # this boot's ceiling only warns, see mk_launch_validate)
             mk_launch_validate "${cpus}" "${mem}" || return 1
-            devs="$(mk_devices_resolve "$(mk_child_devices)")" || return 1
+            devs="$(mk_launch_devices)" || return 1
+            [ -z "$(mk_screens_in "${devs}")" ] || mk_child_can_show "${devs}" || return 1
+            mk_child_image_ready "${devs}" || return 1
             kernel=$(mk_child_kernel) || { mk_err "no multikernel kernel image found (HOST_KERNEL_VERSION=${HOST_KERNEL_VERSION:-unset})"; return 1; }
-            if [ -n "${MK_LAUNCH_FILES:-}" ] && [ "${CHILD_ROOT_MODE:-disk}" != ram ]; then
-                mk_err "--files works with an in-memory child only (this one is '${CHILD_ROOT_MODE:-disk}')"; return 1
+            if [ -n "${MK_LAUNCH_FILES:-}" ] && [ "${CHILD_ROOT_MODE:-ram}" != ram ]; then
+                mk_err "--files works with an in-memory child only (this one is '${CHILD_ROOT_MODE:-ram}')"; return 1
             fi
             mk_vsock_listeners_ok || return 1
-            if [ "${CHILD_ROOT_MODE:-disk}" = ram ]; then
+            if [ "${CHILD_ROOT_MODE:-ram}" = ram ]; then
                 # the whole child OS as an initramfs (install-child-kernel.sh --ram)
                 initrd="${CHILD_INITRD_PATH:-$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}")}"
                 [ -f "${initrd}" ] || { mk_err "no in-memory child root image (${initrd}) - build it: sudo bash ${MK_ROOT}/pre-install/install-child-kernel.sh --ram  (or the installer, child disk step: 'in memory')"; return 1; }
@@ -1337,8 +1675,8 @@ mk_launch() {
                     fi
                     mk_info "${fcount} file(s) from ${MK_LAUNCH_FILES} go to /workspace/io/in in the child"
                 fi
-                cmdline="$(echo "console=mktty0 rdinit=/init rw $(mk_child_hardening) $(mk_child_words) ${CHILD_CMDLINE_EXTRA:-}" | tr -s ' ' | sed 's/ $//')"
-            elif [ "${CHILD_ROOT_MODE:-disk}" = initramfs ]; then
+                cmdline="$(echo "$(mk_child_consoles "${devs}") rdinit=/init rw $(mk_child_hardening) $(mk_child_words) ${CHILD_CMDLINE_EXTRA:-}" | tr -s ' ' | sed 's/ $//')"
+            elif [ "${CHILD_ROOT_MODE:-ram}" = initramfs ]; then
                 initrd="${CHILD_INITRD_PATH:-${MK_STATE}/smoke/initramfs.img}"
                 [ -f "${initrd}" ] || mk_build_smoke_initrd || return 1
                 cmdline="console=mktty0 rdinit=/init ${CHILD_CMDLINE_EXTRA:-}"
@@ -1346,7 +1684,7 @@ mk_launch() {
                 initrd="${CHILD_INITRD_PATH:-$(mk_child_initrd_path "${HOST_KERNEL_VERSION:-$(uname -r)}")}"
                 [ -f "${initrd}" ] || mk_build_child_initrd "${HOST_KERNEL_VERSION:-$(uname -r)}" || return 1
                 [ -n "${CHILD_ROOT_UUID:-}${CHILD_ROOT_PARTUUID:-}${CHILD_ROOT_DEVICE:-}" ] || { mk_err "no child root configured - run 'sudo ./install' (child disk step)"; return 1; }
-                cmdline="$(mk_child_cmdline)"
+                cmdline="$(mk_child_cmdline "${devs}")"
             fi
             ;;
         *) mk_err "unknown profile: ${profile}"; return 1 ;;
@@ -1354,10 +1692,44 @@ mk_launch() {
     local rc=0
     mk_children_lock || rc=1
     [ "${rc}" != 0 ] || _mk_launch_start || rc=$?
+    # a launch that did not get as far as a running child: the screen and the
+    # rest go back to the host
+    if [ "${rc}" != 0 ] && [ -f "${MK_HANDOVER}" ]; then mk_children_locked mk_devices_home; fi
     mk_children_unlock      # already given back when the child was started
     # the files are in the child's memory now, or nowhere
     [ -z "${packed}" ] || rm -f "${packed}"
     return "${rc}"
+}
+
+# What this launch hands over: the configured devices without what the host
+# needs. The child's own disk is not optional.
+mk_launch_devices() {
+    local all devs d
+    all="$(mk_devices_resolve "$(mk_child_devices)")" || return 1
+    [ -n "${all}" ] || return 0
+    devs="$(mk_devices_usable "${all}")" || return 1
+    if [ "${CHILD_ROOT_MODE:-ram}" = disk ] && [ -n "${CHILD_DISK:-}" ]; then
+        d="$(MK_DEVMAP_READONLY=1 mk_devices_resolve "${CHILD_DISK}")" || return 1
+        case " ${devs} " in *" ${d} "*) ;; *)
+            mk_err "the child's own disk ${CHILD_DISK} cannot leave the host (see above). Without a second disk, use the child in memory: sudo bash ${MK_ROOT}/pre-install/install-child-kernel.sh --ram"; return 1 ;;
+        esac
+    fi
+    echo "${devs}"
+}
+# Refuse to give away the screen to a child that has no driver for it.
+mk_child_can_show() { # "pci pci ..."
+    local d
+    for d in $(mk_gpus_without_driver "$(mk_screens_in "$1")"); do
+        [ -n "${CHILD_NVIDIA_BUILT:-}" ] && [ "$(cat "$(_mk_dev "${d}")/vendor" 2>/dev/null)" = 0x10de ] && continue
+        mk_err "neither the kernel nor the child has a driver for graphics card ${d}: the screen would stay dark"
+        return 1
+    done
+}
+# With a graphics card the child's messages also go to its screen.
+mk_child_consoles() { # "pci pci ..."
+    local d
+    for d in $1; do if mk_is_gpu "${d}"; then echo "console=tty0 console=mktty0"; return 0; fi; done
+    echo "console=mktty0"
 }
 
 # second half of mk_launch, with its variables
@@ -1384,6 +1756,13 @@ _mk_launch_start() {
         fi
         mk_info "removing leftover instance ${name} ($(mk_instance_status "${name}"))"
         mk_instance_stop "${name}" || return 1
+    fi
+    local screens=""
+    if [ "${profile}" = agent ] && [ -n "${devs}" ]; then
+        # refuse before anything goes dark
+        mk_device_preflight "${devs}" >/dev/null 2>&1 || { mk_device_preflight "${devs}"; return 1; }
+        screens="$(mk_screens_in "${devs}")"
+        [ -z "${screens}" ] || [ "${MK_DRY_RUN:-0}" = 1 ] || mk_handover_begin "${devs}" || return 1
     fi
     # A pool that already covers the smoke test (the early boot reservation)
     # is used as it is: shrinking it would throw away contiguous memory that
@@ -1454,10 +1833,40 @@ _mk_launch_start() {
             else mk_err "the child has no proven sandbox and could NOT be stopped (see above) - try again: sudo mkultra stop ${name}"; fi
             return 1
         fi
+        if [ -n "${screens}" ]; then
+            if ! mk_child_wait_screen "${name}" "${mark}"; then
+                mk_err "the child is stopped, and the screen and the other devices go back to the host. What the child said: sudo mkultra console --log ${name}"
+                mk_children_locked mk_run_undo "${name}" "${mark}" || mk_err "the child could NOT be stopped - try again: sudo mkultra stop ${name}"
+                return 1
+            fi
+            mk_guard_start "${name}" "${mark}"
+        fi
         if [ -n "${attach}" ] && mk_is_tty; then mk_console_attach "${name}" || true; fi
     fi
     mk_log INFO "launched ${profile} instance ${name} (cpus ${cpus}, ${mem}, devices '${devs}')"
     return 0
+}
+
+# While the child has the screen nobody can type on the host: when the child
+# ends by itself (Ctrl+Alt+Del on its keyboard, shutdown, a crash), this gives
+# the screen and the rest back.
+mk_guard_start() { # NAME MARK
+    mk_have systemd-run || return 0
+    systemctl stop mkultra-guard.service 2>/dev/null
+    systemctl reset-failed mkultra-guard.service 2>/dev/null
+    systemd-run --quiet --collect --unit=mkultra-guard "${MK_ROOT}/bin/mkultra" _guard "$1" "$2" 2>/dev/null \
+        || mk_warn "nothing watches for the end of the child: give the screen back over SSH with: sudo mkultra stop ${1}"
+}
+mk_guard_run() { # NAME MARK
+    while [ "$(mk_run_mark "$1")" = "$2" ] && mk_instance_exists "$1"; do
+        if [ "$(mk_instance_status "$1")" != active ]; then
+            sleep 1         # its last console lines
+            mk_info "$1 has ended - the host takes its devices back"
+            MK_CHILDREN_LOCK_WAIT=60 mk_children_locked mk_run_undo "$1" "$2"
+            return
+        fi
+        sleep 2
+    done
 }
 
 # This run of the child goes, and then what was noted about the active child
@@ -1475,6 +1884,8 @@ _mk_stop_all() {
     [ -n "$(mk_instances)" ] || rm -f "${MK_RUN}/active-instance" "${MK_RUN}/active-instance.res"
     # devices return to their host drivers when the pool is released
     # (mk_pool_release); while the pool is kept, it keeps them
+    # (a screen that was handed over does not wait for that: mk_devices_home)
     if [ "${1:-}" = release ]; then mk_pool_release || rc=1; fi
+    mk_devices_home
     return ${rc}
 }

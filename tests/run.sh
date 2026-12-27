@@ -599,11 +599,11 @@ X
     "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1
     # a pool that already holds a device: a new child still gets today's device checks
     ( . "${ROOT}/lib/common.sh"; . "${ROOT}/lib/detect.sh"; . "${ROOT}/lib/backend.sh"; mk_load_config; ALLOW_DEVICES_WITHOUT_IOMMU=true mk_pool_apply 4-7 8G "0000:09:00.0" ) >/dev/null 2>&1; : > "${FAKE_KERF_LOG}"
-    "${ROOT}/bin/mkultra" launch --cpus 6-7 --memory 2G --devices 0000:09:00.0 > "${W}/ov7.out" 2>&1 && bad "reused pool still runs the device checks" || { ! grep -q ' create ' "${FAKE_KERF_LOG}" && grep -q 'not behind an active IOMMU' "${W}/ov7.out" && ok "reused pool still runs the device checks" || bad "device preflight on reuse" "$(cat "${W}/ov7.out")"; }
+    "${ROOT}/bin/mkultra" launch --cpus 6-7 --memory 2G --devices 0000:09:00.0 > "${W}/ov7.out" 2>&1 && bad "reused pool still runs the device checks" || { ! grep -q ' create ' "${FAKE_KERF_LOG}" && grep -q 'not in this machine' "${W}/ov7.out" && ok "reused pool still runs the device checks" || bad "device preflight on reuse" "$(cat "${W}/ov7.out")"; }
     "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1; : > "${FAKE_KERF_LOG}"
     ( . "${ROOT}/lib/common.sh"; . "${ROOT}/lib/detect.sh"; . "${ROOT}/lib/backend.sh"; mk_load_config; MK_POOL_REUSE="4-7|8G" mk_pool_apply 4-7 8G "" ) >/dev/null 2>&1
     eq "reuse of a pool released meanwhile is not re-created" "$?:$(wc -l < "${FAKE_KERF_LOG}")" "2:0"
-    "${ROOT}/bin/mkultra" launch --cpus 6-7 --memory 2G --devices 0000:09:00.0 --check > "${W}/ck3.out" 2>&1 && bad "--check applies the device policy" || { grep -q 'not behind an active IOMMU' "${W}/ck3.out" && ok "--check applies the device policy" || bad "--check devices" "$(cat "${W}/ck3.out")"; }
+    "${ROOT}/bin/mkultra" launch --cpus 6-7 --memory 2G --devices 0000:09:00.0 --check > "${W}/ck3.out" 2>&1 && bad "--check applies the device policy" || { grep -q 'not in this machine' "${W}/ck3.out" && ok "--check applies the device policy" || bad "--check devices" "$(cat "${W}/ck3.out")"; }
     eq "--check with devices runs no kerf command" "$(wc -l < "${FAKE_KERF_LOG}")" "0"
     mkdir -p "${MK_RUN}"; : > "${MK_RUN}/pool-degraded"
     "${ROOT}/bin/mkultra" launch --cpus 6-7 --memory 2G --check > "${W}/ck4.out" 2>&1 && bad "--check refuses while the pool is degraded" || { grep -q 'did not stop cleanly' "${W}/ck4.out" && ok "--check refuses while the pool is degraded" || bad "--check degraded" "$(cat "${W}/ck4.out")"; }
@@ -674,7 +674,7 @@ X
     grep -q -- 'init --cpus=8,10 --memory=2176MB --devices=none' "${FAKE_KERF_LOG}" && grep -q -- 'create agent --cpus=8,10 --memory=2GB' "${FAKE_KERF_LOG}" && ok "--preset sets CPUs, memory and (no) devices" || bad "--preset" "$(cat "${W}/pr1.out" "${FAKE_KERF_LOG}" | tr "\n" "~")"
     "${ROOT}/bin/mkultra" stop --all --release >/dev/null 2>&1; : > "${FAKE_KERF_LOG}"
     "${ROOT}/bin/mkultra" launch --preset small --memory 3G --check > "${W}/pr2.out" 2>&1; grep -q 'plan            CPUs 4-5  memory 3G  devices none' "${W}/pr2.out" && ok "flags win over the preset" || bad "flags over preset" "$(cat "${W}/pr2.out")"
-    "${ROOT}/bin/mkultra" launch --preset keepdev --check > "${W}/pr3.out" 2>&1; grep -q 'memory 3G  devices 0000:aa:00.0' "${W}/pr3.out" && ok "a preset without devices keeps the saved ones" || bad "preset keeps devices" "$(cat "${W}/pr3.out")"
+    "${ROOT}/bin/mkultra" launch --preset keepdev --check > "${W}/pr3.out" 2>&1; grep -q '0000:aa:00.0 is not in this machine any more' "${W}/pr3.out" && ok "a preset without devices keeps the saved ones" || bad "preset keeps devices" "$(cat "${W}/pr3.out")"
     "${ROOT}/bin/mkultra" launch --preset nosuch > "${W}/pr4.out" 2>&1 && bad "unknown preset refused" || ok "unknown preset refused"
     "${ROOT}/bin/mkultra" launch --preset '../x' > "${W}/pr5.out" 2>&1 && bad "path-like preset name refused" || ok "path-like preset name refused"
     ( . "${ROOT}/lib/common.sh"; MK_CONF="${MK_CONF}" mk_config_set CHILD_DEVICES "" ) >/dev/null 2>&1
@@ -1159,11 +1159,75 @@ if [ "$(id -u)" = 0 ]; then
     printf 'root:x:0:0::/root:/bin/sh\nagent:x:1000:1000::/home/agent:/bin/bash\n' > "${CR}/etc/passwd"; printf 'root:x:0:\nagent:x:1000:\n' > "${CR}/etc/group"; printf 'root:!:1::::::\nagent:!:1::::::\n' > "${CR}/etc/shadow"
     ( usermod() { sed -i "s|^\(agent:.*:\)[^:]*\$|\1$4|" "$2/etc/passwd"; }; MK_ROOT="${ROOT}"; CHILD_AGENT_SUDO=false; mk_child_install_sandbox "${CR}" ram ) > "${W}/sb.out" 2>&1 \
         && ok "sandbox installs into a child root" || bad "sandbox install" "$(cat "${W}/sb.out")"
+    eq "every program a child unit starts is installed" "$(for p in $(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' "${CR}"/etc/systemd/system/mkultra-*.service); do case "${p}" in /usr/local/*) [ -x "${CR}${p}" ] || echo "${p}" ;; esac; done)" ""
     eq "agent's login leads into the sandbox" "$(awk -F: '$1=="agent"{print $7}' "${CR}/etc/passwd")" "/usr/local/lib/mkultra/login"
     eq "sudo allows agent one exact command" "$(grep -v '^#' "${CR}/etc/sudoers.d/20-mkultra-sandbox")" "agent ALL=(root) NOPASSWD: /usr/local/lib/mkultra/sandbox.py enter"
     eq "no hashes in the root the agent sees" "$(find "${CR}/srv/agent" -name 'shadow*' -o -name 'sudoers*')" ""
     ( MK_ROOT="${ROOT}"; CHILD_AGENT_SUDO=true; mk_child_install_sandbox "${CR}" disk ) >/dev/null 2>&1; grep -q '"root": "disk", "sandbox": "off"' "${CR}/etc/mkultra-child.json" && ok "CHILD_AGENT_SUDO=true is recorded as no sandbox" || bad "sandbox off"
 fi
+echo "== giving screen, keyboard and the rest to the child"
+H="${W}/hand"; mkdir -p "${H}/sys/bus/pci/drivers/hostdrv" "${H}/sys/class/drm" "${H}/sys/kernel/iommu_groups"
+hdev() { # PCI CLASS GROUP [driverless]
+    local p="${H}/sys/bus/pci/devices/$1" g="${H}/sys/kernel/iommu_groups/$3"
+    mkdir -p "${p}" "${g}/devices"; echo "$2" > "${p}/class"; echo 0 > "${p}/boot_vga"
+    ln -sfn "${g}" "${p}/iommu_group"; ln -sfn "${p}" "${g}/devices/$1"
+    [ -n "${4:-}" ] || ln -sfn "${H}/sys/bus/pci/drivers/hostdrv" "${p}/driver"
+}
+hdev 0000:00:01.0 0x060400 1;  hdev 0000:01:00.0 0x030000 1; hdev 0000:01:00.1 0x040300 1   # bridge, GPU, its sound
+hdev 0000:02:00.0 0x010802 2;  hdev 0000:03:00.0 0x0c0330 3; hdev 0000:04:00.0 0x020000 4   # host's NVMe, USB, network
+hdev 0000:05:00.0 0x0c0330 5;  hdev 0000:05:00.1 0x020000 5                                  # USB grouped with a second NIC
+hdev 0000:05:00.2 0x0c0330 5                                                                 # and with another USB
+hdev 0000:06:00.0 0x040300 6;  hdev 0000:06:00.1 0x050000 6 driverless
+husable() { ( MK_SYSROOT="${H}"; ALLOW_HOST_LOCKOUT=false; ALLOW_DEVICES_WITHOUT_IOMMU=false
+    DET_GPUS="0000:01:00.0|x|x|boot-display"; DET_NICS="0000:04:00.0|x|x|default-network"; DET_USB_CONTROLLERS="0000:03:00.0|x|x|keyboard"; DET_STORAGE_CONTROLLERS=""
+    mk_host_disks() { echo nvme0n1; }; mk_pci_of_dev() { [ "$1" = nvme0n1 ] && echo 0000:02:00.0; }; mk_pci_carries_disk() { return 1; }
+    mk_devices_usable "$1" 2>"${W}/hand.err" ); }
+eq "everything but the NIC: the host's only disk stays, the rest goes" "$(husable '0000:00:01.0 0000:01:00.0 0000:01:00.1 0000:02:00.0 0000:03:00.0 0000:06:00.0')" "0000:01:00.0 0000:01:00.1 0000:03:00.0 0000:06:00.0"
+grep -q "0000:02:00.0.*host's own disk" "${W}/hand.err" && ok "says why the disk stays" || bad "disk message" "$(cat "${W}/hand.err")"
+eq "a graphics card brings the rest of its group" "$(husable 0000:01:00.0 | tr ' ' '\n' | sort | tr '\n' ' ')" "0000:01:00.0 0000:01:00.1 "
+eq "no network adapter comes along unasked" "$(husable '0000:01:00.0 0000:01:00.1 0000:05:00.0 0000:05:00.2')" "0000:01:00.0 0000:01:00.1"
+eq "with screen and keyboard gone the host keeps its network" "$(husable '0000:01:00.0 0000:01:00.1 0000:03:00.0 0000:04:00.0')" "0000:01:00.0 0000:01:00.1 0000:03:00.0"
+eq "a saved device that is gone is left out" "$(husable '0000:03:00.0 0000:77:00.0')" "0000:03:00.0"
+( MK_LAUNCH_DEVICES=x; husable 0000:77:00.0 ) >/dev/null && bad "a device named for this launch must exist" || ok "a device named for this launch must exist"
+hscreen() { ( MK_SYSROOT="${H}"; mk_screens_in "$1" ); }
+echo 1 > "${H}/sys/bus/pci/devices/0000:01:00.0/boot_vga"
+eq "screen: the firmware's card when no driver can tell" "$(hscreen '0000:01:00.0 0000:03:00.0')" "0000:01:00.0"
+hc="${H}/sys/bus/pci/devices/0000:01:00.0/drm/card0/card0-DP-1"; mkdir -p "${hc}"; ln -s "${hc}" "${H}/sys/class/drm/card0-DP-1"; echo disconnected > "${hc}/status"
+eq "screen: a card without a monitor is none" "$(hscreen 0000:01:00.0)" ""
+echo connected > "${hc}/status"
+eq "screen: a card with a monitor" "$(hscreen 0000:01:00.0)" "0000:01:00.0"
+eq "screen: not when the card stays" "$(hscreen 0000:03:00.0)" ""
+eq "child messages go to its screen too" "$(MK_SYSROOT="${H}"; mk_child_consoles '0000:03:00.0 0000:01:00.0')" "console=tty0 console=mktty0"
+hfit() { ( CHILD_ROOT_MODE="$1" CHILD_BUILD_VERSION="$2" CHILD_BUILT_FOR="$3"; mk_child_image_misfit "$4" ) >/dev/null && echo rebuild || echo fits; }
+eq "image: from an older version"   "$(hfit ram 0 '' 0000:03:00.0)" rebuild
+eq "image: built for other devices" "$(hfit ram 2 0000:03:00.0 '0000:01:00.0 0000:03:00.0')" rebuild
+eq "image: built for these"         "$(hfit ram 2 '0000:01:00.0 0000:03:00.0' 0000:03:00.0)" fits
+eq "image: no devices, nothing to do" "$(hfit ram 0 '' '')" fits
+hcan() { ( MK_SYSROOT="${H}"; CHILD_NVIDIA_BUILT="$1"; modprobe() { echo "${HMOD}"; }; mk_child_can_show 0000:01:00.0 ) >/dev/null 2>&1 && echo yes || echo no; }
+echo 0x10de > "${H}/sys/bus/pci/devices/0000:01:00.0/vendor"
+eq "a screen without any driver is not given away"  "$(HMOD=nvidiafb hcan '')" no
+eq "NVIDIA's driver in the child will do"           "$(HMOD='' hcan 595.1)" yes
+eq "the kernel's driver will do"                    "$(HMOD=nouveau hcan '')" yes
+( MK_SYSTEMD_RUN="${W}/sdrun"; mkdir -p "${MK_SYSTEMD_RUN}"; systemctl() { :; }; mk_handover_key on; grep -q 'mkultra stop --all' "${MK_SYSTEMD_RUN}/mkultra-giveback.service" && [ -f "${MK_SYSTEMD_RUN}/ctrl-alt-del.target" ] && mk_handover_key off && [ -z "$(ls "${MK_SYSTEMD_RUN}")" ] ) \
+    && ok "Ctrl+Alt+Del on the host gives the screen back, and only then" || bad "handover key"
+hmode() { ( unset CHILD_ROOT_MODE CHILD_DISK CHILD_ROOT_DEVICE CHILD_ROOT_UUID CHILD_ROOT_PARTUUID; eval "$1"; mk_config_defaults; echo "${CHILD_ROOT_MODE}" ); }
+eq "no disk recorded: in memory"            "$(hmode :)" ram
+eq "'disk' without a disk: in memory"       "$(hmode CHILD_ROOT_MODE=disk)" ram
+eq "a child on a recorded disk stays there" "$(hmode 'CHILD_ROOT_MODE=disk; CHILD_ROOT_UUID=x')" disk
+eq "an old config with a disk stays there"  "$(hmode CHILD_DISK=/dev/disk/by-id/x)" disk
+hres() { ( CHILD_SCREEN_WAIT=2; mk_instance_status() { echo active; }; mk_run_mark() { echo m; }; R="$1"; mk_child_status() { printf 'PASS\n%s\n' "${R}"; }; mk_child_wait_screen c m ) >/dev/null 2>&1 && echo on || echo off; }
+eq "child screen on"     "$(hres '  screen  on card0-DP-1 (amdgpu)')" on
+eq "child screen off"    "$(hres '  screen  off no driver took graphics card 0000:01:00.0')" off
+eq "child screen silent" "$(hres '')" off
+python3 - "${ROOT}" "${H}" <<'PY' && ok "child: screen.py reads cards and monitors" || bad "child screen.py"
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("screen", sys.argv[1] + "/child/screen.py"); s = importlib.util.module_from_spec(spec); spec.loader.exec_module(s)
+s.SYS = sys.argv[2] + "/sys"; c = "0000:01:00.0"
+assert s.cards() == [c] and s.lit() == []
+open(f"{s.SYS}/bus/pci/devices/{c}/drm/card0/card0-DP-1/enabled", "w").write("enabled\n"); os.makedirs(s.SYS + "/class/graphics/fb0")
+assert s.lit() == ["card0-DP-1 (hostdrv)"], s.lit()
+PY
+
 for f in "${ROOT}"/patches/*.patch; do git apply --numstat "${f}" >/dev/null 2>&1 && ok "well-formed: ${f##*/}" || bad "well-formed: ${f##*/}"; done
 eq "default kernel track" "$( (unset KERNEL_TRACK; mk_config_defaults; echo "${KERNEL_TRACK}") )" "pinned"
 

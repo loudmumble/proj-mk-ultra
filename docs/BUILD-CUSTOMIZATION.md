@@ -21,7 +21,7 @@ This is the hardware setup the project was built and tested against. Every scrip
 | **CPU** | Host keeps CPUs 0-3, child takes all others | Config `CHILD_CPU_MASK` (default `0xFFFFFFF0`); the DTB `cpus` cell is built from the physical APIC IDs resolved from it (with the pool baseline-record fallback once CPUs are parked) |
 | **RAM** | 128GB total (reference: ZONE_MOVABLE 116GB, child pool 81917M, ~36GB slack returns to host) | Boot param `movablecore=116G`; config `CHILD_MEMORY_SIZE` drives the baseline/DTB size cells; find your machine's ceiling with `scripts/probe-pool-ceiling.sh` |
 | **Host Disk** | Dedicated physical disk (e.g., /dev/sda) | `partition-disk.sh` excludes root device from selection |
-| **Child Disk** | Dedicated physical disk (e.g., /dev/sdb), 25GB+ | `partition-disk.sh` creates 3 partitions on secondary disk |
+| **Child Disk** | None by default: the child's OS is in its memory. Optional: a dedicated physical disk (e.g., /dev/sdb), 25GB+ | `partition-disk.sh` creates 3 partitions on secondary disk |
 | **Bootloader** | systemd-boot (Arch Linux default) | `test-checklist.md` provides systemd-boot kernel parameter instructions |
 | **IOMMU** | Intel VT-d or AMD-Vi, enabled in BIOS | `verify-iommu.sh` checks groups, kernel params, DMA protection |
 | **VFIO** | vfio-pci driver loaded | `2_setup.sh` checks `lsmod \| grep vfio` |
@@ -32,7 +32,7 @@ This is the hardware setup the project was built and tested against. Every scrip
 
 ### Child Disk Partition Layout
 
-Created by `partition-disk.sh` on the secondary disk:
+Only when you choose a disk for the child. Created by `partition-disk.sh` on the secondary disk:
 
 ```
 /dev/sdX1  -  Boot       FAT32   512MB    ESP flag set
@@ -48,13 +48,13 @@ The same layout is used for SD card testing via `sd-card-2_setup.sh`.
 
 Each design choice below explains what was chosen, why it was chosen, how it affects the scripts, and what you can safely change.
 
-### 2a. Separate Physical Disks (Not Partitions on Same Disk)
+### 2a. No Shared Disk (In Memory, or a Physical Disk of Its Own)
 
-**What:** Host OS lives on one physical disk. Child kernel lives on a completely separate disk.
+**What:** The child never uses a disk the host uses. By default it uses no disk at all: its whole OS is unpacked into the child's own memory, and a machine with a single disk is enough. A completely separate physical disk is the other choice, for a child that keeps its system between runs.
 
-**Why:** The SUSPICIOUS Framework requires a hardware-enforced boundary between trust domains. Two partitions on the same disk share the same SATA/NVMe controller, the same IOMMU group, and the same DMA path. That means a compromised child kernel could theoretically issue DMA requests against the host partition. Separate disks on separate controllers (or at minimum, separate IOMMU groups) close this hole.
+**Why:** The SUSPICIOUS Framework requires a hardware-enforced boundary between trust domains. Two partitions on the same disk share the same SATA/NVMe controller, the same IOMMU group, and the same DMA path. That means a compromised child kernel could theoretically issue DMA requests against the host partition. A child without any disk has no such path. For a child with one, separate disks on separate controllers (or at minimum, separate IOMMU groups) close this hole; the controller of a disk the host uses is never handed over.
 
-**How it affects scripts:** `partition-disk.sh` explicitly detects the root device and excludes it from the selection list. `2_setup.sh` requires at least 2 disks and fails if only one is found. `install-child-kernel.sh` mounts the child root at `/mnt/child-root`, never touching the host disk.
+**How it affects scripts:** `partition-disk.sh` explicitly detects the root device and excludes it from the selection list. `install-child-kernel.sh --ram` builds the child in memory and touches no disk. `install-child-kernel.sh` mounts the child root at `/mnt/child-root`, never touching the host disk.
 
 **What you can change:** You can use an SD card instead of a second internal disk (`INSTALL_TARGET="sd-card"`). You can also use a partition on the host disk (`INSTALL_TARGET="host-partition"`), but this weakens the hardware boundary and is not recommended for production.
 
@@ -154,7 +154,7 @@ Each design choice below explains what was chosen, why it was chosen, how it aff
 
 **Why:** This is the core hardware boundary. IOMMU groups isolate the child disk's controller from the host disk's controller. Even if the child kernel is fully compromised, it can't issue DMA requests or send commands to the host disk.
 
-**How it affects scripts:** `verify-iommu.sh` checks that IOMMU groups exist and contain devices. The DTS configuration in `auto-destroy.sh` assigns the child kernel its own block device (`device = "${CHILD_ROOT_DEVICE}"`) with `type = "dedicated"`.
+**How it affects scripts:** `verify-iommu.sh` checks that IOMMU groups exist and contain devices. A child in memory has no disk controller at all. If the controller of a host disk is in the device list, the launch leaves it out. The DTS configuration in `auto-destroy.sh` assigns the child kernel its own block device (`device = "${CHILD_ROOT_DEVICE}"`) with `type = "dedicated"`.
 
 **What you can change:** Nothing. If the child can access the host disk, the isolation model is broken. Don't pass through the host disk's controller to the child.
 
@@ -361,8 +361,8 @@ These are hard requirements. Violating any of these will cause scripts to fail o
 
 ### Disk
 
-- **Count:** Minimum 2 physical disks. `2_setup.sh` counts disks matching `sd|vd|nvme` and requires at least 2.
-- **Child disk size:** 25GB+ (512MB boot + 20GB root + data). `sd-card-2_setup.sh` uses the same layout.
+- **Count:** One, the host's. A second one is only needed if you choose a child on a disk.
+- **Child disk size (that choice only):** 25GB+ (512MB boot + 20GB root + data). `sd-card-2_setup.sh` uses the same layout.
 - **Host disk:** Untouched by all scripts. `partition-disk.sh` explicitly excludes the root device.
 
 ### Boot
@@ -420,7 +420,7 @@ These are non-negotiable. Changing any of these breaks the security model.
 - [ ] `FILESYSTEM_ISOLATION="true"` - Read-only root prevents persistent tampering
 - [ ] `NETWORK_ISOLATION="true"` - No network access prevents data exfiltration
 - [ ] `AUTO_DESTROY_ON_DETECTION="true"` - Compromised child must not continue running
-- [ ] Separate physical disks for host and child
+- [ ] No disk shared between host and child (child in memory, or on a physical disk of its own)
 - [ ] IOMMU enabled in BIOS and kernel parameters
 - [ ] `CONFIG_MULTIKERNEL=y` in kernel build
 - [ ] Child kernel has no route to host disk
@@ -486,6 +486,8 @@ cat /proc/cmdline | grep iommu
 **Fix:** Enable VT-d or AMD-Vi in BIOS/UEFI. Add `intel_iommu=on` or `amd_iommu=on` to kernel parameters. Reboot.
 
 ### Second Disk Not Found
+
+Only for a child on a disk. Without a second disk, choose "In memory" in step 7 of the installer.
 
 **Symptoms:** `2_setup.sh` reports "Secondary disks: None found". `partition-disk.sh` exits with "No secondary disk found".
 

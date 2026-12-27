@@ -5,6 +5,8 @@
 
 ## Overview
 
+**No second disk is needed.** By default the child's whole OS is in its own memory. This guide is only for the other choice, a child with a disk of its own.
+
 PROJ-MK-ULTRA supports multiple filesystems for child kernel instances. Each filesystem has different security properties, performance characteristics, and use cases.
 
 ## Host Prerequisites (Before Filesystem Selection)
@@ -13,7 +15,7 @@ PROJ-MK-ULTRA supports multiple filesystems for child kernel instances. Each fil
 - **IOMMU**: Intel VT-d or AMD-Vi enabled in BIOS/UEFI
 - **Kernel Parameters**: `intel_iommu=on` or `amd_iommu=on` in GRUB/bootloader
 - **VFIO Driver**: `modprobe vfio-pci` for device passthrough
-- **Multiple Disks**: Host disk + child disk (SD card or secondary drive)
+- **Only for a child on a disk**: a disk of its own beside the host's (SD card or secondary drive). A child in memory needs none
 
 ### Disk Identification
 ```bash
@@ -23,7 +25,7 @@ lsblk
 # Identify host disk (where / is mounted - DO NOT FORMAT)
 df -h /
 
-# Identify child disk (secondary - WILL BE FORMATTED)
+# Only for a child on a disk: identify it (secondary - WILL BE FORMATTED)
 # Typically /dev/sdb, /dev/sdc, etc.
 ```
 
@@ -37,7 +39,7 @@ CHILD_DATA_DEVICE="/dev/sdb3"    # For user data persistence
 
 ### Safety Notes
 - **Host disk is never formatted** - scripts auto-detect and exclude root device
-- **Child disk is destroyed** - all data will be lost
+- **A child disk, if you choose one, is erased** - all data will be lost
 - **User data persists** - `/dev/sdb3` survives child root rebuilds
 - **IOMMU boundary** - hardware-enforced isolation between host/child
 

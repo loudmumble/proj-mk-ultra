@@ -5,7 +5,7 @@ Runs in the child as the user 'agent' with one privilege (ports below 1024),
 outside the agent's sandbox. It only answers: the host dials.
   1001  results   one tar of the output folder, then the connection ends
   1002  model     carries one request of the agent to the host's relay
-  1003  status    the last result of the sandbox audit
+  1003  status    the last result of the sandbox audit, and of the screen
 The agent sees none of this, only the UNIX socket MODEL_SOCKET.
 """
 
@@ -22,6 +22,7 @@ import mkvsock  # noqa: E402
 
 OUT_DIR = "/run/mkultra/io/out"
 AUDIT_FILE = "/run/mkultra/audit"
+SCREEN_FILE = "/run/mkultra/screen"
 MODEL_SOCKET = "/run/mkultra/model/model.sock"
 MAX_DEPTH = 200         # folders inside each other; one file descriptor each
 
@@ -231,6 +232,11 @@ def status(conn):
             data = src.read(16384)
     except FileNotFoundError:
         data = b"PENDING the sandbox audit has not finished yet\n"
+    try:
+        with open(SCREEN_FILE, "rb") as src:
+            data += src.read(2048)
+    except FileNotFoundError:
+        pass
     mkvsock.send_all(conn, data)
     conn.shutdown(socket.SHUT_WR)
     conn.recv(1)
