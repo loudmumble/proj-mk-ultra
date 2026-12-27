@@ -1,6 +1,6 @@
 # Cross-Distro Guide
 
-> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build (`etc/reference-build.conf`); on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
+> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build; on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
 
 
 ## Overview
@@ -28,7 +28,7 @@ Grandchild: Fedora rootfs + same multikernel kernel
 
 **Installation:**
 ```bash
-sudo ./scripts/create-debian-rootfs.sh /mnt/child-root bookworm
+sudo ./pre-install/install-child-kernel.sh --distro debian
 ```
 
 **Packages installed:**
@@ -47,7 +47,7 @@ sudo ./scripts/create-debian-rootfs.sh /mnt/child-root bookworm
 
 **Installation:**
 ```bash
-sudo ./scripts/create-rpm-rootfs.sh /mnt/child-root 39
+sudo ./pre-install/install-child-kernel.sh --distro fedora
 ```
 
 **Packages installed:**
@@ -90,9 +90,8 @@ These combinations are problematic:
 
 ### Enable Cross-Distro
 
-In `proj-mk-ultra.conf`:
+In `/etc/mkultra/mkultra.conf` (the installer asks for it in step 8):
 ```
-CROSS_DISTRO_ENABLE="true"
 CHILD_DISTRO="debian"
 ```
 

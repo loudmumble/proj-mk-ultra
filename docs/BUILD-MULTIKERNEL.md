@@ -1,6 +1,6 @@
 # Building the Multikernel Kernel
 
-> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build (`etc/reference-build.conf`); on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
+> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build; on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
 
 
 ## Fork constant (REQUIRED for child pools > ~64G)
@@ -95,7 +95,7 @@ signs nothing the kernel will accept.
 
 ## Entry points
 
-`sudo ./install` (interactive, resumable) and `sudo mkultra ...`. `1_pre-install.sh` / `2_setup.sh` forward to the installer.
+`sudo ./install` (interactive, resumable) and `sudo mkultra ...`.
 
 ## Upstream relationship
 

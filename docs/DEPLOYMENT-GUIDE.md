@@ -1,6 +1,6 @@
 # PROJ-MK-ULTRA Deployment Guide
 
-> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build (`etc/reference-build.conf`); on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
+> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build; on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
 
 
 ## Universal Zero-to-Child Walkthrough
@@ -291,7 +291,7 @@ movablecore=116G
              (the ~80GB contig window gets 36GB of dodge room - a window
               near the zone size cannot avoid early-userspace pages; the
               reference 112GB/116GB split failed exactly this way - run
-              scripts/probe-pool-ceiling.sh on a new machine)
+              sudo mkultra pool probe on a new machine)
 ```
 
 `movablecore` takes its share from the **top** of memory, so the child pool
@@ -316,12 +316,12 @@ cat /proc/iomem | grep -i multikernel         # pool chunk registered IORESOURCE
 - Keep any VMs on the host well under the ~45GB share (reference: 8GB VM — verified) so the host's post-baseline share is never exhausted.
 - Changing a VM's allocation in virt-manager requires the VM powered OFF — the Memory field is a cold change, not a live adjustment.
 - Hibernate/suspend with a movablecore split is untested — verify before relying on it.
-- The spawn preflight (`spawn-child-instance.sh`) **aborts** if ZONE_MOVABLE
+- The launch check (`sudo mkultra launch`) **aborts** if ZONE_MOVABLE
   cannot cover the child. The override (`MEMORY_RESERVATION_ACKNOWLEDGED="true"`
   in the config) exists only for platforms that reserve memory by another
   mechanism.
 - The baseline is applied at boot by `mkultra-pool.service` (deterministic,
-  pre-session). `spawn-child-instance.sh` keeps an identical idempotent
+  pre-session). `mkultra launch` keeps an identical idempotent
   fallback: it applies the baseline on spawn only if the pool is not yet
   populated, and skips cleanly when it is.
 
@@ -363,7 +363,7 @@ The wizard walks 8 phases; the interactive prompts:
    cannot read the compressed file — a past bug, now fixed and guarded).
 2. **Configuration** — security level (basic/intermediate/advanced),
    filesystems (btrfs/ext4 leapfrog is the recommended pairing), install
-   target, and **child hardware assignment**: memory (81917M reference - derive your ceiling with `scripts/probe-pool-ceiling.sh`), CPU mask
+   target, and **child hardware assignment**: memory (81917M reference - derive your ceiling with `sudo mkultra pool probe`), CPU mask
    (`0xFFFFFFF0` — host keeps CPUs 0-3), PCI devices (`01:00.0` — the GPU,
    display handoff by default; append `00:14.0` for USB-root deployments). The wizard prints the exact
    `movablecore=` line your selection requires.
@@ -440,7 +440,7 @@ What the spawn does:
    `local_agent.nspawn` carries the full config) — on top of the kernel
    boundary itself, which is the hard isolation the blueprint triad
    supplements.
-3. **Boot separately** with `scripts/boot-instance.sh <name>`: it moves the
+3. **Boot**, also done by `sudo mkultra launch`: it moves the
    `PASSTHROUGH_PCI_DEVICES` into the child (`device-add` overlay targeting
    `/instances/<name>`), releases host drivers at the boot instant (default:
    deferred to the core — `SPAWN_KEEP_BOUND=true`), writes the boot command
@@ -491,10 +491,8 @@ baseline, and child instance states — any violation triggers the response
 layer (auto-destroy → preserve → forensic → relaunch).
 
 ```bash
-sudo cp detection/mkultra-watch.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now suspicious-watch
-journalctl -u suspicious-watch -f          # watch it work
+systemctl status mkultra-watch          # the installer sets it up
+journalctl -u mkultra-watch -f          # watch it work
 ```
 
 Module-signing enforcement chain (honest summary): enforcement is the kernel
@@ -533,7 +531,7 @@ next command on failure. What each check covers:
    host-side stop).
 2. **FSV-2 sysfs API**: instance status=running + config present = the core
    accepted the DT; a FAIL names the dmesg command that identifies the
-   rejected field (fix = the single DT heredoc in spawn-child-instance.sh).
+   rejected field (kerf writes the device tree; `sudo mkultra doctor` checks its version).
 3. **FSV-3 GPU handoff**: driver release verified via sysfs (unbound = child
    owns the device); `SPAWN_KEEP_BOUND=true` documented bypass.
 4. **FSV-4 USB handoff/reclaim**: input-device count delta vs the
@@ -580,7 +578,7 @@ ls /dev/sda 2>&1                    # No such file — host NVMe invisible
 | `Waiting 10 seconds for device /dev/mapper/root` loop at boot | Initramfs lacks modules or cmdline is broken | Boot a prior kernel, fix options line, rebuild initramfs (section 5.2, 6) |
 | `mkinitcpio -g` says "must be writable" / "not a directory" | Target path confusion — `-g` wants the exact initrd file path | `sudo mkinitcpio -g /boot/<machine-id>/7.0.0-mk2-g<hash>/initrd` |
 | `ERROR: '/lib/modules/<ver>' is not a valid kernel module directory` | Running mkinitcpio against a version whose modules are absent | Rebuild against the running kernel or the path that exists (`ls /lib/modules/`) |
-| Child boot: status never becomes running | DT field rejected by multikernel core | `dmesg | grep -i multikernel` names the field; adjust the DT heredoc in spawn-child-instance.sh |
+| Child boot: status never becomes running | DT field rejected by multikernel core | `dmesg | grep -i multikernel` names the field; `sudo mkultra doctor` checks that kerf fits the kernel |
 | `mkinitcpio -g` rejects a `mk-7.0.0-g4...`-style argument | `-g` requires the full initrd file path, not a kernel-name shorthand | `sudo mkinitcpio -g /boot/<machine-id>/7.0.0-mk2-g<hash>/initrd` |
 | virt-manager Memory change will not apply | VM allocation is a cold change | Power the VM OFF fully, set the allocation, then start it — rebooting the guest is not sufficient |
 
@@ -597,7 +595,7 @@ Framework reference: https://github.com/loudmumble/cbpi-sus-pub
 | Dual-Master Agentic Paradox (split brain/cloud trust) | The agent has a private network namespace with a loopback device only, and its model runs in the child or on this host — `mkultra endpoint` accepts no other address, so there is no remote master |
 | Identity-collision attacks (UID == UID across a soft boundary) | Separate kernels: the child's UID space cannot collide with the host's because there is no shared kernel to arbitrate — plus `--private-users=pick` for the agent inside the child, so it is not even that child's UID 1000 |
 | Privilege escalation | `--drop-capability=all`, `--no-new-privileges=yes` and a syscall deny list for the agent; the child kernel is locked down and takes signed modules only; unsigned module loading is monitored on the host |
-| Persistence after compromise | In-memory child: its root is unpacked anew at every start. Child on a disk: its root persists until you rebuild it (`install-child-kernel.sh`), so rebuild it after a compromise. Destroy = `boot-instance.sh --destroy` (graceful `shutdown` control write, overlay-remove fallback); taint dies with the child |
+| Persistence after compromise | In-memory child: its root is unpacked anew at every start. Child on a disk: its root persists until you rebuild it (`install-child-kernel.sh`), so rebuild it after a compromise. Destroy = `sudo mkultra stop --all`; taint dies with the child |
 | Memory-layer boundary inversion | `movablecore=` boot reservation + baseline pool + preflight — after the baseline, the host allocator provably never owns child frames |
 
 Sovereign-runtime alignment (local-only master, transparent prompts,

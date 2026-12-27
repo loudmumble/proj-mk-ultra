@@ -169,8 +169,6 @@ the project folder):
 
 ```
 $ git checkout -b mkultra-v2        # if not done yet
-$ git rm --cached --ignore-unmatch systemd/mk-baseline.service detection/suspicious-watch.service etc/proj-mk-ultra.conf etc/proj-mk-ultra.conf.example
-$ rm -f systemd/mk-baseline.service detection/suspicious-watch.service etc/proj-mk-ultra.conf etc/proj-mk-ultra.conf.example
 $ git add -A && git commit -m "PROJ-MK-ULTRA v2"
 $ git push -u origin mkultra-v2
 ```

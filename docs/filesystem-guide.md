@@ -1,6 +1,6 @@
 # Filesystem Guide
 
-> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build (`etc/reference-build.conf`); on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
+> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build; on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
 
 
 ## Overview
@@ -188,11 +188,10 @@ A payload crafted to exploit ext4 metadata structures will fail on btrfs because
 
 ### Configuration
 
-In `proj-mk-ultra.conf`:
+In `/etc/mkultra/mkultra.conf` (for a child on a disk; pick another one than the host uses):
 ```
-CHILD_LEAPFROG_FS_ENABLE="true"
-CHILD_LEAPFROG_FS="btrfs"
-CHILD_LEAPFROG_ALT="xfs"
+CHILD_ROOT_FS="xfs"
+CHILD_DATA_FS="xfs"
 ```
 
 ## Security Level Presets

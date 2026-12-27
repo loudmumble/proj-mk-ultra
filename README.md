@@ -189,20 +189,17 @@ prevention/              IOMMU check, module signing (+ MOK), filesystem/network
 detection/               resident watcher, boot integrity, device/control-interface/module/installation checks
 response/                auto-destroy (stop -> evidence -> read-only data snapshot), forensics, recovery
 update/                  multikernel rebuild (pinned or latest track), child module sync, distro updates
-scripts/                 uninstall, audit, post-launch validation, btrfs snapshots, v1 wrappers
+scripts/                 uninstall, audit, post-launch validation, btrfs snapshots
 useful-scripts/          stand-alone helpers: safe git clone + repo scan, code pre-screen, file-metadata
-                         cleaner, live monitor, update dispatcher, kernel pin
+                         cleaner, live monitor, kernel pin
 systemd/                 mkultra-launch / -pool / -watch / -audit / -relay units (templated to /opt/mkultra)
 config/                  kernel config fragment       patches/   multikernel fork patches
 etc/mkultra.conf.example every config key, documented
-etc/reference-build.conf the original 128 GB development machine (reference only, never read)
 tests/run.sh             syntax, unit and fixture tests (no hardware needed); runs test_link.py too
-docs/                    background: build, deployment, filesystems, test checklist
+docs/                    background: build, deployment, filesystems, testing
 ```
 
 Installed: `/opt/mkultra` (code), `/etc/mkultra/mkultra.conf` (config), `/var/lib/mkultra` (state, scan, baselines, forensics, backups), `/var/log/mkultra` (logs, child console capture).
-
-The v1 entry points (`1_pre-install.sh`, `2_setup.sh`, `scripts/spawn-child-instance.sh`, `scripts/boot-instance.sh`, ...) still exist as thin wrappers around the commands above.
 
 ---
 

@@ -1,6 +1,6 @@
 # Build Customization Guide
 
-> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build (`etc/reference-build.conf`); on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
+> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build; on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
 
 
 ## Hardware Specs and Safe Deviations for PROJ-MK-ULTRA
@@ -17,18 +17,18 @@ This is the hardware setup the project was built and tested against. Every scrip
 
 | Component | Specification | Where It Appears in Code |
 |-----------|--------------|--------------------------|
-| **Architecture** | x86_64 only | `2_setup.sh` phase 1 rejects anything else |
+| **Architecture** | x86_64 only | the installer rejects anything else |
 | **CPU** | Host keeps CPUs 0-3, child takes all others | Config `CHILD_CPU_MASK` (default `0xFFFFFFF0`); the DTB `cpus` cell is built from the physical APIC IDs resolved from it (with the pool baseline-record fallback once CPUs are parked) |
-| **RAM** | 128GB total (reference: ZONE_MOVABLE 116GB, child pool 81917M, ~36GB slack returns to host) | Boot param `movablecore=116G`; config `CHILD_MEMORY_SIZE` drives the baseline/DTB size cells; find your machine's ceiling with `scripts/probe-pool-ceiling.sh` |
+| **RAM** | 128GB total (reference: ZONE_MOVABLE 116GB, child pool 81917M, ~36GB slack returns to host) | Boot param `movablecore=116G`; config `CHILD_MEMORY_SIZE` drives the baseline/DTB size cells; find your machine's ceiling with `sudo mkultra pool probe` |
 | **Host Disk** | Dedicated physical disk (e.g., /dev/sda) | `partition-disk.sh` excludes root device from selection |
 | **Child Disk** | None by default: the child's OS is in its memory. Optional: a dedicated physical disk (e.g., /dev/sdb), 25GB+ | `partition-disk.sh` creates 3 partitions on secondary disk |
-| **Bootloader** | systemd-boot (Arch Linux default) | `test-checklist.md` provides systemd-boot kernel parameter instructions |
+| **Bootloader** | systemd-boot (Arch Linux default) | `lib/bootloader.sh` writes the entries (systemd-boot and GRUB) |
 | **IOMMU** | Intel VT-d or AMD-Vi, enabled in BIOS | `verify-iommu.sh` checks groups, kernel params, DMA protection |
-| **VFIO** | vfio-pci driver loaded | `2_setup.sh` checks `lsmod \| grep vfio` |
+| **VFIO** | vfio-pci driver loaded | original build only; devices are now held by the kernel's own `mk-pciback` |
 | **Kernel** | Multikernel Linux v7.0-mk2 (Linux 7.0 base) | `README.md` references `git checkout v7.0-mk2` |
-| **Host Filesystem** | btrfs (this build; configurable) | `proj-mk-ultra.conf`: `CORE_HOST_FILESYSTEM="btrfs"` |
-| **Child Filesystem** | ext4 (configurable, supports btrfs/xfs/zfs/f2fs) | `2_setup.sh` phase 2 offers filesystem selection |
-| **Init System** | systemd | `2_setup.sh` errors if `pidof systemd` fails |
+| **Host Filesystem** | btrfs (this build; configurable) | found by the installer's scan |
+| **Child Filesystem** | ext4 (configurable, supports btrfs/xfs/f2fs) | `CHILD_ROOT_FS`, `CHILD_DATA_FS`; the installer asks |
+| **Init System** | systemd | the installer stops without systemd |
 
 ### Child Disk Partition Layout
 
@@ -40,7 +40,7 @@ Only when you choose a disk for the child. Created by `partition-disk.sh` on the
 /dev/sdX3  -  User Data  ext4    100%     Persists across child rebuilds
 ```
 
-The same layout is used for SD card testing via `sd-card-2_setup.sh`.
+An SD card gets the same layout.
 
 ---
 
@@ -56,7 +56,7 @@ Each design choice below explains what was chosen, why it was chosen, how it aff
 
 **How it affects scripts:** `partition-disk.sh` explicitly detects the root device and excludes it from the selection list. `install-child-kernel.sh --ram` builds the child in memory and touches no disk. `install-child-kernel.sh` mounts the child root at `/mnt/child-root`, never touching the host disk.
 
-**What you can change:** You can use an SD card instead of a second internal disk (`INSTALL_TARGET="sd-card"`). You can also use a partition on the host disk (`INSTALL_TARGET="host-partition"`), but this weakens the hardware boundary and is not recommended for production.
+**What you can change:** For a child on a disk, an SD card works instead of a second internal disk: pick it in step 7 of the installer. A partition on the host's disk is not offered.
 
 ### 2b. systemd-boot Over GRUB
 
@@ -64,9 +64,9 @@ Each design choice below explains what was chosen, why it was chosen, how it aff
 
 **Why:** Arch Linux ships systemd-boot as its default for UEFI systems. It's simpler to configure (one file per boot entry in `/boot/loader/entries/`), faster (no GRUB module loading), and easier to script against (plain text files, no `grub-mkconfig` regeneration step).
 
-**How it affects scripts:** `test-checklist.md` gives systemd-boot instructions for adding IOMMU kernel parameters (edit `/boot/loader/entries/YOUR-ENTRY.conf` directly). The `install-child-kernel.sh` script currently writes a GRUB config at `/mnt/child-root/boot/grub/grub.cfg` as a fallback, but the primary path assumes systemd-boot entries on the host.
+**How it affects scripts:** the installer writes its own boot entries, for systemd-boot and for GRUB (`lib/bootloader.sh`); it leaves your existing ones as they are.
 
-**What you can change:** GRUB works. The test checklist includes GRUB instructions for kernel parameters. If you use GRUB, you'll need to run `grub-mkconfig` after any kernel parameter change instead of editing a `.conf` file directly.
+**What you can change:** GRUB works, and the installer picks the one it finds. `sudo mkultra boot-entries preview` shows every entry.
 
 ### 2c. ext4 as Default Filesystem
 
@@ -76,7 +76,7 @@ Each design choice below explains what was chosen, why it was chosen, how it aff
 
 **How it affects scripts:** `partition-disk.sh` calls `mkfs.ext4` by default. `setup-filesystem-isolation.sh` runs `e2fsck` for filesystem checks. `auto-destroy.sh` mounts the user data partition as ext4 when preserving data.
 
-**What you can change:** `2_setup.sh` offers btrfs, xfs, f2fs, and zfs (advanced level) as alternatives. btrfs adds CoW snapshots and checksumming. xfs is better for large files. zfs adds RAID and superior integrity checking. Each requires its own userspace tools (`btrfs-progs`, `xfsprogs`, `zfs-utils`). If you pick btrfs, the optional snapshot automation becomes available.
+**What you can change:** The installer suggests one that differs from the host's; `CHILD_ROOT_FS` and `CHILD_DATA_FS` accept ext4, btrfs, xfs and f2fs. btrfs adds CoW snapshots and checksumming. xfs is better for large files. Each requires its own userspace tools (`btrfs-progs`, `xfsprogs`, `f2fs-tools`). If you pick btrfs, the optional snapshot automation becomes available.
 
 ### 2d. Config-Driven Device Paths
 
@@ -94,9 +94,9 @@ Each design choice below explains what was chosen, why it was chosen, how it aff
 
 **Why:** `/usr/src/` is the standard Linux convention for kernel source trees. Every kernel build tool, every `make modules_install`, and every package manager expects source in this location.
 
-**How it affects scripts:** `multi-kernel-update.sh` hardcodes `MULTIKERNEL_SRC="/opt/multikernel/linux"` and exits if the directory doesn't exist. The build process requires `CONFIG_MULTIKERNEL=y` in the kernel config.
+**How it affects scripts:** `build-multikernel.sh` and `update/update-multikernel.sh` build in this directory. The build process requires `CONFIG_MULTIKERNEL=y` in the kernel config.
 
-**What you can change:** The path itself is fixed in `multi-kernel-update.sh`. If you want a different location, you'd need to edit that script. There's no config key for this path.
+**What you can change:** Set `KERNEL_SRC` in the config to build somewhere else.
 
 ### 2f. Child Kernel Sync via rsync
 
@@ -114,7 +114,7 @@ Each design choice below explains what was chosen, why it was chosen, how it aff
 
 **Why:** Snapshots are a convenience feature, not a security requirement. The SUSPICIOUS Framework's security model doesn't depend on CoW snapshots. The auto-destroy mechanism already handles compromise recovery by rebuilding the child root from scratch. Snapshots just make that recovery faster.
 
-**How it affects scripts:** The option only appears in `2_setup.sh` when the security level is "advanced" and either the host or child filesystem is btrfs. When enabled, `btrfs-snapshot.sh` provides create/list/rollback operations.
+**How it affects scripts:** When enabled, `btrfs-snapshot.sh` provides create/list/rollback operations.
 
 **What you can change:** Enable it if you're using btrfs. Set `BTRFS_SNAPSHOT_KEEP` to control retention (default: 5 snapshots). This has no effect on SUSPICIOUS Framework compliance.
 
@@ -124,9 +124,9 @@ Each design choice below explains what was chosen, why it was chosen, how it aff
 
 **Why:** Some users need specific distro packages or environments in the child kernel. Cross-distro support pulls the rootfs from remote mirrors using `debootstrap` (Debian/Ubuntu) or `dnf --installroot` (Fedora/RHEL). No local ISO needed.
 
-**How it affects scripts:** `2_setup.sh` checks for `debootstrap` and `dnf` during system detection when `CROSS_DISTRO_ENABLE="true"`. `install-child-kernel.sh` has separate `install_debian_base()` and `install_fedora_base()` functions alongside the default `install_arch_base()`.
+**How it affects scripts:** the installer offers the distributions whose tool (`debootstrap`, `pacstrap`, `dnf`) is present; `install-child-kernel.sh --distro` builds the chosen one.
 
-**What you can change:** Set `CROSS_DISTRO_ENABLE="true"` and pick your `CHILD_DISTRO` (debian, ubuntu, fedora, rhel). You need the corresponding tool installed on the host. This is only available at the "advanced" security level.
+**What you can change:** Pick your `CHILD_DISTRO` (auto, arch, debian, fedora). You need the corresponding tool installed on the host.
 
 ### 2i. Security Level Presets (Basic/Intermediate/Advanced)
 
@@ -134,9 +134,9 @@ Each design choice below explains what was chosen, why it was chosen, how it aff
 
 **Why:** Not every user needs every hardening feature. Basic gets you running quickly. Intermediate adds filesystem diversity. Advanced adds cross-distro and snapshot options. This progressive approach lets users match complexity to their threat model.
 
-**How it affects scripts:** `2_setup.sh` phase 2 branches on `SECURITY_LEVEL`. Basic skips leapfrog and cross-distro prompts. Intermediate enables leapfrog. Advanced enables everything. The presets only affect which options are presented, not the underlying security mechanisms (IOMMU, capability dropping, network isolation are always on).
+**How it affects scripts:** hardly: `SECURITY_LEVEL` is kept in the config for reference. The security mechanisms (IOMMU, the sandbox, no network) are always on.
 
-**What you can change:** Pick a higher level for more options. You can always change the level later by editing the config or re-running `2_setup.sh`.
+**What you can change:** Set the options themselves (filesystem, distribution, snapshots) in the installer or in the config; no level has to be raised for them.
 
 ### 2j. Host CAN Mount Child Data Partition
 
@@ -198,18 +198,17 @@ Every path the project uses, and the reason for that location.
 
 | Path | Purpose | Why This Location |
 |------|---------|-------------------|
-| `/opt/multikernel/linux/` | Multikernel kernel source tree | Standard Linux convention for kernel sources. `make modules_install` and package managers expect this. Hardcoded in `multi-kernel-update.sh`. |
+| `/opt/multikernel/linux/` | Multikernel kernel source tree | Standard Linux convention for kernel sources. `make modules_install` and package managers expect this. Config key `KERNEL_SRC`. |
 | `/boot/loader/entries/` | systemd-boot entry files | systemd-boot reads `.conf` files from this directory. One file per boot entry. Plain text, no regeneration step needed. |
 | `/opt/suspicious/` | SUSPICIOUS Framework scripts and data | FHS 3.0 specifies `/opt/` for add-on application software. Keeps framework files separate from system files. |
 | `/opt/suspicious/forensic/` | Forensic evidence tarballs | `auto-destroy.sh` creates timestamped evidence archives here. Separated from scripts to prevent accidental deletion. |
 | `/opt/suspicious/updates/` | Update staging area | `setup-updates.sh` uses this for downloaded packages and update state. |
 | `//etc/mkultra/mkultra.conf` | Centralized configuration | `/etc/` is the standard location for system-wide configuration. All scripts source this single file. |
 | `/sys/fs/multikernel/` | Multikernel sysfs interface | Kernel-managed virtual filesystem. Created by the multikernel module, not by userspace. Instance directories appear under `instances/`. |
-| `/var/log/proj-mk-ultra/` | Setup and update logs | `2_setup.sh` creates timestamped logs here. Standard `/var/log/` convention. |
+| `/var/log/mkultra/` | Setup, update and console logs | Every script logs here. Standard `/var/log/` convention. |
 | `/var/log/suspicious-*.log` | Runtime service logs | Individual services (auto-destroy, sync, updates) each write their own log file. Uses `logger` for syslog integration too. |
-| `/var/lib/mkultra/` | Setup state files | `2_setup.sh` stores detection results here. `/var/lib/` is the FHS location for persistent application state. |
-| `/var/backups/proj-mk-ultra/` | Configuration backups | `2_setup.sh` creates this during initialization. Separate from `/var/lib/` to distinguish backups from state. |
-| `/var/backup/multikernel-kernels/` | Kernel image backups | `multi-kernel-update.sh` archives previous kernel images before updates. |
+| `/var/lib/mkultra/` | Setup state files | The installer stores its scan and progress here. `/var/lib/` is the FHS location for persistent application state. |
+| `/var/lib/mkultra/backups/` | Originals of changed system files | Written before the installer changes a file; the uninstaller puts them back. |
 | `/mnt/child-root/` | Temporary mount point for child root | Used during installation and sync operations. Not a persistent mount. Scripts mount, do work, unmount. |
 | `/mnt/preserved-data/` | Temporary mount for data preservation | `auto-destroy.sh` mounts child user data here during incident response. |
 
@@ -235,7 +234,7 @@ Config keys use `UPPER_SNAKE_CASE` names directly in the file - the config is so
 | Key | Controls | Default | Safe Alternatives | Breaks If | Compliance Impact |
 |-----|----------|---------|-------------------|-----------|-------------------|
 | `CHILD_CPU_MASK` | Hex bitmask of CPUs owned by the child | `"0xFFFFFFF0"` (host keeps CPUs 0-3) | Any hex mask; extra bits beyond the CPU count are harmless | Mask excluding all CPUs = child can't boot | **Required** - CPU partitioning is a hardware boundary |
-| `CHILD_MEMORY_SIZE` | Dedicated RAM the child owns | `"112G"` (generic fallback; reference build 81917M — derive YOUR ceiling with probe-pool-ceiling.sh) | Any size <= the machine's pool ceiling (probe-pool-ceiling.sh) | Larger than reservation = spawn preflight aborts | **Required** - memory carve is the isolation boundary for RAM |
+| `CHILD_MEMORY_SIZE` | Dedicated RAM the child owns | `"112G"` (generic fallback; reference build 81917M — derive YOUR ceiling with `sudo mkultra pool probe`) | Any size <= the machine's pool ceiling (`sudo mkultra pool probe`) | Larger than reservation = spawn preflight aborts | **Required** - memory carve is the isolation boundary for RAM |
 | `PASSTHROUGH_PCI_DEVICES` | PCI slots handed to the child | `"01:00.0"` (GPU — display handoff) | Space-separated list of slots (`lspci -nn`); append `00:14.0` (USB) for USB-root deployments | Passing the controller hosting the host NVMe = host root exposed | None - 01:00.0 (GPU) never hosts the boot NVMe |
 | `MEMORY_RESERVATION_ACKNOWLEDGED` | Override the spawn ZONE_MOVABLE preflight | `"false"` | `"true"` only for platforms reserving memory by another mechanism | Blind override with unreserved memory = silent corruption | Set only with explicit justification |
 | `CHILD_KERNEL_PATH` | Host-side multikernel kernel image | `""` (auto-discover newest `/boot/*mk2*` build) | Full path | Stale path = spawn falls back to discovery | None |
@@ -334,12 +333,6 @@ Note: `partition-disk.sh` reads `CHILD_BOOT_SIZE`, `CHILD_ROOT_SIZE`, and `CHILD
 | `BTRFS_SNAPSHOT_ENABLE` | Auto-snapshot before changes | `"false"` | `"true"` (requires btrfs) | No btrfs = snapshots fail silently | None |
 | `BTRFS_SNAPSHOT_KEEP` | Number of snapshots to retain | `"5"` | Any positive integer | 0 = no retention | None |
 
-### Installation Target
-
-| Key | Controls | Default | Safe Alternatives | Breaks If | Compliance Impact |
-|-----|----------|---------|-------------------|-----------|-------------------|
-| `INSTALL_TARGET` | Where to install child kernel | `"secondary-disk"` | `sd-card`, `host-partition` | `host-partition` weakens isolation | `host-partition` reduces compliance |
-
 ---
 
 ## 5. Hardware Constraints and Requirements
@@ -348,28 +341,28 @@ These are hard requirements. Violating any of these will cause scripts to fail o
 
 ### CPU
 
-- **Architecture:** x86_64 only. `2_setup.sh` checks `uname -m` and exits if not x86_64.
+- **Architecture:** x86_64 only. The installer exits on anything else.
 - **IOMMU:** Must support Intel VT-d or AMD-Vi. Without IOMMU, there's no hardware boundary between host and child.
 - **Cores:** 8+ recommended. `CHILD_CPU_MASK` (default `0xFFFFFFF0`) gives the child every CPU except 0-3; extra mask bits beyond the physical CPU count are ignored via the nproc cap.
 
 ### RAM
 
-- **Minimum:** 8GB total. `2_setup.sh` exits below this.
+- **Minimum:** 8GB total. The installer stops when there is too little.
 - **Recommended:** 128GB (reference build). The reference split is `movablecore=116G`: child pool 81917M inside ZONE_MOVABLE; the ~36GB of slack the pool does not claim returns to the host after the baseline.
 - **Child allocation:** Config-driven via `CHILD_MEMORY_SIZE` — every DT block (spawn, auto-destroy, recovery) computes its `size` cell from it via `scripts/lib-hardware.sh`. There is no hardcoded memory value anywhere.
-- **Reservation:** `movablecore=` in the host cmdline is mandatory; `spawn-child-instance.sh` aborts without it (override: `MEMORY_RESERVATION_ACKNOWLEDGED="true"`). The first spawn applies the baseline that converts the zone into the pool.
+- **Reservation:** `movablecore=` in the host cmdline is mandatory; `mkultra launch` refuses without it (override: `MEMORY_RESERVATION_ACKNOWLEDGED="true"`). The first spawn applies the baseline that converts the zone into the pool.
 
 ### Disk
 
 - **Count:** One, the host's. A second one is only needed if you choose a child on a disk.
-- **Child disk size (that choice only):** 25GB+ (512MB boot + 20GB root + data). `sd-card-2_setup.sh` uses the same layout.
+- **Child disk size (that choice only):** 25GB+ (512MB boot + 20GB root + data). An SD card gets the same layout.
 - **Host disk:** Untouched by all scripts. `partition-disk.sh` explicitly excludes the root device.
 
 ### Boot
 
 - **systemd-boot:** Required for the reference setup. Boot entries live in `/boot/loader/entries/`.
 - **GRUB:** Supported as an alternative. The test checklist includes GRUB kernel parameter instructions.
-- **Secure Boot:** Must be disabled, or modules must be signed with MOK. `test-checklist.md` provides `mokutil --sb-state` check.
+- **Secure Boot:** Must be disabled, or modules must be signed with MOK. Check with `mokutil --sb-state`.
 
 ### BIOS/UEFI
 
@@ -462,8 +455,7 @@ cat /proc/cmdline | grep iommu
 # 6. Verify network isolation in child
 # (from within child) ping 8.8.8.8  # Should fail
 
-# 7. Run the full test checklist
-# See docs/test-checklist.md, Phase 14: Security Verification
+# 7. Work through the tests in docs/TESTING-GUIDE.md
 ```
 
 ---
@@ -489,7 +481,7 @@ cat /proc/cmdline | grep iommu
 
 Only for a child on a disk. Without a second disk, choose "In memory" in step 7 of the installer.
 
-**Symptoms:** `2_setup.sh` reports "Secondary disks: None found". `partition-disk.sh` exits with "No secondary disk found".
+**Symptoms:** The installer lists no disk for the child. `partition-disk.sh` exits with "No secondary disk found".
 
 **Diagnosis:**
 ```bash
@@ -500,19 +492,17 @@ lsblk -d
 ls /dev/sd* /dev/nvme* /dev/vd* 2>/dev/null
 ```
 
-**Fix:** Verify physical connection. Check BIOS/UEFI disk detection. If using USB-attached disk, it may appear as `/dev/sdX` but some scripts filter for non-removable devices. For SD cards, use `sd-card-2_setup.sh` which specifically looks for removable storage.
+**Fix:** Verify physical connection. Check BIOS/UEFI disk detection. If using USB-attached disk, it may appear as `/dev/sdX` but some scripts filter for non-removable devices. SD cards are listed too, marked as removable.
 
 ### SD Card Too Slow
 
-**Symptoms:** `sd-card-2_setup.sh` warns about UHS support. Child kernel boots slowly or times out.
-
-**Diagnosis:** The script checks `/sys/block/DEVICE/device/cid` for UHS class.
+**Symptoms:** Child kernel boots slowly or times out.
 
 **Fix:** Use UHS-I or faster (100MB/s+). Class 10 minimum. SD card testing is meant for evaluation, not production.
 
 ### Insufficient RAM
 
-**Symptoms:** `2_setup.sh` errors with "Available memory: XGB (minimum: 8GB required)".
+**Symptoms:** The installer stops with `too-little-ram`.
 
 **Diagnosis:** `free -g` shows total RAM.
 
@@ -542,7 +532,7 @@ bootctl status
 mokutil --sb-state
 ```
 
-**Fix:** Either disable Secure Boot in BIOS/UEFI, or sign the multikernel modules with a Machine Owner Key (MOK). The test checklist has detailed instructions.
+**Fix:** Either disable Secure Boot in BIOS/UEFI, or sign the multikernel modules with a Machine Owner Key (MOK) - see `prevention/enroll-mok.sh`.
 
 ### Cross-Distro Rootfs Creation Fails
 
@@ -597,7 +587,7 @@ sudo umount /mnt
 ## Related Documentation
 
 - [README.md](../README.md) - Project overview and quick start
-- [docs/test-checklist.md](test-checklist.md) - Complete testing procedures
+- [docs/TESTING-GUIDE.md](TESTING-GUIDE.md) - Complete testing procedures
 - [docs/filesystem-guide.md](filesystem-guide.md) - Filesystem comparison and recommendations
 - [docs/cross-distro-guide.md](cross-distro-guide.md) - Cross-distro child instance setup
 

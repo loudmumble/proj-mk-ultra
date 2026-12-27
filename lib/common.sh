@@ -23,9 +23,8 @@ MK_SYSFS="${MK_SYSFS:-/sys/fs/multikernel}"
 MK_VERSION="2.0.0"
 
 # Config file resolution: explicit override > installed system config.
-# The repo's old etc/proj-mk-ultra.conf described ONE reference machine and
-# is deliberately NOT used as a fallback (it would hand another machine's
-# PCI slots and memory sizes to this one). See etc/reference-build.conf.
+# There is deliberately no fallback to a config shipped with the repo: it
+# would hand another machine's PCI slots and memory sizes to this one.
 # Is the configuration in use the system one? Only that one may publish the
 # shared boot menu: mkultra-launch.service always starts with it, so entries
 # written from a --conf file would boot settings the service never reads.
@@ -197,7 +196,6 @@ mk_config_defaults() {
     : "${AUTO_UPDATE_MAINSTREAM:=false}"
     : "${AUTO_UPDATE_MULTIKERNEL:=false}"
     : "${AUTO_SYNC_CHILD:=false}"
-    : "${NSPAWN_IN_CHILD:=false}"           # v1 profile, superseded by the sandbox every child has (child/)
     : "${CHILD_SANDBOX:=}"                  # on | off, recorded by the child OS build ("" = built before there was one)
     : "${CHILD_AUDIT_WAIT:=120}"            # seconds a launch waits for the child's sandbox audit
     : "${MODEL_ENDPOINT:=}"                 # "" | child | http://127.0.0.1:PORT | unix:/path (mkultra endpoint)

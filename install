@@ -43,7 +43,7 @@ done
 [ "${BASH_VERSINFO[0]}" -ge 4 ] || { echo "bash 4+ required"; exit 1; }
 mk_require_root
 # File modes can be lost when the repo is copied between machines
-chmod +x "${SRC_ROOT}/install" "${SRC_ROOT}/bin/mkultra" "${SRC_ROOT}"/*.sh "${SRC_ROOT}"/*/*.sh "${SRC_ROOT}/tests/fake-kerf" 2>/dev/null || true
+chmod +x "${SRC_ROOT}/install" "${SRC_ROOT}/bin/mkultra" "${SRC_ROOT}"/*/*.sh "${SRC_ROOT}/tests/fake-kerf" 2>/dev/null || true
 
 STATE_FILE="${MK_STATE}/install.state"
 mkdir -p "${MK_STATE}" "${MK_LOG_DIR}" "${MK_ETC}"
