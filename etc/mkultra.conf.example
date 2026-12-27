@@ -70,13 +70,11 @@ KERF_VERSION=""                  # recorded by the installer
 KERF_VERSION_PIN=""              # force a PyPI release, e.g. 0.5.0
 
 # ---- Protection ----------------------------------------------------------------------
-SECURITY_LEVEL="basic"
 WATCHER_ENABLE="true"
 WATCH_INTERVAL="5"
 AUDIT_TIMER_ENABLE="true"
 AUTO_DESTROY_ON_DETECTION="true"
 AUTO_RELAUNCH_AFTER_DESTROY="false"
-PRESERVE_USER_DATA="true"
 PRESERVE_ON_AUTO_DESTROY="false" # true: the automatic response also mounts (read-only) and archives the child's /data
 CHILD_LOCKDOWN="integrity"       # child kernel lockdown: integrity | confidentiality | none
 CHILD_AGENT_SUDO="false"         # true: no sandbox, and 'agent' may sudo inside the child (root there can attack the child kernel)

@@ -1203,6 +1203,20 @@ eq "image: from an older version"   "$(hfit ram 0 '' 0000:03:00.0)" rebuild
 eq "image: built for other devices" "$(hfit ram 2 0000:03:00.0 '0000:01:00.0 0000:03:00.0')" rebuild
 eq "image: built for these"         "$(hfit ram 2 '0000:01:00.0 0000:03:00.0' 0000:03:00.0)" fits
 eq "image: no devices, nothing to do" "$(hfit ram 0 '' '')" fits
+hold="$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}").old"; mkdir -p "$(dirname "${hold}")"; : > "${hold}"
+eq "image: an interrupted build is made again" "$(hfit ram 2 '' '')" rebuild
+eq "image: that is no matter for a child on a disk" "$(hfit disk 2 '' '')" fits
+rm -f "${hold}"
+# the child has ended and the first tries to take the screen back fail
+hguard() { ( MK_RUN="${W}/guard"; MK_SYSFS="${W}/guardfs"; MK_HANDOVER="${MK_RUN}/handover"; MK_GUARD_TRIES=4 MK_GUARD_PAUSE=0
+    mkdir -p "${MK_RUN}" "${MK_SYSFS}/instances/agent"; echo failed > "${MK_SYSFS}/instances/agent/status"; echo m1 > "${MK_RUN}/run-agent"; : > "${MK_HANDOVER}"
+    n=0; home=0
+    mk_instance_stop() { n=$(( n + 1 )); [ "${n}" -ge 2 ] && rm -r "${MK_SYSFS}/instances/agent"; }
+    mk_devices_home() { home=$(( home + 1 )); [ "${home}" -lt "$1" ] || rm -f "${MK_HANDOVER}"; }
+    eval "$(declare -f mk_devices_home | sed "s/\"\$1\"/$1/")"
+    mk_guard_run agent m1 >/dev/null 2>&1; echo "rc $? stops ${n}" ); }
+eq "guard: tries again until the host has its screen" "$(hguard 2)" "rc 0 stops 2"
+eq "guard: says so when it cannot"                    "$(hguard 99)" "rc 1 stops 2"
 hcan() { ( MK_SYSROOT="${H}"; CHILD_NVIDIA_BUILT="$1"; modprobe() { echo "${HMOD}"; }; mk_child_can_show 0000:01:00.0 ) >/dev/null 2>&1 && echo yes || echo no; }
 echo 0x10de > "${H}/sys/bus/pci/devices/0000:01:00.0/vendor"
 eq "a screen without any driver is not given away"  "$(HMOD=nvidiafb hcan '')" no

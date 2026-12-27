@@ -194,55 +194,27 @@ CHILD_ROOT_FS="xfs"
 CHILD_DATA_FS="xfs"
 ```
 
-## Security Level Presets
-
-### Basic
-
-- Same filesystem for all partitions
-- No leapfrog
-- No cross-distro
-- Simplest configuration
-
-### Intermediate
-
-- Leapfrog enabled
-- User selects filesystems
-- No cross-distro
-- Good balance of security and complexity
-
-### Advanced
-
-- Leapfrog enabled
-- User selects filesystems for each generation
-- Cross-distro optional (recommended for maximum isolation)
-- btrfs snapshots optional (if using btrfs)
-- Maximum isolation and security
-
 ## Recommendations
 
 ### For Most Users
 
 - Use **ext4** for host and child
 - Skip leapfrog (adds complexity)
-- Use **basic** security level
 
 ### For Security Researchers
 
 - Use **ext4** for host
 - Use **btrfs** for child (snapshots)
 - Enable leapfrog
-- Use **intermediate** or **advanced** security level
 
 ### For Testing
 
 - Use **ext4** for host
 - Use **f2fs** for SD card testing
 - Enable leapfrog if testing security features
-- Use **basic** or **intermediate** security level
 
 ### For Production
 
 - Use **ext4** or **xfs** for host
 - Use **btrfs** for child (rollback capability)
 - Enable leapfrog
-- Use **advanced** security level

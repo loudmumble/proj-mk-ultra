@@ -128,16 +128,6 @@ Each design choice below explains what was chosen, why it was chosen, how it aff
 
 **What you can change:** Pick your `CHILD_DISTRO` (auto, arch, debian, fedora). You need the corresponding tool installed on the host.
 
-### 2i. Security Level Presets (Basic/Intermediate/Advanced)
-
-**What:** Three preset configurations that control which features are available.
-
-**Why:** Not every user needs every hardening feature. Basic gets you running quickly. Intermediate adds filesystem diversity. Advanced adds cross-distro and snapshot options. This progressive approach lets users match complexity to their threat model.
-
-**How it affects scripts:** hardly: `SECURITY_LEVEL` is kept in the config for reference. The security mechanisms (IOMMU, the sandbox, no network) are always on.
-
-**What you can change:** Set the options themselves (filesystem, distribution, snapshots) in the installer or in the config; no level has to be raised for them.
-
 ### 2j. Host CAN Mount Child Data Partition
 
 **What:** The host kernel can mount `/dev/sdb3` (child user data) at any time.
@@ -267,7 +257,7 @@ Notes:
 | Key | Controls | Default | Safe Alternatives | Breaks If | Compliance Impact |
 |-----|----------|---------|-------------------|-----------|-------------------|
 | `CORE_HOST_FILESYSTEM` | Host and child root/data filesystem type | `"ext4"` | `btrfs`, `xfs`, `f2fs`, `zfs` | Missing mkfs tool for chosen FS | None. All supported FS maintain isolation |
-| `CHILD_LEAPFROG_FS_ENABLE` | Enable filesystem diversity between generations | `"false"` | `"true"` | Requires intermediate+ security level | Enhances compliance when true |
+| `CHILD_LEAPFROG_FS_ENABLE` | Enable filesystem diversity between generations | `"false"` | `"true"` | Same filesystem as the host = no gain | Enhances compliance when true |
 | `CHILD_LEAPFROG_FS` | Child filesystem (when leapfrog enabled) | `"btrfs"` | Any FS different from host | Same as host = diversity defeated | Enhances compliance |
 | `CHILD_LEAPFROG_ALT` | Grandchild filesystem (when leapfrog enabled) | `"xfs"` | Any FS different from child | Same as child = diversity defeated | Enhances compliance |
 
@@ -285,7 +275,6 @@ Note: `partition-disk.sh` reads `CHILD_BOOT_SIZE`, `CHILD_ROOT_SIZE`, and `CHILD
 
 | Key | Controls | Default | Safe Alternatives | Breaks If | Compliance Impact |
 |-----|----------|---------|-------------------|-----------|-------------------|
-| `SECURITY_LEVEL` | Feature preset | `"basic"` | `intermediate`, `advanced` | Invalid value = falls back to basic | None, all levels maintain core compliance |
 | `MODULE_SIGNING_ENFORCE` | Reject unsigned kernel modules | `"true"` | `"false"` (not recommended) | `false` allows unsigned module loading | **Required true for full compliance** |
 | `IOMMU_VERIFY` | Verify IOMMU during prevention phase | `"true"` | `"false"` (not recommended) | `false` skips hardware isolation check | **Required true for full compliance** |
 | `CAPABILITY_DROPPING` | Drop all capabilities in child | `"true"` | `"false"` (not recommended) | `false` gives child elevated privileges | **Required true for full compliance** |
@@ -307,7 +296,6 @@ Note: `partition-disk.sh` reads `CHILD_BOOT_SIZE`, `CHILD_ROOT_SIZE`, and `CHILD
 | Key | Controls | Default | Safe Alternatives | Breaks If | Compliance Impact |
 |-----|----------|---------|-------------------|-----------|-------------------|
 | `AUTO_DESTROY_ON_DETECTION` | Destroy child kernel on anomaly | `"true"` | `"false"` | `false` = compromised child keeps running | **Required true for full compliance** |
-| `PRESERVE_USER_DATA` | Save user data before destroy | `"true"` | `"false"` | `false` = user data lost on destroy | Recommended true |
 | `FORENSIC_LOGGING` | Collect evidence before destroy | `"true"` | `"false"` | `false` = no post-incident analysis | Recommended true |
 | `RECOVERY_PROCEDURES` | Auto-launch clean child after destroy | `"true"` | `"false"` | `false` = manual recovery needed | Recommended true |
 
@@ -425,7 +413,6 @@ These are user preferences that don't affect the security model.
 
 - [ ] Filesystem type (ext4, btrfs, xfs, f2fs, zfs)
 - [ ] Partition sizes (boot, root, data)
-- [ ] Security level preset (basic, intermediate, advanced)
 - [ ] Cross-distro support and distro choice
 - [ ] Btrfs snapshot automation and retention
 - [ ] Auto-update toggles
@@ -556,7 +543,7 @@ ping -c 1 deb.debian.org
 
 **btrfs:** Snapshots fail if `btrfs-progs` isn't installed. Subvolume must be on a btrfs partition.
 
-**zfs:** Requires `zfs-utils` package. ZFS kernel module must be loaded. Only available at advanced security level.
+**zfs:** Requires `zfs-utils` package. ZFS kernel module must be loaded.
 
 **xfs:** No `e2fsck` equivalent. `setup-filesystem-isolation.sh` skips the filesystem check when xfs is used (e2fsck is ext4-only).
 

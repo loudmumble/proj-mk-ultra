@@ -456,8 +456,12 @@ mk_child_wait_screen() { # NAME MARK
 MK_CHILD_BUILD_VERSION=2
 mk_child_image_misfit() { # "pci pci ..." -> the reason, and 0, when the child has to be built again for them
     local d miss=""
-    [ -n "$1" ] || return 1
     case "${CHILD_ROOT_MODE:-ram}" in initramfs) return 1 ;; esac
+    # the build keeps the previous image until the settings of the new one are saved
+    if [ "${CHILD_ROOT_MODE:-ram}" = ram ] && [ -f "$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}").old" ]; then
+        echo "its last build was interrupted before its settings were saved"; return 0
+    fi
+    [ -n "$1" ] || return 1
     if [ "${CHILD_ROOT_MODE:-ram}" = ram ]; then
         # /dev/disk names and the like were resolved by the caller
         for d in $1; do case " ${CHILD_BUILT_FOR:-} " in *" ${d} "*) ;; *) miss+="${d} " ;; esac; done
@@ -1858,15 +1862,22 @@ mk_guard_start() { # NAME MARK
         || mk_warn "nothing watches for the end of the child: give the screen back over SSH with: sudo mkultra stop ${1}"
 }
 mk_guard_run() { # NAME MARK
-    while [ "$(mk_run_mark "$1")" = "$2" ] && mk_instance_exists "$1"; do
-        if [ "$(mk_instance_status "$1")" != active ]; then
-            sleep 1         # its last console lines
-            mk_info "$1 has ended - the host takes its devices back"
-            MK_CHILDREN_LOCK_WAIT=60 mk_children_locked mk_run_undo "$1" "$2"
-            return
-        fi
-        sleep 2
+    local i
+    while [ "$(mk_run_mark "$1")" = "$2" ] && [ "$(mk_instance_status "$1")" = active ]; do sleep 2; done
+    sleep 1         # its last console lines
+    mk_info "$1 has ended - the host takes its devices back"
+    # nobody can type on this host until that has worked: do not give up at once
+    for (( i=1; i<=${MK_GUARD_TRIES:-20}; i++ )); do
+        MK_CHILDREN_LOCK_WAIT=60 mk_children_locked _mk_guard_home "$1" "$2" && return 0
+        sleep "${MK_GUARD_PAUSE:-5}"
     done
+    mk_err "the screen could not be taken back - over SSH: sudo mkultra stop --all --release, or restart this machine"
+    return 1
+}
+_mk_guard_home() { # NAME MARK - 0 when nothing is left to give back
+    if [ "$(mk_run_mark "$1")" = "$2" ] && mk_instance_exists "$1"; then mk_run_undo "$1" "$2" || return 1; fi
+    mk_devices_home
+    [ ! -f "${MK_HANDOVER}" ] || [ -n "$(mk_instances)" ]
 }
 
 # This run of the child goes, and then what was noted about the active child

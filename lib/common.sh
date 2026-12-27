@@ -180,14 +180,12 @@ mk_config_defaults() {
     : "${BOOT_PICK_DEFAULT:=saved}"     # "choose at boot" default: saved | host | preset:NAME
     : "${AUTOLAUNCH_TIMEOUT:=120}"
     : "${AUTOLAUNCH_MAX_FAILURES:=2}"
-    : "${SECURITY_LEVEL:=basic}"
     : "${MODULE_SIGNING_ENFORCE:=false}"
     : "${WATCHER_ENABLE:=true}"
     : "${WATCH_INTERVAL:=5}"
     : "${AUDIT_TIMER_ENABLE:=true}"
     : "${AUTO_DESTROY_ON_DETECTION:=true}"
     : "${AUTO_RELAUNCH_AFTER_DESTROY:=false}"
-    : "${PRESERVE_USER_DATA:=true}"
     : "${PRESERVE_ON_AUTO_DESTROY:=false}"  # mounting a just-compromised child's fs on the host is a risk
     : "${CHILD_LOCKDOWN:=integrity}"        # integrity | confidentiality | none
     : "${CHILD_AGENT_SUDO:=false}"

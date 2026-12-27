@@ -95,10 +95,6 @@ In `/etc/mkultra/mkultra.conf` (the installer asks for it in step 8):
 CHILD_DISTRO="debian"
 ```
 
-### Security Level
-
-Cross-distro support is available at any security level, but is recommended for **advanced** security level where it combines with leapfrog filesystem diversity for maximum isolation.
-
 ## Use Cases
 
 ### Security Testing

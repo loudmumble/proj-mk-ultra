@@ -608,7 +608,7 @@ install_tree() {
     chmod 0755 "${MK_PREFIX}"
     find "${MK_PREFIX}" -path "${MK_PREFIX}/venv" -prune -o -path "${MK_PREFIX}/kerf-src" -prune -o -type d -exec chmod 0755 {} +
     find "${MK_PREFIX}" -path "${MK_PREFIX}/venv" -prune -o -path "${MK_PREFIX}/kerf-src" -prune -o -type f -exec chmod u+rw,go+r,go-w {} +
-    chmod 0755 "${MK_PREFIX}/install" "${MK_PREFIX}/bin/mkultra" "${MK_PREFIX}"/*/*.sh "${MK_PREFIX}"/*.sh "${MK_PREFIX}/tests/fake-kerf" 2>/dev/null || true
+    chmod 0755 "${MK_PREFIX}/install" "${MK_PREFIX}/bin/mkultra" "${MK_PREFIX}"/*/*.sh "${MK_PREFIX}/tests/fake-kerf" 2>/dev/null || true
     install_command
 }
 # The 'mkultra' command: a two-line launcher (not a symlink into the
@@ -724,7 +724,7 @@ step_done() {
     local byhand="Start the child BY HAND first (you are on the 'host only' entry now):\n       sudo mkultra doctor            (checks everything, says what is missing)\n       sudo mkultra launch --console  (boot messages scroll by; Ctrl+] then . leaves, the child keeps running)\n       sudo mkultra stop --all\n   Only when that works: sudo reboot and choose  PROJ-MK-ULTRA - isolated agent  (the child then starts by itself during boot)."
     case "${CHILD_ROOT_MODE}" in
         disk) next="The child has its own disk.\n\n ${byhand}\n\n   Log in at the console as agent / your child password." ;;
-        ram)  next="The child's OS is held in memory (no disk, no devices).\n\n ${byhand}\n\n   Log in at the console as agent / your child password: you are in the agent's sandbox.\n   Bring files:   sudo mkultra launch --files DIR   (in the child: /workspace/io/in)\n   Take results:  sudo mkultra fetch NEWDIR         (from /workspace/io/out, before a stop)\n   Local model:   sudo mkultra endpoint set http://127.0.0.1:11434 --model NAME" ;;
+        ram)  next="The child's OS is held in memory (no disk).\n\n ${byhand}\n\n   Log in at the console as agent / your child password: you are in the agent's sandbox.\n   Bring files:   sudo mkultra launch --files DIR   (in the child: /workspace/io/in)\n   Take results:  sudo mkultra fetch NEWDIR         (from /workspace/io/out, before a stop)\n   Local model:   sudo mkultra endpoint set http://127.0.0.1:11434 --model NAME" ;;
         *)    next="You chose the tiny initramfs-only child (a busybox shell, no OS).\n\n ${byhand}\n\n   Next stage - a full OS without a disk: sudo bash ./install , 'Change settings', step 7: 'In memory'." ;;
     esac
     ui_msg "PROJ-MK-ULTRA ready" "Installation complete - the smoke test passed on this machine.\n\n${next}\n\nEveryday commands:\n  sudo mkultra status | launch | console | stop --all --release\n  sudo mkultra report       (diagnostics bundle)\n  sudo mkultra uninstall    (removes everything it installed)\n\nConfig: ${MK_CONF}\nGuide:  ${MK_PREFIX}/docs/TESTING-GUIDE.md"
