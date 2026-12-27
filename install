@@ -2,6 +2,7 @@
 # install - PROJ-MK-ULTRA interactive installer
 #
 #   sudo bash ./install          guided install; run it again to resume after a reboot
+#   sudo bash ./install --all-screens  ask every question on a screen of its own
 #   sudo bash ./install --plain  plain prompts instead of dialog boxes
 #   sudo bash ./install --reset  forget progress and start over (keeps your config)
 #   sudo bash ./install --dry-run  walk every screen; nothing is built, partitioned,
@@ -15,7 +16,7 @@
 # Every default shown was detected on THIS machine. Nothing destructive
 # happens without its own typed confirmation, and every system file written
 # is recorded so 'mkultra uninstall' can reverse it.
-# Step-by-step walkthrough with screenshots-in-words: docs/TESTING-GUIDE.md
+# Step by step: docs/GUIDE.md
 
 set -uo pipefail
 SRC_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -26,15 +27,16 @@ SRC_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 . "${SRC_ROOT}/lib/backend.sh"
 . "${SRC_ROOT}/lib/bootloader.sh"
 
-ANSWERS=""; UNATTENDED=0; RESET=0
+ANSWERS=""; UNATTENDED=0; RESET=0; ALL_SCREENS=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --plain) MK_UI=plain ;;
+        --all-screens) ALL_SCREENS=1 ;;
         --dry-run) MK_DRY_RUN=1 ;;
         --reset) RESET=1 ;;
         --answers) [ $# -ge 2 ] || { echo "--answers needs a file"; exit 1; }; ANSWERS="$2"; shift ;;
         --yes|-y) UNATTENDED=1; MK_UI=plain; MK_ASSUME_YES=1 ;;
-        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1 (see: sudo bash ./install --help)"; exit 1 ;;
     esac
     shift
@@ -52,8 +54,10 @@ chmod 0755 "${MK_ETC}" "${MK_STATE}"; chmod 0750 "${MK_LOG_DIR}"
 export MK_DRY_RUN MKULTRA_CONF 2>/dev/null || true
 mk_log INFO "installer started (ui=${MK_UI:-auto}, dry-run=${MK_DRY_RUN:-0})"
 [ "${RESET}" = 1 ] && rm -f "${STATE_FILE}"
-done_step() { grep -qx "$1=done" "${STATE_FILE}" 2>/dev/null; }
-mark()      { [ "${MK_DRY_RUN:-0}" = 1 ] || echo "$1=done" >> "${STATE_FILE}"; }
+DRY_DONE=" "       # --dry-run notes nothing on disk, only for this run
+done_step() { [[ "${DRY_DONE}" == *" $1 "* ]] || grep -qx "$1=done" "${STATE_FILE}" 2>/dev/null; }
+mark()      { [ "${MK_DRY_RUN:-0}" = 1 ] && DRY_DONE+="$1 " || echo "$1=done" >> "${STATE_FILE}"; }
+unmark()    { local u; for u in $*; do DRY_DONE="${DRY_DONE// $u / }"; done; [ "${MK_DRY_RUN:-0}" = 1 ] || [ ! -f "${STATE_FILE}" ] || sed -i "/^\($(sed 's/ /\\|/g' <<< "$*")\)=done\$/d" "${STATE_FILE}"; }   # STEP...
 
 ui_init
 [ "${UNATTENDED}" = 1 ] && MK_UI=plain
@@ -79,12 +83,7 @@ step_welcome() {
     mk_detect_all; mk_detect_load
     local rep; rep=$(mktemp); mk_detect_report > "${rep}"
     cp "${rep}" "${MK_STATE}/detect-report.txt"
-    if [ "${UNATTENDED}" = 0 ] && ! done_step welcome; then
-        ui_msg "PROJ-MK-ULTRA installer" "PROJ-MK-ULTRA runs an isolated agent in its OWN Linux kernel, beside your normal Linux, on CPUs and memory taken away from the host (and optionally whole devices such as a GPU).\n\nThe whole process, start to finish:\n\n  A. This session (30 min to a few hours - mostly the kernel build)\n     scan -> packages -> build kernel -> kerf -> CPU/memory split\n     -> devices -> child disk -> child OS -> protection -> boot entries\n\n  B. Reboot and pick  'PROJ-MK-ULTRA - host only'  in the boot menu\n\n  C. Run  sudo bash ./install  again: it resumes and runs a SMOKE TEST\n     (a tiny child kernel, no devices - proves the boot path works)\n\n  D. Reboot and pick  'PROJ-MK-ULTRA - isolated agent'\n     -> the child starts by itself.\n\nYour existing boot entries are never modified - you can always boot your normal system. You can quit at any screen (Esc / Cancel); progress is kept.\n\nNext: what the scan found on this machine."
-        ui_text "$(T 1 'What was detected')" "${rep}"
-    elif [ "${UNATTENDED}" = 1 ]; then
-        cat "${rep}"
-    fi
+    [ "${UNATTENDED}" = 0 ] || cat "${rep}"
     rm -f "${rep}"
     local b fatal=""
     for b in ${REC_BLOCKERS}; do
@@ -98,18 +97,120 @@ step_welcome() {
     if grep -qw bootloader-unknown <<< "${REC_BLOCKERS}"; then
         ui_yesno "$(T 1 'Bootloader')" "No systemd-boot or GRUB installation was recognised.\n\nYou can continue, but you will have to add the boot entries by hand (the installer shows the exact lines at the end).\n\nContinue?" n || exit 1
     fi
+    if [ "${DET_SECUREBOOT}" = enabled ]; then
+        ui_msg "$(T 1 'Secure Boot is ON')" "Secure Boot is enabled. A kernel you build yourself will NOT boot until its image is signed with a key your firmware trusts, and starting the child kernel requires a signed image too.\n\nThis installer does NOT sign the kernel image. For testing: turn Secure Boot off in your firmware setup now, then continue.\n\nKeeping it on means signing /boot/vmlinuz-<version>-mkultra yourself after the build (sbctl, or sbsign with an enrolled MOK key) before you reboot; that path has not been tested with this project.\n\nThe installer will continue either way."
+    fi
+    [ "${UNATTENDED}" = 0 ] || welcome_long
+    mark welcome
+}
+# what the long way through the screens says first
+welcome_long() {
+    if [ "${UNATTENDED}" = 0 ]; then
+        ui_msg "PROJ-MK-ULTRA installer" "PROJ-MK-ULTRA runs an isolated agent in its OWN Linux kernel, beside your normal Linux, on CPUs and memory taken away from the host (and optionally whole devices such as a GPU).\n\nThe whole process, start to finish:\n\n  A. This session (30 min to a few hours - mostly the kernel build)\n     scan -> packages -> build kernel -> kerf -> CPU/memory split\n     -> devices -> child disk -> child OS -> protection -> boot entries\n\n  B. Reboot and pick  'PROJ-MK-ULTRA - host only'  in the boot menu\n\n  C. Run  sudo bash ./install  again: it resumes and runs a SMOKE TEST\n     (a tiny child kernel, no devices - proves the boot path works)\n\n  D. Reboot and pick  'PROJ-MK-ULTRA - isolated agent'\n     -> the child starts by itself.\n\nYour existing boot entries are never modified - you can always boot your normal system. You can quit at any screen (Esc / Cancel); progress is kept.\n\nNext: what the scan found on this machine."
+        ui_text "$(T 1 'What was detected')" "${MK_STATE}/detect-report.txt"
+    fi
     if [ "${DET_IOMMU_ACTIVE}" != yes ]; then
         local how="enable 'VT-d' (Intel) in your firmware setup"
         [ "${DET_CPU_VENDOR}" = amd ] && how="enable 'IOMMU' / 'AMD-Vi' (often under Advanced > AMD CBS > NBIO) in your firmware setup"
         ui_msg "$(T 1 'IOMMU (device isolation)')" "The IOMMU is not active right now.\n\nThat is fine for the first test (the smoke test hands over no devices). The new boot entries add '${DET_IOMMU_PARAM}'.\n\nIf 'mkultra status' still shows the IOMMU inactive after rebooting into a PROJ-MK-ULTRA entry, ${how}. Handing devices (GPU, USB, disks) to the child requires it."
     fi
-    if [ "${DET_SECUREBOOT}" = enabled ]; then
-        ui_msg "$(T 1 'Secure Boot is ON')" "Secure Boot is enabled. A kernel you build yourself will NOT boot until its image is signed with a key your firmware trusts, and starting the child kernel requires a signed image too.\n\nThis installer does NOT sign the kernel image. For testing: turn Secure Boot off in your firmware setup now, then continue.\n\nKeeping it on means signing /boot/vmlinuz-<version>-mkultra yourself after the build (sbctl, or sbsign with an enrolled MOK key) before you reboot; that path has not been tested with this project.\n\nThe installer will continue either way."
-    fi
     if [ "${DET_SSHD_ACTIVE}" != yes ]; then
         ui_msg "$(T 1 'Tip: SSH')" "SSH is not running on this machine.\n\nFor the smoke test you do not need it. If you later hand the GPU or the USB controller with your keyboard to the child, SSH from a second computer is the only way to reach the host while the child runs.\n\nTo enable it:\n  Kali/Debian:  sudo systemctl enable --now ssh\n  Arch:         sudo pacman -S openssh && sudo systemctl enable --now sshd"
     fi
-    mark welcome
+}
+
+# ================================================ the one page: the plan ===
+# What will be installed, from the scan or from the settings there are. Every
+# line can be changed; then nothing more is asked but the child's password.
+plan_step() { # STEP-FUNCTION - its own questions; Cancel comes back to the page
+    if [ "${MK_DRY_RUN:-0}" = 1 ]; then "$1"; else ( "$1" ); mk_load_config; mk_detect_load; fi
+}
+plan_kernel_use() { # keep the multikernel kernel there is? One that lacks options only when chosen before
+    [ -n "${DET_MK_KERNEL}" ] && ! done_step kernel-build && { [ -z "${DET_MK_CONFIG_MISSING}" ] || [ "${HOST_KERNEL_VERSION:-}" = "${DET_MK_KERNEL}" ] || done_step kernel-use; }
+}
+plan_distro() { case "${CHILD_DISTRO:-auto}" in auto) case "${DET_DISTRO_FAMILY}" in arch|debian|fedora) echo "${DET_DISTRO_FAMILY}" ;; *) echo debian ;; esac ;; *) echo "${CHILD_DISTRO}" ;; esac; }
+# the image there is can be used: nothing to build
+plan_child_ready() {
+    [ "${CHILD_ROOT_MODE}" = ram ] && [ -f "$(mk_ramroot_path "${HOST_KERNEL_VERSION:-none}")" ] \
+        && [ "${CHILD_BUILD_VERSION}" -ge "${MK_CHILD_BUILD_VERSION}" ] && ! mk_child_image_misfit "${CHILD_DEVICES}" >/dev/null
+}
+plan_defaults() {
+    grep -q '^KERNEL_BASE_CONFIG=' "${MK_CONF}" 2>/dev/null || set_conf KERNEL_BASE_CONFIG running-local
+    [ -n "${CHILD_CPUS}" ] && [ -n "${CHILD_MEMORY}" ] && valid_cpus "${CHILD_CPUS}" && return 0
+    set_conf CHILD_CPUS "${REC_CHILD_CPUS}"; set_conf CHILD_MEMORY "${REC_CHILD_MEMORY}"; set_conf MOVABLECORE "${REC_MOVABLECORE}"
+}
+step_plan() {
+    [ "${UNATTENDED}" = 0 ] || return 0
+    [ "${ALL_SCREENS}" = 0 ] || { plan_all; return; }
+    mk_detect_load
+    plan_defaults
+    local pick text kernel devs where os guard note build
+    while :; do
+        if plan_kernel_use; then kernel="use the one that is installed (${DET_MK_KERNEL})"; build="10-30 minutes"
+        else
+            kernel="build the version this was tested with"; [ "${KERNEL_TRACK}" = pinned ] || kernel="build the newest version"
+            case "${KERNEL_BASE_CONFIG}" in running-local) kernel+=", drivers that are in use now"; build="about 30-90 minutes" ;; *) kernel+=", config '${KERNEL_BASE_CONFIG}'"; build="1-5 hours" ;; esac
+        fi
+        devs="${CHILD_DEVICES:-none (no screen of its own; use it with: sudo mkultra)}"
+        case "${CHILD_ROOT_MODE}" in ram) where="in memory, no disk needed" ;; disk) where="on its own disk ${CHILD_DISK}" ;; *) where="none: a busybox shell for testing" ;; esac
+        os="$(plan_distro)"
+        guard="child locked down, watcher stops it on a violation"
+        { [ "${CHILD_LOCKDOWN}" != none ] && [ "${AUTO_DESTROY_ON_DETECTION}" = true ] && [ "${WATCHER_ENABLE}" = true ]; } || guard="relaxed (lockdown ${CHILD_LOCKDOWN}, automatic stop ${AUTO_DESTROY_ON_DETECTION})"
+        note=""
+        [ "${DET_IOMMU_ACTIVE}" = yes ] || note+="\n- The IOMMU is off now. The new boot entries switch it on; if devices are refused later, enable VT-d / AMD-Vi in the firmware."
+        plan_kernel_use || [ -z "${DET_BUILD_FREE_MIB}" ] || [ "${DET_BUILD_FREE_MIB}" -ge 12000 ] || note+="\n- Only $(( DET_BUILD_FREE_MIB / 1000 )) GB are free for the kernel build, which needs about 12. Choose another folder under 'kernel', or free some space."
+        text="An isolated agent gets a Linux kernel of its own beside this one, with CPUs and memory taken from this machine. These settings fit what the scan found: ${DET_CPU_COUNT} CPUs, about ${DET_MEM_PHYS_GIB} GB of memory.\n\nYour normal boot entries stay as they are. It takes ${build} and needs internet; then one restart.${note}"
+        pick=$(ui_menu "PROJ-MK-ULTRA" "${text}" \
+            install "INSTALL with these settings" \
+            cpu "Child gets:  CPUs ${CHILD_CPUS}, memory ${CHILD_MEMORY}" \
+            devices "Devices:     ${devs}" \
+            place "Child lives: ${where}" \
+            os "Child runs:  ${os}" \
+            kernel "Kernel:      ${kernel}" \
+            guard "Protection:  ${guard}" \
+            scan "Show what the scan found" \
+            all "Answer every question on its own screen instead") || ui_cancelled
+        case "${pick}" in
+            install) break ;;
+            cpu) plan_step step_resources ;;
+            devices) plan_step step_devices ;;
+            place) unmark disk childos; plan_step step_disk ;;
+            os) plan_step childos_ask ;;
+            kernel) plan_step kernel_ask ;;
+            guard) plan_step step_security ;;
+            scan) ui_text "What was detected" "${MK_STATE}/detect-report.txt" ;;
+            all) plan_all; return ;;
+        esac
+    done
+    # a disk that was chosen but not set up cannot be installed on
+    if [ "${CHILD_ROOT_MODE}" = disk ] && [ -z "${CHILD_ROOT_DEVICE:-}" ]; then set_conf CHILD_ROOT_MODE ram; fi
+    case "${CHILD_ROOT_MODE}" in
+        disk) done_step disk || mark childos ;;     # the disk there is stays as it is
+        ram) if ! plan_child_ready; then unmark childos; plan_password || ui_cancelled; fi ;;
+        *) mark childos ;;
+    esac
+    if [ "${CHILD_ROOT_MODE}" = disk ] && ! done_step childos; then plan_password || ui_cancelled; fi
+    mark resources; mark devices; mark disk; mark security; mark plan
+    UI_AUTO=1
+    mk_step "Installing - nothing more is asked until the restart"
+}
+plan_all() {
+    ALL_SCREENS=1; UI_AUTO=0
+    unmark resources devices disk childos security
+    welcome_long
+    mark all-screens; mark plan
+}
+# asked now, so that nobody has to come back for it after the kernel build;
+# kept where only root can read it, and only until the next restart
+PWFILE="${MK_RUN}/install.password"
+plan_password() {
+    local pw
+    ! plan_kernel_use || ! mk_ramroot_password >/dev/null 2>&1 || return 0      # the build keeps that one
+    [ "${PW_ASKED:-0}" = 0 ] || return 0; PW_ASKED=1
+    pw=$(ui_password "Password for the child" "You log in to the child as 'agent' with this password. It is stored only as a hash in the child's system; 'root' is locked there.") || return 1
+    [ "${MK_DRY_RUN:-0}" != 1 ] || return 0
+    mkdir -p "${MK_RUN}"; rm -f "${PWFILE}"
+    ( umask 077; set -C; printf '%s' "${pw}" > "${PWFILE}" )
 }
 
 # =========================================================== 2. packages ===
@@ -147,20 +248,15 @@ step_packages() {
 }
 
 # ============================================================= 3. kernel ===
-step_kernel() {
-    mk_detect_all; mk_detect_load
-    local choice="build"
+kernel_ask() {
+    local choice=build src base menu need free track
     if [ -n "${DET_MK_KERNEL}" ]; then
         choice=$(ui_menu "$(T 3 'Multikernel kernel')" "A multikernel kernel is already installed: ${DET_MK_KERNEL}${DET_MK_CONFIG_MISSING:+\n\nWARNING - its config lacks: ${DET_MK_CONFIG_MISSING}\nRebuilding is recommended.}" \
             use "Use ${DET_MK_KERNEL}" build "Build a fresh one from source") || ui_cancelled
     fi
-    if [ "${choice}" = use ]; then
-        set_conf HOST_KERNEL_VERSION "${DET_MK_KERNEL}"
-        # an existing kernel: its source date is unknown unless we built it
-        [ -f "${MK_STATE}/kernel-source.env" ] || set_conf KERNEL_TRACK latest
-        mark kernel; return
-    fi
-    local src base jobs menu need free track
+    unmark kernel kernel-build kernel-use
+    [ "${choice}" = build ] || { mark kernel-use; return 0; }
+    mark kernel-build
     ui_msg "$(T 3 'Build the multikernel kernel')" "The host must run the multikernel kernel (a Linux fork that can start a second kernel on reserved CPUs). It is built from source.\n\nYour current kernel stays installed and in the boot menu; nothing you boot today changes.\n\nNext screens: where to put the source, which base configuration to use."
     track=$(ui_menu "$(T 3 'Which multikernel version')" "The multikernel kernel and the kerf tool are developed together and must match.\n\n- pinned: commit ${KERNEL_PINNED_COMMIT} with kerf ${KERF_PINNED_RELEASE}, the pair this project is written and tested against. Recommended.\n- latest: whatever upstream has today. Newer fixes, but untested here: upstream has since renamed the child's console, which this project does not follow yet." \
         pinned "Pinned kernel ${KERNEL_PINNED_COMMIT} + kerf ${KERF_PINNED_RELEASE} (recommended)" \
@@ -179,6 +275,17 @@ step_kernel() {
     fi
     menu=false; ui_yesno "$(T 3 'Review configuration?')" "Open 'menuconfig' to review the merged kernel configuration before building?\n\nOnly needed if you know you want to change something. Choose No to build straight away." n && menu=true
     set_conf KERNEL_SRC "${src}"; set_conf KERNEL_BASE_CONFIG "${base}"; set_conf KERNEL_MENUCONFIG "${menu}"
+}
+step_kernel() {
+    mk_detect_all; mk_detect_load
+    _ui_auto || kernel_ask
+    if plan_kernel_use; then
+        set_conf HOST_KERNEL_VERSION "${DET_MK_KERNEL}"
+        # an existing kernel: its source date is unknown unless we built it
+        [ -f "${MK_STATE}/kernel-source.env" ] || set_conf KERNEL_TRACK latest
+        mark kernel; return
+    fi
+    local src="${KERNEL_SRC}" base="${KERNEL_BASE_CONFIG}" track="${KERNEL_TRACK}" menu="${KERNEL_MENUCONFIG}"
     ui_yesno "$(T 3 'Start the build')" "Ready to build. This is the long step:\n\n- running-local: ~15-60 min\n- running: ~1-4 hours\n\nThe build output scrolls on screen; you can leave it running. If it fails, the error is the last lines shown and in ${MK_LOG_DIR}/install.log.\n\nStart now?" y || { mk_warn "kernel build postponed - run the installer again to continue"; exit 0; }
     local flags=(--src "${src}" --base "${base}" --track "${track}"); [ "${menu}" = true ] && flags+=(--menuconfig)
     [ "${MK_DRY_RUN:-0}" = 1 ] && flags+=(--dry-run)
@@ -187,7 +294,8 @@ step_kernel() {
     if [ "${MK_DRY_RUN:-0}" != 1 ]; then
         local kv; kv=$(cat "${MK_STATE}/built-kernel" 2>/dev/null)
         [ -n "${kv}" ] && [ -d "/lib/modules/${kv}" ] || { ui_msg "$(T 3 'Kernel build failed')" "The build finished without recording an installed kernel version.\n\n${FAILHINT}"; exit 1; }
-        set_conf HOST_KERNEL_VERSION "${kv}"
+        set_conf HOST_KERNEL_VERSION "${kv}"; set_conf CHILD_BUILD_VERSION 0
+        unmark kernel-build kernel-use
     fi
     ui_init
     [ "${DET_SECUREBOOT}" = enabled ] && ui_msg "$(T 3 'Secure Boot reminder')" "Secure Boot is on: the new kernel image is NOT signed and will be refused at boot. Turn Secure Boot off in the firmware setup, or sign /boot/vmlinuz-${HOST_KERNEL_VERSION:-<version>} yourself before rebooting."
@@ -494,6 +602,7 @@ ${how}" HEADLESS \
     local layout; layout=$(lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT "/dev/${pick}" 2>&1)
     ui_typed_confirm "$(T 7 "ERASE /dev/${pick}")" "Everything on /dev/${pick} will be destroyed:\n${byid_path}\n\n${layout}\n\nNew layout: 512M boot | ${rsz} root (${fs}) | rest /data (${fs})" "WIPE-${pick}" \
         || { mk_warn "disk step cancelled - nothing was erased"; exit 0; }
+    { mk_have parted && mk_have mkfs.vfat; } || step_packages
     MK_CONFIRM_TOKEN="WIPE-${pick}" ui_run "Step 7 of ${TOTAL}: partitioning /dev/${pick}" bash "${SRC_ROOT}/pre-install/partition-disk.sh" --disk "${byid_path}" $([ "${MK_DRY_RUN:-0}" = 1 ] && echo --dry-run) \
         || { ui_msg "$(T 7 'Partitioning failed')" "See the output above.\n\nCommon causes: the disk is mounted by the desktop (unmount it in your file manager), or it is write-protected.\n\n${FAILHINT}"; exit 1; }
     mk_load_config
@@ -506,14 +615,9 @@ ${how}" HEADLESS \
 
 # ============================================================ 8. childos ===
 CHILDOS_SKIP=0
-step_childos() {
-    [ "${MK_DRY_RUN:-0}" = 1 ] || mk_load_config
-    mk_detect_load
-    # nothing to install on: the disk step chose "keep" or "none"
-    [ "${CHILDOS_SKIP}" = 1 ] && return 0
-    case "${CHILD_ROOT_MODE:-ram}" in disk|ram) ;; *) mark childos; return 0 ;; esac
-    local d avail=() ramarg=()
-    [ "${CHILD_ROOT_MODE}" = ram ] && ramarg=(--ram)
+childos_ask() {
+    local d avail=()
+    mk_have debootstrap || mk_have pacstrap || mk_have dnf || [ "${MK_DRY_RUN:-0}" = 1 ] || step_packages
     if mk_have debootstrap; then
         case "${DET_DISTRO_ID}" in
             kali)   avail+=(debian "Kali Linux rolling (same as this host - recommended)") ;;
@@ -528,11 +632,28 @@ step_childos() {
         [ "${MK_DRY_RUN:-0}" = 1 ] && { mk_info "[dry-run] continuing as if one were installed"; avail=(debian "Debian (debootstrap)"); } || exit 1
     fi
     d=$(ui_menu "$(T 8 'Child operating system')" "A minimal Linux is installed for the child (needs internet; 5-15 minutes). The child runs the same multikernel kernel as the host; its drivers and firmware are copied over.\n\nThe child gets NO network by default (no network card unless you handed one over, all network services masked, firewall dropping everything).\n\nNVIDIA: if an NVIDIA graphics card is among the child's devices and the child is Arch, NVIDIA's open driver is compiled for the multikernel kernel and installed into the child only (adds 5-15 minutes). The host never loads it." "${avail[@]}") || ui_cancelled
-    local pw="" pwf pwarg=()
+    [ "${d}" = "${CHILD_DISTRO}" ] || { set_conf CHILD_DISTRO "${d}"; set_conf CHILD_BUILD_VERSION 0; }
+}
+step_childos() {
+    [ "${MK_DRY_RUN:-0}" = 1 ] || mk_load_config
+    mk_detect_load
+    # nothing to install on: the disk step chose "keep" or "none"
+    [ "${CHILDOS_SKIP}" = 1 ] && return 0
+    case "${CHILD_ROOT_MODE:-ram}" in disk|ram) ;; *) mark childos; return 0 ;; esac
+    local d pw="" pwf pwarg=() ramarg=()
+    [ "${CHILD_ROOT_MODE}" = ram ] && ramarg=(--ram)
+    if _ui_auto; then
+        if plan_child_ready && [ ! -f "${PWFILE}" ]; then mk_ok "the child's image is up to date"; mark childos; return 0; fi
+        d="$(plan_distro)"
+        case "${d}" in arch) mk_have pacstrap ;; debian) mk_have debootstrap ;; fedora) mk_have dnf ;; esac || childos_ask
+        [ -f "${PWFILE}" ] || plan_password || ui_cancelled
+        if [ -f "${PWFILE}" ]; then pw="$(cat "${PWFILE}")"; else pwarg=(--keep-password); fi
+    else childos_ask; fi
+    d="$(plan_distro)"
     if [ "${UNATTENDED}" = 1 ]; then
         mk_warn "unattended: no child password is set - console login stays disabled until: sudo mkultra child-passwd"
         pwarg=(--no-password)
-    else
+    elif ! _ui_auto; then
         pw=$(ui_password "$(T 8 'Child login password')" "Password for the user 'agent' on the child ('root' is locked there).\nYou type it at the child's console (sudo mkultra console). It is stored only as a hash in the child's system.") || ui_cancelled
     fi
     pwf=$(mktemp); chmod 600 "${pwf}"
@@ -540,7 +661,7 @@ step_childos() {
     unset pw
     ui_run "Step 8 of ${TOTAL}: installing the child OS (${d})" bash "${SRC_ROOT}/pre-install/install-child-kernel.sh" --distro "${d}" ${ramarg[@]+"${ramarg[@]}"} "${pwarg[@]}" $([ "${MK_DRY_RUN:-0}" = 1 ] && echo --dry-run) \
         || { rm -f "${pwf}"; ui_msg "$(T 8 'Child OS install failed')" "See the output above.\n\nCommon causes: no internet, mirror problems (Kali: http.kali.org reachable?), missing debootstrap/arch-install-scripts.\n\n${FAILHINT}"; exit 1; }
-    rm -f "${pwf}"
+    rm -f "${pwf}" "${PWFILE}"
     ui_init
     mark childos
 }
@@ -646,6 +767,7 @@ install_units() {
 step_finalize() {
     mk_load_config
     mk_step "Step 10 of ${TOTAL}: installing PROJ-MK-ULTRA files and services"
+    [ -n "${RESULTS_USER}" ] || [ -z "${SUDO_USER:-}" ] || [ "${SUDO_USER}" = root ] || set_conf RESULTS_USER "${SUDO_USER}"
     install_tree
     install_units
     mk_boot_hooks_install
@@ -696,7 +818,13 @@ step_smoke() {
     if [ "${DET_RUNNING_IS_MK}" != yes ]; then
         local key="the menu appears automatically"
         [ "${DET_BOOT_MENU}" = hidden ] && key="hold Space (systemd-boot) or Shift/Esc (GRUB) during start-up to get the menu"
-        ui_msg "$(T 12 'Reboot now')" "Installation part A is complete.\n\nDo this now:\n\n 1. Reboot:  sudo reboot\n 2. In the boot menu (${key}) choose:\n        PROJ-MK-ULTRA - host only\n 3. Log in as usual, open a terminal, and run:\n        cd ${SRC_ROOT} && sudo bash ./install\n    It resumes here and runs the smoke test: a tiny child kernel with\n    ${REC_SMOKE_CPUS:-2} CPUs and ${REC_SMOKE_MEMORY:-2G}, no devices.\n\nIf the machine does not boot the new entry, just reboot and pick your normal entry - nothing else is affected - then run:  sudo mkultra report"
+        if [ "${UNATTENDED}" = 1 ]; then
+            mk_info "now restart, choose 'PROJ-MK-ULTRA - host only' in the boot menu (${key}), and run: sudo mkultra"
+        else
+            mk_ok "installed. One restart is left before the first test"
+            mk_restart_offer || mk_info "later: restart, choose 'PROJ-MK-ULTRA - host only' in the boot menu (${key}), and run: sudo mkultra"
+            mk_info "if the new entry does not boot, restart and pick your normal one - nothing else is affected - and run: sudo mkultra report"
+        fi
         exit 0
     fi
     ui_yesno "$(T 12 'Smoke test')" "You are running the multikernel kernel ($(uname -r)).\n\nThe smoke test now:\n  1. reserves ${REC_SMOKE_CPUS} CPUs and ${REC_SMOKE_MEMORY} (kerf init)\n  2. creates a test instance (kerf create)\n  3. loads the kernel + a tiny busybox initramfs (kerf load)\n  4. starts it (kerf start) and checks it is running\n  5. stops it and gives everything back\n\nNo devices are handed over; the host is not affected. Takes under a minute.\n\nRun it now?" y || { mark smoke; return; }
@@ -720,15 +848,8 @@ step_smoke() {
 
 step_done() {
     mk_load_config
-    local next
-    local byhand="Start the child BY HAND first (you are on the 'host only' entry now):\n       sudo mkultra doctor            (checks everything, says what is missing)\n       sudo mkultra launch --console  (boot messages scroll by; Ctrl+] then . leaves, the child keeps running)\n       sudo mkultra stop --all\n   Only when that works: sudo reboot and choose  PROJ-MK-ULTRA - isolated agent  (the child then starts by itself during boot)."
-    case "${CHILD_ROOT_MODE}" in
-        disk) next="The child has its own disk.\n\n ${byhand}\n\n   Log in at the console as agent / your child password." ;;
-        ram)  next="The child's OS is held in memory (no disk).\n\n ${byhand}\n\n   Log in at the console as agent / your child password: you are in the agent's sandbox.\n   Bring files:   sudo mkultra launch --files DIR   (in the child: /workspace/io/in)\n   Take results:  sudo mkultra fetch NEWDIR         (from /workspace/io/out, before a stop)\n   Local model:   sudo mkultra endpoint set http://127.0.0.1:11434 --model NAME" ;;
-        *)    next="You chose the tiny initramfs-only child (a busybox shell, no OS).\n\n ${byhand}\n\n   Next stage - a full OS without a disk: sudo bash ./install , 'Change settings', step 7: 'In memory'." ;;
-    esac
-    ui_msg "PROJ-MK-ULTRA ready" "Installation complete - the smoke test passed on this machine.\n\n${next}\n\nEveryday commands:\n  sudo mkultra status | launch | console | stop --all --release\n  sudo mkultra report       (diagnostics bundle)\n  sudo mkultra uninstall    (removes everything it installed)\n\nConfig: ${MK_CONF}\nGuide:  ${MK_PREFIX}/docs/TESTING-GUIDE.md"
     mark done
+    ui_msg "PROJ-MK-ULTRA is ready" "The first test has passed on this machine.\n\n  sudo mkultra                      start the child, or see what is going on\n  sudo mkultra launch --files DIR   start it with a copy of DIR for the agent\n  sudo mkultra stop                 end it; the agent's results are saved in ~/mkultra-results\n  sudo mkultra endpoint set http://127.0.0.1:11434 --model NAME\n                                    let the agent use a model on this machine\n  sudo mkultra uninstall            remove everything\n\nGuide: ${MK_PREFIX}/docs/GUIDE.md   Settings: ${MK_CONF}"
 }
 
 # ================================================================== main ===
@@ -751,18 +872,21 @@ fi
 
 if [ -z "${MK_INSTALL_ONLY:-}" ] && done_step done; then
     act=$(ui_menu "PROJ-MK-ULTRA is installed" "What would you like to do?" \
-        status "Show status" reconfigure "Change settings (walk the screens again)" \
+        status "Show status" reconfigure "Change settings" \
         bootentries "Rewrite boot entries" smoke "Run the smoke test again" quit "Exit") || exit 0
     case "${act}" in
         status) "${SRC_ROOT}/bin/mkultra" status; exit 0 ;;
-        reconfigure) sed -i '/^\(resources\|devices\|disk\|childos\|security\|finalize\|bootentries\|done\)=done$/d' "${STATE_FILE}" ;;
+        reconfigure) unmark plan all-screens kernel resources devices disk childos security finalize bootentries done ;;
         bootentries) step_bootentries; exit 0 ;;
         smoke) step_smoke; exit 0 ;;
         *) exit 0 ;;
     esac
 fi
 
-STEPS="${MK_INSTALL_ONLY:-welcome packages kernel kerf resources devices disk childos security finalize bootentries smoke}"
+if [ "${UNATTENDED}" = 0 ] && done_step plan; then
+    if done_step all-screens; then ALL_SCREENS=1; else UI_AUTO=1; fi
+fi
+STEPS="${MK_INSTALL_ONLY:-welcome plan packages kernel kerf resources devices disk childos security finalize bootentries smoke}"
 for s in ${STEPS}; do
     # MK_INSTALL_ONLY names steps to run again even when already done
     if [ "${s}" = welcome ] || [ -n "${MK_INSTALL_ONLY:-}" ] || ! done_step "${s}"; then "step_${s}"; fi

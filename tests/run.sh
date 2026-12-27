@@ -1252,6 +1252,44 @@ PY
 for f in "${ROOT}"/patches/*.patch; do git apply --numstat "${f}" >/dev/null 2>&1 && ok "well-formed: ${f##*/}" || bad "well-formed: ${f##*/}"; done
 eq "default kernel track" "$( (unset KERNEL_TRACK; mk_config_defaults; echo "${KERNEL_TRACK}") )" "pinned"
 
+echo "== installer: one page (dry run on the fixture) =="
+IN="${W}/inst"; mkdir -p "${IN}"; bash "${ROOT}/tests/make-fixture.sh" "${IN}/fx" >/dev/null
+inst() { # NAME ARGS... : answers on stdin, one per line
+    local n="$1"; shift; cat > "${IN}/${n}.in"
+    local fd=7; [[ " $* " == *" --yes "* ]] && fd=""
+    UI_FD="${fd}" MK_SYSROOT="${IN}/fx" MK_STATE="${IN}/${n}/state" MK_ETC="${IN}/${n}/etc" MK_LOG_DIR="${IN}/${n}/log" MK_RUN="${IN}/${n}/run" MKULTRA_CONF="${IN}/${n}/etc/mkultra.conf" \
+        bash "${ROOT}/install" --dry-run --plain "$@" 7< "${IN}/${n}.in" > "${IN}/${n}.out" 2>&1; echo "rc $?" >> "${IN}/${n}.out"
+}
+asked() { grep -c 'choice \[\|Password for\|Continue?\|to continue\|to select' "${IN}/$1.out"; }
+modes="$(stat -c '%a %n' "${ROOT}"/*/*.sh)"
+printf '1\nsecret-pw\nsecret-pw\n' | inst one & printf '2\n3\n1-3\n8G\n\n4\n2\n1\n' | inst change & printf '' | inst auto --yes & printf '9\n' | inst all & printf '6\n1\n1\nsecret-pw\nsecret-pw\n' | inst keepk & wait
+while read -r m f; do chmod "${m}" "${f}"; done <<< "${modes}"
+eq "installer: the page and the password, nothing else is asked" "$(asked one) $(tail -1 "${IN}/one.out")" "2 rc 0"
+grep -q 'would build a minimal' "${IN}/one.out" && grep -q 'building the multikernel kernel' "${IN}/one.out" && grep -q 'One restart is left' "${IN}/one.out" && ok "installer: goes through to the restart" || bad "installer: one page" "$(tail -20 "${IN}/one.out")"
+grep -q 'secret-pw' "${IN}/one.out" && bad "installer: password shown" || ok "installer: the password is not shown"
+grep -q 'CPUs 1-3, memory 8G' "${IN}/change.out" && grep -q 'none: a busybox shell' "${IN}/change.out" && ! grep -q 'would build a minimal' "${IN}/change.out" && ok "installer: changed lines are used" || bad "installer: change" "$(tail -40 "${IN}/change.out")"
+eq "installer: --yes asks nothing" "$(asked auto) $(tail -1 "${IN}/auto.out")" "0 rc 0"
+grep -q 'Step 1 of 12: What was detected' "${IN}/all.out" && ok "installer: every screen on request" || bad "installer: all screens" "$(tail "${IN}/all.out")"
+grep -q 'use the one that is installed (6.18.0-mkultra)' "${IN}/keepk.out" && ! grep -q 'building the multikernel kernel' "${IN}/keepk.out" && ok "installer: keeps an installed kernel when told to" || bad "installer: keep kernel" "$(tail -40 "${IN}/keepk.out")"
+
+echo "== sudo mkultra: the next step =="
+sed -n '/^cmd_next() {/,/^}/p' "${ROOT}/bin/mkultra" > "${W}/next.sh"
+nx() { # INSTALLED(yes|no|restart) ON-MK-KERNEL CHILD ANSWER
+    ( MK_STATE="${W}/nx"; MK_RUN="${W}/nx"; rm -rf "${W}/nx"; mkdir -p "${W}/nx" "${W}/nxr"; MK_ROOT="${W}/nxr"; SELF=launcher; ON="$2"; CH="$3"; AN="$4"
+      [ "$1" = yes ] && echo done=done > "${MK_STATE}/install.state"; [ "${CH}" = active ] && echo agent > "${MK_RUN}/active-instance"
+      echo 'echo installer' > "${MK_ROOT}/install"; [ "$1" = no ] && echo "echo done=done > '${MK_STATE}/install.state'" >> "${MK_ROOT}/install"
+      need_conf() { :; }; mk_load_config() { :; }; mk_detect_all() { :; }; mk_detect_load() { DET_RUNNING_IS_MK="${ON}"; }; mk_mount_sysfs() { :; }
+      mk_restart_offer() { echo restart; }; mk_instance_status() { echo "${CH}"; }; cmd_tui() { echo menu; }; mk_child_devices() { :; }; mk_confirm() { [ "${AN}" = y ]; }
+      launcher() { echo "$*"; }; . "${W}/next.sh"; cmd_next ) | grep -v '^$\|not running' | tr '\n' ' '
+}
+eq "next: not installed, installer first; it ends with a restart" "$(nx restart no '' y)" "installer "
+eq "next: installed and tested, then the child starts"            "$(nx no yes '' y)" "installer launch --console "
+eq "next: on the normal kernel, offer the restart"                "$(nx yes no '' y)" "restart "
+eq "next: a child runs, show the menu"                            "$(nx yes yes active y)" "menu "
+eq "next: ready, start the child"                                 "$(nx yes yes '' y)" "launch --console "
+eq "next: ready but not now, show the menu"                       "$(nx yes yes '' n)" "menu "
+grep -q 'Usage\|mkultra - PROJ-MK-ULTRA' <<< "$(bash "${ROOT}/bin/mkultra" </dev/null 2>&1)" && ok "next: without a terminal, only the help" || bad "next: help"
+
 echo
 echo "${pass} passed, ${fail} failed"
 [ "${fail}" = 0 ]

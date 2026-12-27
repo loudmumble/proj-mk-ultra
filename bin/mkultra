@@ -107,7 +107,9 @@ while [ $# -gt 0 ]; do
 done
 set -- "${ARGS[@]+"${ARGS[@]}"}"
 
-cmd="${1:-help}"; shift || true
+cmd="${1:-}"; shift || true
+# without a command: the next step, for someone who can answer
+[ -n "${cmd}" ] || { cmd=help; [ "$(id -u)" -ne 0 ] || ! mk_is_tty || cmd=next; }
 
 need_conf() {
     [ -f "${MK_CONF}" ] || mk_die "not installed yet (${MK_CONF} missing) - run: sudo ./install"
@@ -137,6 +139,27 @@ cmd_status() {
     [ ! -f "${MK_STATE}/last-results" ] || echo "  last results    $(cat "${MK_STATE}/last-results")"
     ! mk_relay_left_over || echo "  model           WITHDRAWN, but the running child can still use it - run: sudo mkultra endpoint off"
     echo "  watcher         $(systemctl is-active mkultra-watch.service 2>/dev/null || echo n/a)"
+}
+
+# ---------------------------------------------------------------- next ---
+# 'sudo mkultra' alone: whatever comes next on the way to a running agent.
+cmd_next() {
+    local state="${MK_STATE}/install.state" name
+    if ! grep -qx done=done "${state}" 2>/dev/null; then
+        bash "${MK_ROOT}/install" || exit $?
+        grep -qx done=done "${state}" 2>/dev/null || exit 0      # a restart comes first
+    fi
+    need_conf; mk_load_config
+    mk_detect_all >/dev/null 2>&1 || true; mk_detect_load
+    [ "${DET_RUNNING_IS_MK}" = yes ] || { mk_restart_offer; exit 0; }
+    mk_mount_sysfs
+    name="$(cat "${MK_RUN}/active-instance" 2>/dev/null)"
+    if [ -n "${name}" ] && mk_name_ok "${name}" && [ "$(mk_instance_status "${name}")" = active ]; then cmd_tui; return; fi
+    echo; echo "  The child is not running. It would get CPUs ${CHILD_CPUS:-?}, memory ${CHILD_MEMORY:-?}, devices $(mk_child_devices | grep . || echo none)."
+    mk_confirm "Start it now? (no: the menu)" y || { cmd_tui; return; }
+    "${SELF}" launch --console && return 0
+    mk_info "what is missing: sudo mkultra doctor"
+    return 1
 }
 
 # ---------------------------------------------------------- autolaunch ---
@@ -948,6 +971,7 @@ case "${cmd}" in
         if [ "$(id -u)" -ne 0 ]; then MK_STATE="$(mktemp -d)"; MK_POOL_ENV=/dev/null; trap 'rm -rf "${MK_STATE}"' EXIT; fi
         mk_detect_all
         [ "${1:-}" = "--quiet" ] || mk_detect_report ;;
+    next)          mk_require_root; cmd_next; exit ;;
     status)        cmd_status ;;
     tui|menu)      cmd_tui "$@" ;;
     doctor)        cmd_doctor ;;

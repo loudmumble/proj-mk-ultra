@@ -11,8 +11,13 @@
 # file of answers on a descriptor and setting UI_FD to it (one answer per
 # line, read in order).
 
+# UI_AUTO=1: the choices were made before (the installer's one page). Messages
+# are printed without waiting, questions get their default; only what cannot
+# have one is still asked: a password, and the word that confirms an erase.
+
 [ -n "${MK_UI_LOADED:-}" ] && return 0
 MK_UI_LOADED=1
+_ui_auto() { [ "${UI_AUTO:-0}" = 1 ]; }
 
 ui_init() {
     if [ -z "${MK_UI:-}" ]; then
@@ -58,6 +63,7 @@ _ui_box() { # whiptail/dialog wrapper, swaps stdout/stderr
 _plain_header() { echo >&2; echo "${C_BLD}--- $1 ---${C_OFF}" >&2; echo -e "$2" | fold -s -w "${UI_W}" >&2; }
 
 ui_msg() { # title text
+    if _ui_auto; then _plain_header "$1" "$2"; return 0; fi
     if [ "${MK_UI}" = "plain" ]; then
         _plain_header "$1" "$2"
         ui_pause
@@ -68,6 +74,7 @@ ui_msg() { # title text
 }
 
 ui_text() { # title file - scrollable text
+    if _ui_auto; then _plain_header "$1" ""; cat "$2" >&2; return 0; fi
     if [ "${MK_UI}" = "plain" ]; then
         _plain_header "$1" ""; cat "$2" >&2
         ui_pause
@@ -79,6 +86,7 @@ ui_text() { # title file - scrollable text
 
 ui_yesno() { # title text [default y|n]
     local def="${3:-y}"
+    if _ui_auto; then [ "${def}" = y ] || _plain_header "$1" "$2"; [ "${def}" = y ]; return; fi
     if [ "${MK_UI}" = "plain" ]; then
         _plain_header "$1" "$2"
         _ui_tty || { mk_confirm "Continue?" "${def}"; return; }
@@ -93,6 +101,7 @@ ui_yesno() { # title text [default y|n]
 }
 
 ui_input() { # title text default
+    if _ui_auto; then printf '%s' "$3"; return 0; fi
     if [ "${MK_UI}" = "plain" ]; then
         _plain_header "$1" "$2"
         local v
@@ -125,6 +134,7 @@ ui_password() { # title text -> password (asked twice)
 
 ui_menu() { # title text tag item [tag item ...] ; default = first tag
     local title="$1" text="$2"; shift 2
+    if _ui_auto; then printf '%s' "$1"; return 0; fi
     if [ "${MK_UI}" = "plain" ]; then
         _plain_header "${title}" "${text}"
         local -a tags=() ; local i=1 v
@@ -188,7 +198,7 @@ ui_typed_confirm() { # title text WORD
 # Run a long command outside the dialog, showing its output live.
 ui_run() { # title cmd...
     local title="$1"; shift
-    [ "${MK_UI}" != "plain" ] && clear 2>/dev/null
+    [ "${MK_UI}" = "plain" ] || _ui_auto || clear 2>/dev/null
     echo "${C_BLD}=== ${title} ===${C_OFF}"
     mk_log INFO "run: ${title}: $*"
     # 'script' keeps a real terminal (menuconfig, prompts) while logging
