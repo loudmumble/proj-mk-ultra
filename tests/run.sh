@@ -1145,6 +1145,17 @@ eq "config changes at the same time are all kept" "$(rt rt_conf)" "12"
 rt_withdraw() { : > "${MK_RUN}/relay.env"; mk_config_set_many() { ls "${MK_RUN}" | grep -c relay.env; :; }; ( mk_endpoint_withdraw MODEL_ENDPOINT "" ); }
 rt_exists() { mk_instance_create agent 1 1G >/dev/null; echo "$?:$(cat "${MK_RUN}/calls" 2>/dev/null)"; }
 rt_off() { mk_instance_status() { echo active; }; mk_child_status() { printf 'OFF no sandbox\n  note  the work folder is in memory: x\n'; }; CHILD_SANDBOX=off; mk_child_wait_audit agent >/dev/null; echo "$?:$(mk_run_has volatile agent && echo noted)"; }
+rt_vol() { mk_instance_status() { echo active; }; mk_child_status() { printf '%s\n' "${ANSWER}"; }; local n="  note  the work folder is in memory: x"; CHILD_ROOT_MODE=disk
+    for ANSWER in $'PASS 1 of 1\n'"${n}" 'PASS 1 of 1' 'PENDING not yet' ''; do mk_work_volatile agent; echo $?; done
+    ANSWER='PASS 1 of 1'; mk_child_wait_audit agent >/dev/null; ANSWER=''; mk_work_volatile agent; echo $?; CHILD_ROOT_MODE=ram; mk_work_volatile agent; echo $?; }
+eq "a stop knows when it cannot tell where the work is" "$(rt rt_vol | tr '\n' ' ')" "0 1 2 2 1 0 "
+rt_int() { mk_instance_status() { echo active; }; mk_child_status() { :; }; mk_instance_stop() { echo "stopped ${MK_STOP_ONLY}" > "${MK_RUN}/st"; gone=1; }; CHILD_AUDIT_WAIT=20
+    ( trap 'mk_launch_interrupted agent A' TERM; mk_child_wait_audit agent A >/dev/null ) & sleep 1; kill -TERM $!; wait $!; echo $?; cat "${MK_RUN}/st"; }
+eq "an interrupted launch leaves no unproven child" "$(rt rt_int | tr '\n' ' ')" "130 stopped agent|A "
+rt_edit() { MK_CONF="${MK_RUN}/c/x.conf"; mkdir "${MK_RUN}/c"; printf 'A="1"\nMODEL_ENDPOINT="http://127.0.0.1:1"\n' > "${MK_CONF}"; export MK_CONF
+    printf '#!/bin/sh\nsed -i s/1/2/ "$1"\n[ -z "$RACE" ] || sed -i "/^MODEL/d" "$MK_CONF"\n' > "${MK_RUN}/ed"; chmod 755 "${MK_RUN}/ed"; export EDITOR="${MK_RUN}/ed"
+    RACE="" mk_config_edit; echo "$?:$(head -1 "${MK_CONF}"):$(ls "${MK_RUN}/c" | wc -l)"; export RACE=1; mk_config_edit; echo "$?:$(grep -c MODEL "${MK_CONF}")"; }
+eq "an edited config does not bring back a withdrawn model" "$(rt rt_edit | grep : | tr '\n' ' ')" '0:A="2":1 1:0 '
 rt_lock() { local fd; exec {fd}> "${MK_RUN}/children.lock"; flock "${fd}"; MK_CHILDREN_LOCK_WAIT=1 mk_instance_stop agent >/dev/null; echo "$?:$(cat "${MK_RUN}/calls" 2>/dev/null)"; exec {fd}>&-; mk_children_lock; mk_children_locked true; flock -n "${MK_RUN}/children.lock" true || echo held; mk_children_unlock; flock -n "${MK_RUN}/children.lock" true && echo free; }
 eq "a withdrawn model has no relay before its setting goes" "$(rt rt_withdraw)" "0"
 eq "a launch does not take over an instance that is there" "$(rt rt_exists)" "1:"
