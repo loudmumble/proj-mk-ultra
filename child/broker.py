@@ -6,6 +6,7 @@ outside the agent's sandbox. It only answers: the host dials.
   1001  results   one tar of the output folder, then the connection ends
   1002  model     carries one request of the agent to the host's relay
   1003  status    the last result of the sandbox audit, and of the screen
+  1004  ending    says when the child shuts down and waits for its results to be read
 The agent sees none of this, only the UNIX socket MODEL_SOCKET.
 """
 
@@ -24,6 +25,10 @@ OUT_DIR = "/run/mkultra/io/out"
 AUDIT_FILE = "/run/mkultra/audit"
 SCREEN_FILE = "/run/mkultra/screen"
 MODEL_SOCKET = "/run/mkultra/model/model.sock"
+# between this program and 'sandbox.py end', which holds up the shutdown
+ENDING = "/run/mkultra/ending"
+LINK_DIR = "/run/mkultra/link"
+WATCHED, TAKING, TAKEN = (f"{LINK_DIR}/{name}" for name in ("watched", "taking", "taken"))
 MAX_DEPTH = 200         # folders inside each other; one file descriptor each
 
 
@@ -99,6 +104,46 @@ class Windowed:
 
 
 def results(conn):
+    ending = os.path.exists(ENDING)
+    mark(TAKING, True)
+    try:
+        send_results(conn)
+        if ending:
+            mark(TAKEN, True)
+    finally:
+        mark(TAKING, False)
+
+
+def mark(path, there):
+    try:
+        if there:
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o644))
+        else:
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+WATCHERS = []
+
+
+def ending(conn):
+    """The host waits here for the whole life of the child."""
+    WATCHERS.append(conn)
+    mark(WATCHED, True)
+    try:
+        while not os.path.exists(ENDING):
+            if select.select([conn], [], [], 0.5)[0]:
+                return                          # the host has gone
+        mkvsock.send_all(conn, b"E")
+        conn.recv(1)
+    finally:
+        WATCHERS.remove(conn)
+        if not WATCHERS:
+            mark(WATCHED, False)
+
+
+def send_results(conn):
     out = Windowed(conn)
     missed = []
     with tarfile.open(fileobj=out, mode="w|", format=tarfile.PAX_FORMAT) as tar:
@@ -293,7 +338,9 @@ def model(conn):
 
 def main():
     global AGENT_SIDE
-    services = [(mkvsock.PORT_RESULTS, results), (mkvsock.PORT_STATUS, status)]
+    for left in (WATCHED, TAKING, TAKEN):       # by a broker that was started again
+        mark(left, False)
+    services = [(mkvsock.PORT_RESULTS, results), (mkvsock.PORT_STATUS, status), (mkvsock.PORT_ENDING, ending)]
     with open("/proc/cmdline", encoding="utf-8") as src:
         relayed = "mkultra.model=relay" in src.read().split()
     if relayed:

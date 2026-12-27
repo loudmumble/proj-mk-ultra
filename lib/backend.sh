@@ -453,7 +453,8 @@ mk_child_wait_screen() { # NAME MARK
 
 # ---------------------------------------- does the child image fit? ---
 # 2: with screen.py, the drivers of the handed-over devices, NVIDIA's display module
-MK_CHILD_BUILD_VERSION=2
+# 3: waits at its end until the host has saved the results
+MK_CHILD_BUILD_VERSION=3
 mk_child_image_misfit() { # "pci pci ..." -> the reason, and 0, when the child has to be built again for them
     local d miss=""
     case "${CHILD_ROOT_MODE:-ram}" in initramfs) return 1 ;; esac
@@ -1843,27 +1844,76 @@ _mk_launch_start() {
                 mk_children_locked mk_run_undo "${name}" "${mark}" || mk_err "the child could NOT be stopped - try again: sudo mkultra stop ${name}"
                 return 1
             fi
-            mk_guard_start "${name}" "${mark}"
         fi
+        mk_guard_start "${name}" "${mark}"
         if [ -n "${attach}" ] && mk_is_tty; then mk_console_attach "${name}" || true; fi
     fi
     mk_log INFO "launched ${profile} instance ${name} (cpus ${cpus}, ${mem}, devices '${devs}')"
     return 0
 }
 
+# ------------------------------------------------- the agent's results ---
+# The work of an agent whose child is in memory ends with it, so it is copied
+# first: before a stop, and when the child shuts itself down (mk_guard_run).
+mk_results_in_memory() { # NAME
+    [ -n "${CHILD_SANDBOX:-}" ] && [ "$1" != mkultra-smoke ] && [ "$(mk_instance_status "$1")" = active ] || return 1
+    # a child on a disk that had to do without its data partition: noted at its
+    # launch, or the child says so now
+    [ "${CHILD_ROOT_MODE:-}" = ram ] || mk_run_has volatile "$1" || mk_child_volatile_note "$(mk_child_status "$1")"
+}
+# 0 saved or nothing there, 4 saved but not all of it, 1 not saved
+mk_results_save() { # NAME
+    local id out user="${SUDO_USER:-}" uid="" gid="" dir="${RESULTS_DIR:-}" rc=0
+    id="$(mk_instance_id "$1")"; [[ "${id}" =~ ^[0-9]+$ ]] && [[ "${FETCH_MAX_MB}" =~ ^[1-9][0-9]{0,6}$ ]] || return 1
+    [ -n "${user}" ] && [ "${user}" != root ] || user="${RESULTS_USER:-}"
+    if [ -n "${user}" ] && uid="$(id -u "${user}" 2>/dev/null)" && [ "${uid}" != 0 ]; then
+        gid="$(id -g "${user}")"; dir="${dir:-$(getent passwd "${user}" | cut -d: -f6)/mkultra-results}"
+    else uid=""; dir="${dir:-${MK_STATE}/results}"; fi
+    # child-link.py becomes that user before it writes anything
+    out="$(SUDO_UID="${uid}" SUDO_GID="${gid}" mk_py "${MK_ROOT}/lib/child-link.py" save "${id}" "${dir}" "${FETCH_MAX_MB}")" || rc=$?
+    case "${rc}" in
+        5) mk_info "the agent left no results"; return 0 ;;
+        0|4) mk_ok "the agent's results are in $(head -n 1 <<< "${out}") ($(tail -n 1 <<< "${out}")). They were made by the agent: look at them before you run or open anything"
+             echo "$(head -n 1 <<< "${out}")" > "${MK_STATE}/last-results"
+             return "${rc}" ;;
+    esac
+    return 1
+}
+
 # While the child has the screen nobody can type on the host: when the child
 # ends by itself (Ctrl+Alt+Del on its keyboard, shutdown, a crash), this gives
-# the screen and the rest back.
+# the screen and the rest back. And a child in memory that shuts down waits
+# for this to save the agent's results.
 mk_guard_start() { # NAME MARK
     mk_have systemd-run || return 0
+    [ -f "${MK_HANDOVER}" ] || { [ "${RESULTS_SAVE}" = true ] && mk_results_in_memory "$1"; } || return 0
     systemctl stop mkultra-guard.service 2>/dev/null
     systemctl reset-failed mkultra-guard.service 2>/dev/null
-    systemd-run --quiet --collect --unit=mkultra-guard "${MK_ROOT}/bin/mkultra" _guard "$1" "$2" 2>/dev/null \
-        || mk_warn "nothing watches for the end of the child: give the screen back over SSH with: sudo mkultra stop ${1}"
+    systemd-run --quiet --collect --unit=mkultra-guard --setenv=SUDO_USER="${SUDO_USER:-}" "${MK_ROOT}/bin/mkultra" _guard "$1" "$2" 2>/dev/null && return 0
+    [ ! -f "${MK_HANDOVER}" ] || mk_warn "nothing watches for the end of the child: give the screen back over SSH with: sudo mkultra stop ${1}"
 }
 mk_guard_run() { # NAME MARK
-    local i
-    while [ "$(mk_run_mark "$1")" = "$2" ] && [ "$(mk_instance_status "$1")" = active ]; do sleep 2; done
+    local i id save="" watch="" since=0 failed=0
+    [ "${RESULTS_SAVE}" = true ] && mk_results_in_memory "$1" && save=1
+    id="$(mk_instance_id "$1")"
+    while [ "$(mk_run_mark "$1")" = "$2" ] && [ "$(mk_instance_status "$1")" = active ]; do
+        if [ -n "${watch}" ] && ! kill -0 "${watch}" 2>/dev/null; then
+            if wait "${watch}"; then
+                mk_info "$1 is shutting down - saving the agent's results"
+                mk_results_save "$1" || mk_err "not all of the agent's results could be saved"
+                save=""
+            elif [ $(( SECONDS - since )) -gt 60 ]; then failed=0
+            # a child built before this, or one that does not answer
+            else failed=$(( failed + 1 )); [ "${failed}" -lt 10 ] || save=""; fi
+            watch=""
+        fi
+        if [ -n "${save}" ] && [ -z "${watch}" ]; then
+            mk_py "${MK_ROOT}/lib/child-link.py" watch "${id}" 2>/dev/null & watch=$!; since="${SECONDS}"
+        fi
+        sleep "${MK_GUARD_POLL:-2}"
+    done
+    [ -z "${watch}" ] || kill "${watch}" 2>/dev/null
+    [ -f "${MK_HANDOVER}" ] || return 0
     sleep 1         # its last console lines
     mk_info "$1 has ended - the host takes its devices back"
     # nobody can type on this host until that has worked: do not give up at once

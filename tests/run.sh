@@ -1126,14 +1126,21 @@ rt() { ( MK_RUN="${W}/rt"; rm -rf "${MK_RUN}"; mkdir -p "${MK_RUN}"; CHILD_SANDB
     mk_run_note run agent A; "$@" ) 2>/dev/null; }
 rt_replaced() { MK_STOP_ONLY="agent|A"; mk_run_note run agent B; mk_instance_stop agent >/dev/null; echo "$?:$(cat "${MK_RUN}/calls" 2>/dev/null)"; }
 rt_same() { MK_STOP_ONLY="agent|A" mk_instance_stop agent >/dev/null; echo "$?:$(tr '\n' ' ' < "${MK_RUN}/calls")"; }
-rt_notes() { mk_run_note fetched agent A; mk_run_has fetched agent && echo yes; mk_run_note run agent B; mk_run_has fetched agent || echo no; }
+rt_notes() { mk_run_note volatile agent A; mk_run_has volatile agent && echo yes; mk_run_note run agent B; mk_run_has volatile agent || echo no; }
+# the child shuts down: its results are saved once, by whom and where to
+rt_guard() { MK_GUARD_POLL=0.1; ( sleep 20; : > "${MK_RUN}/over" ) >/dev/null 2>&1 & MK_HANDOVER="${MK_RUN}/none"; CHILD_ROOT_MODE=ram; RESULTS_SAVE=true RESULTS_DIR="" RESULTS_USER=nobody SUDO_USER="" FETCH_MAX_MB=5; MK_STATE="${MK_RUN}"; n=0
+    mk_instance_id() { echo 1; }; getent() { echo "nobody:x:1:1::${MK_RUN}/home:/"; }; mk_instance_status() { [ -f "${MK_RUN}/over" ] && echo loaded || echo active; }
+    mk_py() { shift; echo "$1 ${3:-} ${SUDO_UID:-}" >> "${MK_RUN}/py"; case "$1" in watch) [ "$(grep -c watch "${MK_RUN}/py")" -gt 1 ] ;; save) : > "${MK_RUN}/over"; echo "/x/1"; echo "1 file(s)"; return "${code:-0}" ;; esac; }
+    code="$1"; mk_guard_run agent A >/dev/null; echo "$?:$(grep save "${MK_RUN}/py" | sed "s#${MK_RUN}##"):$(cat "${MK_RUN}/last-results" 2>/dev/null)"; }
 rt_proven() { mk_child_wait_audit() { echo asked >> "${MK_RUN}/asked"; return "${answer}"; }; answer=0; mk_child_proven agent; echo "$?"; answer=1; mk_child_proven agent; echo "$?:$(grep -c . "${MK_RUN}/asked")"; }
 rt_swapped() { mk_instance_status() { echo active; }; mk_child_status() { mk_run_note run agent B; echo "PASS 1 of 1"; }; CHILD_AUDIT_WAIT=2; mk_child_wait_audit agent A >/dev/null; echo "$?"; }
 rt_stopped() { mk_instance_status() { echo absent; }; gone="$1"; CHILD_AUDIT_WAIT=2; mk_child_wait_audit agent A >/dev/null; echo "$?"; }
 rt_relay() { : > "${MK_RUN}/relay.env"; systemctl() { [ "$1" = is-active ]; }; mk_relay_stop; echo "$?:$(ls "${MK_RUN}" | grep -c relay.env)"; }
 eq "a stop decided for one run spares its successor" "$(rt rt_replaced)" "1:"
 eq "a stop of the same run" "$(rt rt_same)" "0:kerf unload kerf delete "
-eq "a fetch counts for its own run only" "$(rt rt_notes | tr '\n' ' ')" "yes no "
+eq "a note counts for its own run only" "$(rt rt_notes | tr '\n' ' ')" "yes no "
+eq "a child that shuts down has its results saved, once" "$(rt rt_guard 0)" "0:save /home/mkultra-results $(id -u nobody):/x/1"
+eq "no results, no folder" "$(rt rt_guard 5)" "0:save /home/mkultra-results $(id -u nobody):"
 eq "a running child is asked for its audit every time" "$(rt rt_proven | tr '\n' ' ')" "0 1:2 "
 eq "the proof of a successor is not the proof of this launch" "$(rt rt_swapped)" "3"
 rt_undo() { mk_instance_stop() { return "${stuck}"; }; : > "${MK_RUN}/active-instance"; stuck=1; mk_run_undo agent A; echo "$?:$(ls "${MK_RUN}" | grep -c active-instance)"; stuck=0; mk_run_undo agent A; echo "$?:$(ls "${MK_RUN}" | grep -c active-instance)"; }
@@ -1200,12 +1207,12 @@ eq "screen: not when the card stays" "$(hscreen 0000:03:00.0)" ""
 eq "child messages go to its screen too" "$(MK_SYSROOT="${H}"; mk_child_consoles '0000:03:00.0 0000:01:00.0')" "console=tty0 console=mktty0"
 hfit() { ( CHILD_ROOT_MODE="$1" CHILD_BUILD_VERSION="$2" CHILD_BUILT_FOR="$3"; mk_child_image_misfit "$4" ) >/dev/null && echo rebuild || echo fits; }
 eq "image: from an older version"   "$(hfit ram 0 '' 0000:03:00.0)" rebuild
-eq "image: built for other devices" "$(hfit ram 2 0000:03:00.0 '0000:01:00.0 0000:03:00.0')" rebuild
-eq "image: built for these"         "$(hfit ram 2 '0000:01:00.0 0000:03:00.0' 0000:03:00.0)" fits
+eq "image: built for other devices" "$(hfit ram 3 0000:03:00.0 '0000:01:00.0 0000:03:00.0')" rebuild
+eq "image: built for these"         "$(hfit ram 3 '0000:01:00.0 0000:03:00.0' 0000:03:00.0)" fits
 eq "image: no devices, nothing to do" "$(hfit ram 0 '' '')" fits
 hold="$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}").old"; mkdir -p "$(dirname "${hold}")"; : > "${hold}"
-eq "image: an interrupted build is made again" "$(hfit ram 2 '' '')" rebuild
-eq "image: that is no matter for a child on a disk" "$(hfit disk 2 '' '')" fits
+eq "image: an interrupted build is made again" "$(hfit ram 3 '' '')" rebuild
+eq "image: that is no matter for a child on a disk" "$(hfit disk 3 '' '')" fits
 rm -f "${hold}"
 # the child has ended and the first tries to take the screen back fail
 hguard() { ( MK_RUN="${W}/guard"; MK_SYSFS="${W}/guardfs"; MK_HANDOVER="${MK_RUN}/handover"; MK_GUARD_TRIES=4 MK_GUARD_PAUSE=0

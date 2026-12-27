@@ -15,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -32,6 +33,7 @@ console = load("lib/console-filter.py")
 link = load("lib/child-link.py")
 relay = load("lib/model-relay.py")
 broker = load("child/broker.py")
+sandbox = load("child/sandbox.py")
 mkvsock = sys.modules["mkvsock"]
 
 
@@ -301,6 +303,63 @@ class ResultsOut(unittest.TestCase):
 
         with self.assertRaises(ConnectionResetError):
             mkvsock.Drain(Broken(), 100).read(10, 5)
+
+    def test_the_child_waits_until_the_host_has_the_results(self):
+        run = f"{self.tmp.name}/run"
+        os.makedirs(f"{run}/io/out")
+        os.mkdir(f"{run}/link")
+        with open(f"{run}/io/out/r", "wb") as out:
+            out.write(b"result")
+        for module, names in ((broker, {"OUT_DIR": f"{run}/io/out", "ENDING": f"{run}/ending", "WATCHED": f"{run}/link/watched",
+                                        "TAKING": f"{run}/link/taking", "TAKEN": f"{run}/link/taken"}),
+                              (sandbox, {"IO": f"{run}/io", "ENDING": f"{run}/ending", "LINK_DIR": f"{run}/link",
+                                         "work_in_memory": lambda: True, "sandboxed": lambda: [], "console": lambda text: said.append(text)})):
+            for name, value in names.items():
+                self.addCleanup(setattr, module, name, getattr(module, name))
+                setattr(module, name, value)
+        said = []
+        sandbox.end()                           # no host is waiting: no delay, no word
+        self.assertEqual(said, [])
+        self.addCleanup(setattr, mkvsock, "dial", mkvsock.dial)
+
+        def dial(_, port):
+            here, there = socket.socketpair()
+            handler = {mkvsock.PORT_ENDING: broker.ending, mkvsock.PORT_RESULTS: broker.results}[port]
+            threading.Thread(target=broker.guarded, args=(handler, there), daemon=True).start()
+            return here
+
+        mkvsock.dial = dial
+        self.addCleanup(setattr, link, "drop_root", link.drop_root)
+        self.addCleanup(setattr, link.resource, "setrlimit", link.resource.setrlimit)
+        link.drop_root = lambda: None
+        link.resource.setrlimit = lambda *_: None
+        kept = f"{self.tmp.name}/home/kept"
+
+        def host():
+            link.watch(1)
+            link.save(1, kept, 5)
+
+        waiting = threading.Thread(target=host, daemon=True)
+        waiting.start()
+        while not os.path.exists(f"{run}/link/watched"):
+            time.sleep(0.05)
+        sandbox.end()
+        waiting.join(20)
+        self.assertEqual(said[-1], "MKULTRA: the host has the results")
+        folder, = os.listdir(kept)
+        with open(f"{kept}/{folder}/r", "rb") as src:
+            self.assertEqual(src.read(), b"result")
+        os.unlink(f"{run}/io/out/r")
+        with self.assertRaises(link.Nothing):   # and no empty folder is left
+            link.save(1, kept, 5)
+        self.assertEqual(os.listdir(kept), [folder])
+        with open(f"{run}/io/out/r", "wb"):     # the host has gone away
+            pass
+        with open(f"{run}/link/watched", "wb"):
+            pass
+        os.unlink(f"{run}/link/taken")
+        sandbox.end(start_wait=0.5)
+        self.assertEqual(said[-1], "MKULTRA: the host did not take the results")
 
     def test_broker_to_host_over_the_limit(self):
         with self.assertRaises(link.Refused):

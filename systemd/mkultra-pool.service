@@ -25,7 +25,7 @@ ExecStart=@PREFIX@/bin/mkultra pool apply --boot
 # is going down anyway and returning tens of GB only delays the power-off.
 ExecStop=@PREFIX@/bin/mkultra stop --all --quiet
 TimeoutStartSec=180
-TimeoutStopSec=45
+TimeoutStopSec=600
 
 [Install]
 WantedBy=multi-user.target

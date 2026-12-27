@@ -5,6 +5,7 @@ Runs as root in the child:
   setup   once at boot: work folder, model socket folder, kernel settings
   enter   run the audit, then a shell (or the command after --) as the agent
   audit   prove every rule from inside a sandbox and from outside it
+  end     at shutdown: stop the agent and wait until the host has its results
 
 The three locks of the SUSPICIOUS framework, all set by systemd-nspawn:
   identity     a user namespace picked at start; the agent's UID 1000 is an
@@ -31,6 +32,8 @@ RUN = "/run/mkultra"
 IO = f"{RUN}/io"
 HOME = f"{RUN}/home"
 MODEL_DIR = f"{RUN}/model"
+LINK_DIR = f"{RUN}/link"                # broker.py says there what the host does
+ENDING = f"{RUN}/ending"
 AUDIT_FILE = f"{RUN}/audit"
 LOCK_FILE = f"{RUN}/sandbox.lock"
 PROBE_SECONDS = 90
@@ -90,7 +93,9 @@ def setup():
     uid, gid = agent_ids()
     os.makedirs(IO, exist_ok=True)
     os.makedirs(MODEL_DIR, exist_ok=True)
-    os.chown(MODEL_DIR, uid, gid)
+    os.makedirs(LINK_DIR, exist_ok=True)
+    for folder in (MODEL_DIR, LINK_DIR):
+        os.chown(folder, uid, gid)
     if not os.path.ismount(IO):
         if not in_memory() and os.path.ismount("/data") and os.path.isdir(DISK_WORKSPACE) \
                 and not os.path.islink(DISK_WORKSPACE):
@@ -345,9 +350,7 @@ def check_child():
 
 def notes():
     """What is no fault of the sandbox but the host has to know."""
-    with open("/proc/mounts", encoding="utf-8") as src:
-        kinds = [line.split()[2] for line in src if line.split()[1] == IO]
-    if not in_memory() and kinds[-1:] == ["tmpfs"]:
+    if not in_memory() and work_in_memory():
         return ["  note  the work folder is in memory: there is no usable data partition"]
     return []
 
@@ -454,6 +457,37 @@ def stop_everything():
     subprocess.Popen(["systemd-run", "--quiet", "--on-active=10", "systemctl", "poweroff", "--no-wall"])
 
 
+# -------------------------------------------------------------------- end ---
+def work_in_memory():
+    with open("/proc/mounts", encoding="utf-8") as src:
+        kinds = [line.split()[2] for line in src if line.split()[1] == IO]
+    return kinds[-1:] == ["tmpfs"]
+
+
+def end(start_wait=20, longest=900):
+    """What is in memory is gone after the shutdown, so the host, if it is
+    waiting for this moment, gets the time to copy the agent's results."""
+    if not work_in_memory() or not os.path.exists(f"{LINK_DIR}/watched") or not os.listdir(f"{IO}/out"):
+        return
+    for pid in list(sandboxed()):               # nothing changes them any more
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+    console("MKULTRA: the host is saving the agent's results")
+    write(ENDING, "")
+    last = time.monotonic() + longest
+    idle = time.monotonic() + start_wait
+    while time.monotonic() < min(idle, last):
+        if os.path.exists(f"{LINK_DIR}/taken"):
+            console("MKULTRA: the host has the results")
+            return
+        if os.path.exists(f"{LINK_DIR}/taking"):
+            idle = time.monotonic() + start_wait
+        time.sleep(0.2)
+    console("MKULTRA: the host did not take the results")
+
+
 def main():
     what = sys.argv[1] if len(sys.argv) > 1 else ""
     if os.geteuid() != 0:
@@ -462,13 +496,15 @@ def main():
         setup()
     elif what == "audit" and len(sys.argv) == 2:
         sys.exit(0 if audit() else 1)
+    elif what == "end" and len(sys.argv) == 2:
+        end()
     elif what == "enter":
         rest = sys.argv[2:]
         if rest and (rest[0] != "--" or len(rest) < 2):
             raise SystemExit("usage: sandbox.py enter [-- COMMAND [ARG]...]")
         sys.exit(enter(rest[1:] or ["/bin/bash", "-l"]))
     else:
-        raise SystemExit("usage: sandbox.py setup | enter [-- COMMAND [ARG]...] | audit")
+        raise SystemExit("usage: sandbox.py setup | enter [-- COMMAND [ARG]...] | audit | end")
 
 
 if __name__ == "__main__":

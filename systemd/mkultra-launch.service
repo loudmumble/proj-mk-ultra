@@ -24,7 +24,8 @@ ExecStart=@PREFIX@/bin/mkultra autolaunch
 ExecStop=@PREFIX@/bin/mkultra stop --all --quiet
 # the "choose at boot" menu (at most 60s countdown + 2 min) + the launch
 TimeoutStartSec=600
-TimeoutStopSec=90
+# the agent's results are saved first
+TimeoutStopSec=600
 
 [Install]
 WantedBy=multi-user.target

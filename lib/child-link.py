@@ -4,6 +4,9 @@
   pack DIR           write DIR to stdout as the part of the child's memory
                      image that becomes the agent's work folder 'in'
   fetch CID DEST MB  copy the agent's folder 'out' into the new folder DEST
+  save CID DIR MB    the same into a new folder of DIR, named after the time;
+                     prints its name, exit code 5 if there are no results
+  watch CID          wait until the child shuts down and holds its results ready
   status CID         print what the child's sandbox audit reported last
 
 Everything that comes from the child is hostile. This program is started as
@@ -18,6 +21,7 @@ import resource
 import stat
 import sys
 import tarfile
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "child"))
 import mkvsock  # noqa: E402
@@ -36,6 +40,10 @@ class Incomplete(Exception):
     pass
 
 
+class Nothing(Exception):
+    pass
+
+
 def drop_root():
     """For good: to the user behind sudo, else to nobody."""
     if os.geteuid() != 0:
@@ -46,7 +54,7 @@ def drop_root():
         uid = gid = 0
     if uid <= 0 or gid <= 0:
         # started by root itself, without sudo: then root's own folders are meant
-        if sys.argv[1] in ("fetch", "pack"):
+        if sys.argv[1] in ("fetch", "save", "pack"):
             return
         uid = gid = NOBODY
     os.setgroups(os.getgrouplist(user_name(uid), gid) if uid != NOBODY else [])
@@ -254,10 +262,29 @@ def open_parent(dest, parts):
     return fd
 
 
-def fetch(cid, dest, limit_mib):
+def new_folder(parent):
+    """As the user it is for, who may own what leads there."""
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    name = os.path.join(parent, time.strftime("%Y-%m-%d_%H-%M-%S"))
+    for more in ("", *(f"-{n}" for n in range(2, 100))):
+        if not os.path.lexists(name + more):
+            return name + more
+    raise Refused(f"no free name in {show(parent)}")
+
+
+def save(cid, parent, limit_mib):
+    dest = fetch(cid, parent, limit_mib, into=True)
+    if not os.listdir(dest):
+        os.rmdir(dest)
+        raise Nothing
+
+
+def fetch(cid, dest, limit_mib, into=False):
     limit = limit_mib << 20
     sock = mkvsock.dial(cid, mkvsock.PORT_RESULTS)
     drop_root()
+    if into:
+        dest = new_folder(dest)
     resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
     drain = mkvsock.Drain(sock, 2 * mkvsock.WINDOW)
     os.mkdir(dest, 0o700)
@@ -272,11 +299,23 @@ def fetch(cid, dest, limit_mib):
         raise
     finally:
         drain.close()
+    if into:
+        print(dest)
     print(f"{files} file(s), {total} bytes" + (f", {skipped} left out" if skipped else ""))
     for line in missed[:20]:
         print(f"  not complete: {show(line)}", file=sys.stderr)
     if missed:
         raise Incomplete(f"{len(missed)} result(s) could not be read or changed meanwhile")
+    return dest
+
+
+# ------------------------------------------------------------------ watch ---
+def watch(cid):
+    sock = mkvsock.dial(cid, mkvsock.PORT_ENDING)
+    drop_root()
+    sock.settimeout(None)
+    if sock.recv(1) != b"E":
+        raise EOFError("the connection ended")
 
 
 # ----------------------------------------------------------------- status ---
@@ -308,11 +347,17 @@ def main(argv):
             print(f"{count} {total}", file=sys.stderr)
         elif len(argv) == 4 and argv[0] == "fetch":
             fetch(int(argv[1]), argv[2], int(argv[3]))
+        elif len(argv) == 4 and argv[0] == "save":
+            save(int(argv[1]), argv[2], int(argv[3]))
+        elif len(argv) == 2 and argv[0] == "watch":
+            watch(int(argv[1]))
         elif len(argv) == 2 and argv[0] == "status":
             status(int(argv[1]))
         else:
-            print("usage: child-link.py pack DIR | fetch CID DEST MB | status CID", file=sys.stderr)
+            print("usage: child-link.py pack DIR | fetch CID DEST MB | save CID DIR MB | watch CID | status CID", file=sys.stderr)
             return 2
+    except Nothing:
+        return 5
     except Incomplete as err:
         print(f"  {err}", file=sys.stderr)
         return 4
