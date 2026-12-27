@@ -300,6 +300,23 @@ _mk_config_write() {
         && chmod 0644 "${tmp}" && mv -f "${tmp}" "${f}" || { rm -f "${tmp}"; mk_err "could not save to ${f} - nothing was changed"; return 1; }
 }
 
+# The editor works on a copy: what another command wrote meanwhile (a model
+# that was withdrawn, say) must not come back with an older version of the file.
+mk_config_edit() {
+    local dir fd="" rc=0
+    [ -f "${MK_CONF}" ] || mk_die "${MK_CONF} not found - run: sudo bash ./install"
+    dir="$(mktemp -d "${MK_CONF}.edit.XXXXXX")" && cp "${MK_CONF}" "${dir}/before" && cp "${MK_CONF}" "${dir}/mkultra.conf" || mk_die "cannot write next to ${MK_CONF}"
+    "${EDITOR:-vi}" "${dir}/mkultra.conf" || { rm -rf "${dir}"; mk_err "the editor ended with an error - nothing was changed"; return 1; }
+    if cmp -s "${dir}/before" "${dir}/mkultra.conf"; then rm -rf "${dir}"; mk_info "nothing was changed"; return 0; fi
+    if mk_have flock && exec {fd}< "$(dirname "${MK_CONF}")"; then flock -w 60 "${fd}" || rc=1; fi
+    if [ "${rc}" = 0 ] && cmp -s "${dir}/before" "${MK_CONF}"; then
+        chmod 0644 "${dir}/mkultra.conf" && mv -f "${dir}/mkultra.conf" "${MK_CONF}" || rc=1
+    else rc=1; fi
+    [ -z "${fd}" ] || exec {fd}<&-
+    [ "${rc}" = 0 ] || { mk_err "another command changed ${MK_CONF} meanwhile - nothing was saved. Your version: ${dir}/mkultra.conf"; return 1; }
+    rm -rf "${dir}"
+}
+
 mk_config_get() {
     local key="$1" f="${2:-${MK_CONF}}"
     [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1

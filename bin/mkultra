@@ -957,7 +957,7 @@ cmd_config() {
         get)  mk_config_get "${2:?key}" ;;
         set)  mk_require_root; mk_config_set "${2:?key}" "${3-}"; mk_ok "${2}=${3-}"
               case "$2" in MOVABLECORE|HOST_*|BOOT_*|MODULE_SIGNING_ENFORCE) mk_info "run 'sudo mkultra boot-entries refresh' to apply" ;; esac ;;
-        edit) mk_require_root; "${EDITOR:-vi}" "${MK_CONF}"
+        edit) mk_require_root; mk_config_edit || return 1
               # the file is sourced as root: make sure it still parses
               bash -n "${MK_CONF}" 2>/dev/null || mk_warn "${MK_CONF} now has a syntax error - fix it before the next boot (bash -n ${MK_CONF})" ;;
         *) echo "usage: mkultra config show|get KEY|set KEY VALUE|edit|path"; return 1 ;;

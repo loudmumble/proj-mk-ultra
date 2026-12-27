@@ -1365,7 +1365,7 @@ mk_child_wait_audit() { # NAME [MARK of the run that is meant]
                 if mk_child_volatile_note "${text}"; then
                     mk_warn "the child found no usable data partition: the agent's work is in memory and is gone at a stop, unless you fetch it"
                     mk_run_note volatile "${name}" "${mark}"
-                fi
+                else mk_run_note ondisk "${name}" "${mark}"; fi
                 return 0 ;;
             FAIL*) mk_err "the sandbox audit in the child failed:"; grep -v '^  ok ' <<< "${text}" | sed 's/^/      /' >&2; return 1 ;;
         esac
@@ -1384,6 +1384,20 @@ mk_child_proven() { # NAME
 }
 
 mk_child_volatile_note() { grep -q '^  note  the work folder is in memory' <<< "$1"; } # STATUS-TEXT
+
+# Is the agent's work gone when this child stops? 0 yes, 1 no, 2 it cannot be
+# told: a child on a disk may have had to do without its data partition, and it
+# has not said yet which it is
+mk_work_volatile() { # NAME
+    local text
+    [ "${CHILD_ROOT_MODE:-}" != ram ] || return 0
+    ! mk_run_has volatile "$1" || return 0
+    ! mk_run_has ondisk "$1" || return 1
+    text="$(mk_child_status "$1")"
+    ! mk_child_volatile_note "${text}" || return 0
+    case "${text}" in PASS*|OFF*|FAIL*) return 1 ;; esac
+    return 2
+}
 
 # mk_relay_locked COMMAND... - one change of the relay or of the endpoint at
 # a time: 'endpoint off' must also hold for a launch that is under way.
@@ -1594,6 +1608,18 @@ mk_launch_validate() {
 }
 
 # ---------------------------------------------------------------- launch ---
+# A launch that is interrupted while it waits for the child's proof does not
+# leave a child behind that nobody looks after.
+mk_launch_interrupted() { # NAME MARK
+    trap '' INT TERM HUP
+    mk_warn "interrupted before the child had proven its sandbox: stopping it"
+    if ! mk_children_locked mk_run_undo "$1" "$2" || mk_children_locked mk_run_is_there "$1" "$2"; then
+        mk_err "the child could NOT be stopped - try again: sudo mkultra stop $1"
+    fi
+    exit 130
+}
+mk_run_is_there() { [ "$(mk_run_mark "$1")" = "$2" ] && mk_instance_exists "$1"; } # NAME MARK
+
 # mk_launch agent|smoke [console]
 mk_launch() {
     local profile="${1:-agent}" console="${2:-}" name cpus mem devs kernel initrd cmdline packed=""
@@ -1813,6 +1839,12 @@ _mk_launch_start() {
     # and the model has to be there when the agent's first session begins.
     local attach=""
     if [ "${profile}" = agent ] && [ -n "${CHILD_SANDBOX:-}" ] && [ -n "${console}" ]; then attach="${console}"; console=""; fi
+    local traps=""
+    if [ "${profile}" = agent ] && [ -n "${CHILD_SANDBOX:-}" ] && [ "${MK_DRY_RUN:-0}" != 1 ]; then
+        traps="$(trap -p INT TERM)"
+        # shellcheck disable=SC2064
+        trap "mk_launch_interrupted $(printf '%q %q' "${name}" "${mark}")" INT TERM
+    fi
     [ -z "${console}" ] || mk_children_unlock       # this start lasts as long as the console is open
     mk_instance_start "${name}" "${console}" || { MK_STOP_ONLY="${name}|${mark}" mk_instance_stop "${name}" >/dev/null 2>&1; return 1; }
     if [ "$(mk_run_mark "${name}")" = "${mark}" ] || [ "${MK_DRY_RUN:-0}" = 1 ]; then
@@ -1840,12 +1872,13 @@ _mk_launch_start() {
         fi
         if [ -n "${screens}" ]; then
             if ! mk_child_wait_screen "${name}" "${mark}"; then
-                mk_err "the child is stopped, and the screen and the other devices go back to the host. What the child said: sudo mkultra console --log ${name}"
-                mk_children_locked mk_run_undo "${name}" "${mark}" || mk_err "the child could NOT be stopped - try again: sudo mkultra stop ${name}"
+                if mk_children_locked mk_run_undo "${name}" "${mark}"; then mk_err "the child was stopped, and the screen and the other devices go back to the host. What the child said: sudo mkultra console --log ${name}"
+                else mk_err "the child could NOT be stopped - try again: sudo mkultra stop ${name}"; fi
                 return 1
             fi
         fi
         mk_guard_start "${name}" "${mark}"
+        trap - INT TERM; eval "${traps}"
         if [ -n "${attach}" ] && mk_is_tty; then mk_console_attach "${name}" || true; fi
     fi
     mk_log INFO "launched ${profile} instance ${name} (cpus ${cpus}, ${mem}, devices '${devs}')"
@@ -1857,9 +1890,9 @@ _mk_launch_start() {
 # first: before a stop, and when the child shuts itself down (mk_guard_run).
 mk_results_in_memory() { # NAME
     [ -n "${CHILD_SANDBOX:-}" ] && [ "$1" != mkultra-smoke ] && [ "$(mk_instance_status "$1")" = active ] || return 1
-    # a child on a disk that had to do without its data partition: noted at its
-    # launch, or the child says so now
-    [ "${CHILD_ROOT_MODE:-}" = ram ] || mk_run_has volatile "$1" || mk_child_volatile_note "$(mk_child_status "$1")"
+    # when it cannot be told, a copy too many does no harm
+    local rc=0; mk_work_volatile "$1" || rc=$?
+    [ "${rc}" != 1 ]
 }
 # 0 saved or nothing there, 4 saved but not all of it, 1 not saved
 mk_results_save() { # NAME
