@@ -707,6 +707,8 @@ step_security() {
 
 # ========================================================== 10. finalize ===
 install_tree() {
+    # whoever installs gets the agent's results
+    [ -n "${RESULTS_USER}" ] || [ -z "${SUDO_USER:-}" ] || [ "${SUDO_USER}" = root ] || set_conf RESULTS_USER "${SUDO_USER}"
     if [ "$(readlink -f "${SRC_ROOT}")" != "$(readlink -f "${MK_PREFIX}")" ]; then
         mk_info "installing files to ${MK_PREFIX}"
         mk_run mkdir -p "${MK_PREFIX}"
@@ -767,7 +769,6 @@ install_units() {
 step_finalize() {
     mk_load_config
     mk_step "Step 10 of ${TOTAL}: installing PROJ-MK-ULTRA files and services"
-    [ -n "${RESULTS_USER}" ] || [ -z "${SUDO_USER:-}" ] || [ "${SUDO_USER}" = root ] || set_conf RESULTS_USER "${SUDO_USER}"
     install_tree
     install_units
     mk_boot_hooks_install
