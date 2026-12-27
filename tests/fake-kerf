@@ -6,7 +6,8 @@ name=""; for a in "$@"; do case "${a}" in --*) ;; *) [ -z "${name}" ] && name="$
 I="${MK_SYSFS}/instances"
 case "${cmd}" in
     init)   [ "${FAKE_FAIL:-}" = init ] && { echo "Error: Cannot allocate memory" >&2; exit 1; }; exit 0 ;;
-    create) mkdir -p "${I}/${name}"; echo ready > "${I}/${name}/status"; echo 1 > "${I}/${name}/id" ;;
+    create) [ "${FAKE_FAIL:-}" = create ] && { echo "Error: instance exists" >&2; exit 1; }
+            mkdir -p "${I}/${name}"; echo ready > "${I}/${name}/status"; echo 1 > "${I}/${name}/id" ;;
     load)   [ "${FAKE_FAIL:-}" = load ] && { echo "kexec_file_load: Invalid argument" >&2; exit 1; }; echo loaded > "${I}/${name}/status" ;;
     start)  [ "${FAKE_FAIL:-}" = start ] && { echo failed > "${I}/${name}/status"; exit 0; }; echo active > "${I}/${name}/status"
             # a child that really boots prints on its console

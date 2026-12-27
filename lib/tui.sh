@@ -20,6 +20,8 @@
 MK_TUI_LOADED=1
 
 # The command the actions run. Tests point MK_TUI_MKULTRA at a recorder.
+# TEXT, only for a child that boots from a disk of its own
+_tui_child_disk() { [ "${CHILD_ROOT_MODE:-ram}" != disk ] || [ -z "${CHILD_DISK:-}" ] || echo "$1"; }
 _tui_bin() { echo "${MK_TUI_MKULTRA:-${SELF:-mkultra}}"; }
 _tui_strip() { sed 's/\x1b\[[0-9;]*m//g'; }
 _tui_have() { declare -F "$1" >/dev/null 2>&1; }
@@ -213,7 +215,7 @@ _tui_saved_profile() { # the saved settings a launch uses, as one line
 tui_launch_saved() {
     local shown now
     shown="$(_tui_saved_profile)"
-    ui_yesno "Launch" "Launch the child with the saved settings?\n\nCPUs ${CHILD_CPUS:-?}\nMemory ${CHILD_MEMORY:-?}\nDevices ${CHILD_DEVICES:-none}${CHILD_DISK:+ + its disk ${CHILD_DISK}}" y || return 0
+    ui_yesno "Launch" "Launch the child with the saved settings?\n\nCPUs ${CHILD_CPUS:-?}\nMemory ${CHILD_MEMORY:-?}\nDevices ${CHILD_DEVICES:-none}$(_tui_child_disk " + its disk ${CHILD_DISK:-}")" y || return 0
     # the launch reads the file again: launch only what was confirmed
     now="$( mk_load_config >/dev/null 2>&1; _tui_saved_profile )"
     if [ "${now}" != "${shown}" ]; then
@@ -252,7 +254,7 @@ tui_custom() {
     tui_device_items "${devs}"
     if [ "${#TUI_ITEMS[@]}" -gt 0 ]; then
         while :; do
-            sel=$(ui_checklist "Child devices" "PCI devices that leave the host while the child runs.${CHILD_DISK:+ The disk the child boots from (${CHILD_DISK}) always goes with it.}" "${TUI_ITEMS[@]}") || return 0
+            sel=$(ui_checklist "Child devices" "PCI devices that leave the host while the child runs.$(_tui_child_disk " The disk the child boots from (${CHILD_DISK:-}) always goes with it.")" "${TUI_ITEMS[@]}") || return 0
             if why=$(mk_devices_lockout "${sel}"); then
                 ui_msg "Child devices" "Not allowed: ${why}.\n\nKeep the network adapter, or the keyboard and display, on the host."
                 tui_device_items "${sel}"; continue
@@ -266,7 +268,7 @@ tui_custom() {
         err=$(mk_launch_validate "${cpus}" "${mem}" 2>&1 >/dev/null | _tui_strip) || { ui_msg "Cannot use this choice" "${err}"; return 0; }
     fi
     mapfile -t devlist < <(_tui_devargs "${devs}")
-    summary="CPUs     ${cpus}\nMemory   ${mem}\nDevices  ${devs:-none}${CHILD_DISK:+ + the child disk}"
+    summary="CPUs     ${cpus}\nMemory   ${mem}\nDevices  ${devs:-none}$(_tui_child_disk " + the child disk")"
     local acts=(launch "Launch now" console "Launch now and attach to its console")
     _tui_have mk_preset_save && acts+=(preset "Save as a preset (also gets its own boot menu entry)")
     acts+=(saved "Make this the saved setting (launch default and boot entry)" back "Back to the menu")
@@ -307,21 +309,9 @@ tui_preset_save() { # cpus mem devs
 # PASSTHROUGH_PCI_DEVICES line is emptied with them: otherwise an empty
 # CHILD_DEVICES would bring the old list back (mk_legacy_config_map).
 tui_config_commit() { # cpus mem devs
-    local tmp k ok=1
-    tmp="$(mktemp "${MK_CONF}.tui.XXXXXX")" || return 1
-    cp -p "${MK_CONF}" "${tmp}" || { rm -f "${tmp}"; return 1; }
-    (
-        mk_config_set CHILD_CPUS "$1" "${tmp}" && mk_config_set CHILD_MEMORY "$2" "${tmp}" && mk_config_set CHILD_DEVICES "$3" "${tmp}" || exit 1
-        if grep -q '^PASSTHROUGH_PCI_DEVICES=' "${tmp}"; then mk_config_set PASSTHROUGH_PCI_DEVICES "" "${tmp}" || exit 1; fi
-    ) >/dev/null 2>&1 || ok=0
-    if [ "${ok}" = 1 ]; then
-        for k in "CHILD_CPUS=$1" "CHILD_MEMORY=$2" "CHILD_DEVICES=$3"; do
-            [ "$(mk_config_get "${k%%=*}" "${tmp}")" = "${k#*=}" ] || ok=0
-        done
-    fi
-    [ "${ok}" = 1 ] && bash -n "${tmp}" 2>/dev/null && mv -f "${tmp}" "${MK_CONF}" && return 0
-    rm -f "${tmp}"
-    return 1
+    local pairs=(CHILD_CPUS "$1" CHILD_MEMORY "$2" CHILD_DEVICES "$3")
+    ! grep -q '^PASSTHROUGH_PCI_DEVICES=' "${MK_CONF}" || pairs+=(PASSTHROUGH_PCI_DEVICES "")
+    ( mk_config_set_many "${pairs[@]}" ) >/dev/null 2>&1
 }
 
 tui_save_default() { # cpus mem devs

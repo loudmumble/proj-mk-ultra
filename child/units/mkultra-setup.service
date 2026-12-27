@@ -1,0 +1,13 @@
+[Unit]
+Description=PROJ-MK-ULTRA: the agent's work folder
+# data.mount: the disk of a child that has one; it is not part of local-fs
+# because a missing one must not keep the child from starting
+After=local-fs.target data.mount systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/mkultra/sandbox.py setup
+
+[Install]
+WantedBy=multi-user.target

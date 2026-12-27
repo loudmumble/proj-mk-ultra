@@ -23,9 +23,8 @@ MK_SYSFS="${MK_SYSFS:-/sys/fs/multikernel}"
 MK_VERSION="2.0.0"
 
 # Config file resolution: explicit override > installed system config.
-# The repo's old etc/proj-mk-ultra.conf described ONE reference machine and
-# is deliberately NOT used as a fallback (it would hand another machine's
-# PCI slots and memory sizes to this one). See etc/reference-build.conf.
+# There is deliberately no fallback to a config shipped with the repo: it
+# would hand another machine's PCI slots and memory sizes to this one.
 # Is the configuration in use the system one? Only that one may publish the
 # shared boot menu: mkultra-launch.service always starts with it, so entries
 # written from a --conf file would boot settings the service never reads.
@@ -141,7 +140,13 @@ mk_config_defaults() {
     : "${CHILD_CMDLINE_EXTRA:=}"
     : "${CHILD_KERNEL_PATH:=}"          # "" = auto (multikernel kernel)
     : "${CHILD_INITRD_PATH:=}"          # "" = generated child initramfs
-    : "${CHILD_ROOT_MODE:=disk}"        # disk | ram (full OS in memory) | initramfs (busybox only)
+    # ram (full OS in memory, no disk) | disk (one of its own) | initramfs (busybox
+    # only). A disk is never assumed: without a recorded one the child is in memory.
+    [ "${CHILD_ROOT_MODE:-disk}" != disk ] || [ -n "${CHILD_DISK:-}${CHILD_ROOT_DEVICE:-}${CHILD_ROOT_UUID:-}${CHILD_ROOT_PARTUUID:-}" ] || CHILD_ROOT_MODE=ram
+    : "${CHILD_ROOT_MODE:=disk}"
+    : "${CHILD_BUILD_VERSION:=0}"       # recorded by the child OS build: MK_CHILD_BUILD_VERSION then
+    : "${CHILD_BUILT_FOR:=}"            # and the devices it has drivers and firmware for
+    : "${CHILD_SCREEN_WAIT:=90}"        # seconds the child has to light the screen it was given
     : "${SMOKE_CMDLINE_EXTRA:=}"        # extra kernel options for the smoke-test child (debugging)
     : "${POOL_HEADROOM_MB:=128}"        # the pool is reserved this much larger than the child's memory
     : "${CHILD_NVIDIA:=auto}"           # NVIDIA driver in the child: auto (when an NVIDIA GPU is handed over) | true | false
@@ -155,7 +160,7 @@ mk_config_defaults() {
     : "${CHILD_ROOT_UUID:=}"
     : "${CHILD_INITRD_BUILDER:=minimal}"
     : "${DEVICE_UNBIND_FIRST:=false}"
-    : "${KERNEL_TRACK:=latest}"         # latest | pinned
+    : "${KERNEL_TRACK:=pinned}"         # pinned | latest
     : "${CHILD_DISTRO:=auto}"           # auto | arch | debian | fedora
     : "${CHILD_ROOT_FS:=ext4}"
     : "${CHILD_DATA_FS:=ext4}"
@@ -163,25 +168,24 @@ mk_config_defaults() {
     : "${CHILD_BOOT_SIZE:=512M}"
     : "${HOST_KERNEL_VERSION:=}"        # multikernel kver used for the boot entries
     : "${KERNEL_SRC:=/opt/multikernel/linux}"
-    : "${KERNEL_PINNED_COMMIT:=4bc24ec0b394}"
+    : "${KERNEL_PINNED_COMMIT:=af74898a6646}" # upstream tag v7.0-mk6
     : "${KERNEL_BASE_CONFIG:=running}"  # running | defconfig
     : "${KERNEL_BUILD_JOBS:=auto}"
     : "${KERNEL_MENUCONFIG:=false}"
     : "${KERF_VERSION:=}"               # recorded by the installer
+    : "${KERF_PINNED_RELEASE:=0.6.0}"   # the kerf release that goes with KERNEL_PINNED_COMMIT
     : "${KERF_VERSION_PIN:=}"           # force a PyPI version, e.g. 0.5.0
     : "${BOOT_DEFAULT_ENTRY:=unchanged}" # unchanged | host | agent | pick | preset:NAME
     : "${BOOT_PICK_TIMEOUT:=15}"        # "choose at boot": seconds before the default is used (0 = wait)
     : "${BOOT_PICK_DEFAULT:=saved}"     # "choose at boot" default: saved | host | preset:NAME
     : "${AUTOLAUNCH_TIMEOUT:=120}"
     : "${AUTOLAUNCH_MAX_FAILURES:=2}"
-    : "${SECURITY_LEVEL:=basic}"
     : "${MODULE_SIGNING_ENFORCE:=false}"
     : "${WATCHER_ENABLE:=true}"
     : "${WATCH_INTERVAL:=5}"
     : "${AUDIT_TIMER_ENABLE:=true}"
     : "${AUTO_DESTROY_ON_DETECTION:=true}"
     : "${AUTO_RELAUNCH_AFTER_DESTROY:=false}"
-    : "${PRESERVE_USER_DATA:=true}"
     : "${PRESERVE_ON_AUTO_DESTROY:=false}"  # mounting a just-compromised child's fs on the host is a risk
     : "${CHILD_LOCKDOWN:=integrity}"        # integrity | confidentiality | none
     : "${CHILD_AGENT_SUDO:=false}"
@@ -190,7 +194,11 @@ mk_config_defaults() {
     : "${AUTO_UPDATE_MAINSTREAM:=false}"
     : "${AUTO_UPDATE_MULTIKERNEL:=false}"
     : "${AUTO_SYNC_CHILD:=false}"
-    : "${NSPAWN_IN_CHILD:=false}"
+    : "${CHILD_SANDBOX:=}"                  # on | off, recorded by the child OS build ("" = built before there was one)
+    : "${CHILD_AUDIT_WAIT:=120}"            # seconds a launch waits for the child's sandbox audit
+    : "${MODEL_ENDPOINT:=}"                 # "" | child | http://127.0.0.1:PORT | unix:/path (mkultra endpoint)
+    : "${MODEL_NAMES:=}"
+    : "${FETCH_MAX_MB:=1024}"
     : "${BTRFS_SNAPSHOT_ENABLE:=false}"
     : "${BTRFS_SNAPSHOT_KEEP:=5}"
 }
@@ -254,7 +262,7 @@ mk_config_set() {
 # old settings or the new ones, never a mix. Returns 1 (file untouched)
 # when the new file could not be written.
 mk_config_set_many() {
-    local f="${MK_CONF}" tmp key val i n=$# args=("$@") lines="" keys=" "
+    local f="${MK_CONF}" tmp key val i n=$# args=("$@") lines="" keys=" " fd="" rc=0
     [ $(( n % 2 )) -eq 0 ] && [ "${n}" -ge 2 ] || mk_die "mk_config_set_many: KEY VALUE pairs expected"
     for (( i=0; i<n; i+=2 )); do
         key="${args[i]}"; val="${args[i+1]}"
@@ -267,6 +275,18 @@ mk_config_set_many() {
     done
     if [ "${MK_DRY_RUN:-0}" = 1 ] && [ "${MK_DRY_RUN_CONFIG:-0}" = 1 ]; then echo "  [dry-run] set${keys}in ${f}"; return 0; fi
     mkdir -p "$(dirname "${f}")" || { mk_err "cannot create $(dirname "${f}")"; return 1; }
+    # one writer at a time: another one's change must not be lost
+    if mk_have flock && exec {fd}< "$(dirname "${f}")"; then
+        flock -w 60 "${fd}" || { exec {fd}<&-; mk_err "another command is still writing ${f} - nothing was changed"; return 1; }
+    fi
+    _mk_config_write || rc=1
+    [ -z "${fd}" ] || exec {fd}<&-
+    [ "${rc}" = 0 ] || return 1
+    for (( i=0; i<n; i+=2 )); do printf -v "${args[i]}" '%s' "${args[i+1]}"; done
+    return 0
+}
+# the part of mk_config_set_many that reads and writes, with its variables
+_mk_config_write() {
     [ -f "${f}" ] || { : > "${f}" && chmod 0644 "${f}"; } || { mk_err "cannot write ${f}"; return 1; }
     tmp="$(mktemp "${f}.XXXXXX")" || { mk_err "cannot write ${f}"; return 1; }
     # lines passed via the environment: awk -v would interpret the escapes
@@ -275,8 +295,23 @@ mk_config_set_many() {
         { k = $0; if (k ~ /^[A-Z][A-Z0-9_]*=/) { sub(/=.*/, "", k); if (k in want) { if (!(k in done)) { print want[k]; done[k] = 1 }; next } } print }
         END { for (i = 1; i <= m; i++) if (!(order[i] in done)) { print want[order[i]]; done[order[i]] = 1 } }' "${f}" > "${tmp}" \
         && chmod 0644 "${tmp}" && mv -f "${tmp}" "${f}" || { rm -f "${tmp}"; mk_err "could not save to ${f} - nothing was changed"; return 1; }
-    for (( i=0; i<n; i+=2 )); do printf -v "${args[i]}" '%s' "${args[i+1]}"; done
-    return 0
+}
+
+# The editor works on a copy: what another command wrote meanwhile (a model
+# that was withdrawn, say) must not come back with an older version of the file.
+mk_config_edit() {
+    local dir fd="" rc=0
+    [ -f "${MK_CONF}" ] || mk_die "${MK_CONF} not found - run: sudo bash ./install"
+    dir="$(mktemp -d "${MK_CONF}.edit.XXXXXX")" && cp "${MK_CONF}" "${dir}/before" && cp "${MK_CONF}" "${dir}/mkultra.conf" || mk_die "cannot write next to ${MK_CONF}"
+    "${EDITOR:-vi}" "${dir}/mkultra.conf" || { rm -rf "${dir}"; mk_err "the editor ended with an error - nothing was changed"; return 1; }
+    if cmp -s "${dir}/before" "${dir}/mkultra.conf"; then rm -rf "${dir}"; mk_info "nothing was changed"; return 0; fi
+    if mk_have flock && exec {fd}< "$(dirname "${MK_CONF}")"; then flock -w 60 "${fd}" || rc=1; fi
+    if [ "${rc}" = 0 ] && cmp -s "${dir}/before" "${MK_CONF}"; then
+        chmod 0644 "${dir}/mkultra.conf" && mv -f "${dir}/mkultra.conf" "${MK_CONF}" || rc=1
+    else rc=1; fi
+    [ -z "${fd}" ] || exec {fd}<&-
+    [ "${rc}" = 0 ] || { mk_err "another command changed ${MK_CONF} meanwhile - nothing was saved. Your version: ${dir}/mkultra.conf"; return 1; }
+    rm -rf "${dir}"
 }
 
 mk_config_get() {
@@ -591,25 +626,46 @@ mk_deliver_file() { # SRC OWNER DEST
 # Is a device mounted anywhere? (by-id paths are symlinks: compare the real node)
 mk_dev_mounted() { findmnt -rn -S "$(readlink -f "$1")" >/dev/null 2>&1; }
 
-# Set the password of root and agent in a child root WITHOUT chroot (which
-# would load the child's libraries and PAM modules as host root): hash on
-# the host, edit the shadow file as data at a path resolved inside ROOT.
-mk_child_set_password() { # ROOT  (password on stdin)
-    local hash
+# Set a password in a child root WITHOUT chroot (which would load the
+# child's libraries and PAM modules as host root): hash on the host, edit
+# the shadow file as data at a path resolved inside ROOT.
+# The two accounts never share a password: an agent that learns its own must
+# not thereby become root, because root in the child can attack the child
+# kernel, which is the isolation boundary.
+#   agent (default)  sets agent's password and LOCKS root - also on a child
+#                    from before this rule, where both had the same one
+#   root             sets root's own password; refused when it is agent's
+mk_child_set_password() { # ROOT [agent|root]  (password on stdin)
+    local root="$1" who="${2:-agent}" pw hash sh cur salt
     mk_have openssl || { mk_err "openssl is needed to hash the password"; return 1; }
-    hash="$(openssl passwd -6 -stdin)" || return 1
+    IFS= read -r pw || true
+    [ -n "${pw}" ] || { mk_err "empty password"; return 1; }
+    if [ "${who}" = root ]; then
+        sh="$(mk_child_path "${root}" /etc/shadow)" && [ -f "${sh}" ] && [ ! -L "${sh}" ] || { mk_err "cannot read the child's /etc/shadow"; return 1; }
+        cur="$(awk -F: '$1=="agent"{print $2; exit}' "${sh}")"
+        case "${cur}" in
+            ''|'!'*|'*'*) ;;
+            '$6$'*) salt="$(cut -d'$' -f3 <<< "${cur}")"
+                    # a rounds= field, or a salt openssl would not take as is: not written by us
+                    [[ "${salt}" =~ ^[A-Za-z0-9./]{1,16}$ ]] || { mk_err "cannot compare with the agent's password - set that one first: sudo mkultra child-passwd"; return 1; }
+                    [ "$(printf '%s\n' "${pw}" | openssl passwd -6 -salt "${salt}" -stdin)" != "${cur}" ] || { mk_err "that is the agent's password - root needs a different one"; return 1; } ;;
+            *) mk_err "cannot compare with the agent's password - set that one first: sudo mkultra child-passwd"; return 1 ;;
+        esac
+    fi
+    hash="$(printf '%s\n' "${pw}" | openssl passwd -6 -stdin)" || return 1
     [ -n "${hash}" ] || { mk_err "hashing the password failed"; return 1; }
-    _mk_child_shadow_field "$1" "${hash}"
+    if [ "${who}" = root ]; then _mk_child_shadow_field "${root}" "${hash}" root
+    else _mk_child_shadow_field "${root}" '!' root && _mk_child_shadow_field "${root}" "${hash}" agent; fi
 }
 # No password: make sure neither account can log in (Arch ships root with an
 # EMPTY password field, which would be a password-less root console).
-mk_child_lock_passwords() { _mk_child_shadow_field "$1" '!'; }
-_mk_child_shadow_field() { # ROOT VALUE - set the password field of root and agent
+mk_child_lock_passwords() { _mk_child_shadow_field "$1" '!' root && _mk_child_shadow_field "$1" '!' agent; }
+_mk_child_shadow_field() { # ROOT VALUE USER - set USER's password field
     local root="$1" sh tmp
     sh="$(mk_child_path "${root}" /etc/shadow)" || { mk_err "cannot resolve the child's /etc/shadow"; return 1; }
     [ -f "${sh}" ] && [ ! -L "${sh}" ] || { mk_err "the child's /etc/shadow is missing or not a regular file"; return 1; }
     tmp="$(mktemp "${sh}.XXXXXX")" || return 1
-    MK_PW_FIELD="$2" awk -F: 'BEGIN{OFS=":"} $1=="root"||$1=="agent"{$2=ENVIRON["MK_PW_FIELD"]} {print}' "${sh}" > "${tmp}" \
+    MK_PW_FIELD="$2" MK_PW_USER="$3" awk -F: 'BEGIN{OFS=":"} $1==ENVIRON["MK_PW_USER"]{$2=ENVIRON["MK_PW_FIELD"]} {print}' "${sh}" > "${tmp}" \
         && chmod 0600 "${tmp}" && { chown --reference="${sh}" "${tmp}" 2>/dev/null || true; } && mv -f "${tmp}" "${sh}" \
         || { rm -f "${tmp}"; return 1; }
 }

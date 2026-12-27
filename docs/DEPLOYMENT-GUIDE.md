@@ -1,6 +1,6 @@
 # PROJ-MK-ULTRA Deployment Guide
 
-> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build (`etc/reference-build.conf`); on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
+> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build; on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
 
 
 ## Universal Zero-to-Child Walkthrough
@@ -29,7 +29,7 @@ You are turning one computer into **two hardware-isolated computers**:
 
 - A **host kernel** — the sovereign, permanently trusted side. It never loads
   anything untrusted. Its kernel taint counter stays at exactly `0` forever.
-- A **child kernel** — an ephemeral, disposable work environment where AI
+- A **child kernel** — a disposable work environment where AI
   agents, untrusted drivers, and experimental software run. It can be
   destroyed at any moment and everything wrong with it dies with it.
 
@@ -56,7 +56,7 @@ piece of untrusted state dies with the child.
 | Windows concept | Linux equivalent here | What it does |
 |-----------------|----------------------|--------------|
 | `C:\` drive | `/` (the root filesystem) | Where the OS lives |
-| D: drive, USB stick | `/dev/sdb` (a second disk) | The child's dedicated disk |
+| D: drive, USB stick | `/dev/sdb` (a second disk) | The child's dedicated disk, if you choose one (by default it needs none) |
 | Boot menu (F8 at startup) | **systemd-boot** (`/boot/loader/`) | Picks which kernel starts |
 | Registry | Config files (`/etc/`) | System settings |
 | Device Manager | `lspci`, `lsusb` | Lists hardware |
@@ -80,7 +80,7 @@ application menu → Terminal.
 | Architecture | x86_64 only | x86_64 |
 | CPU | IOMMU-capable (Intel VT-d / AMD-Vi), 4+ cores | Intel i9-14900KF (24 cores / 32 threads) |
 | RAM | 16GB | 128GB (4×32GB) |
-| Disks | 2+ physical disks | Host NVMe + 32GB SD card (USB reader) |
+| Disks | 1 (the child runs in memory; a second one only for a child on a disk) | Host NVMe + 32GB SD card (USB reader) |
 | GPU | One display-capable GPU | NVIDIA RTX 4090 (nouveau on host) |
 | Boot mode | UEFI (GPT) | systemd-boot |
 
@@ -88,7 +88,8 @@ Notes:
 - The reference build uses an **Intel "F"-series CPU (no integrated
   graphics)** — the display GPU is also the compute GPU. Sections 6 and 13
   cover the GPU driver arrangement this forces.
-- **SD card first** is the recommended entry path: it is recyclable and
+- **A child on a disk is optional.** The default child is in memory. If you
+  want one on a disk, start with an **SD card**: it is recyclable and
   replaceable. If anything fails, re-flash and retry at zero cost. Graduate
   to a dedicated NVMe only after the SD card test passes.
 
@@ -194,7 +195,7 @@ reboot between steps 1-4:
      cat /proc/sys/kernel/tainted                           # 0
 6. Boot the host VM (8GB) if you work through a VM.
 7. Transfer the LATEST repo state to the host (section 8).
-8. Insert the SD card and confirm its device name (section 8).
+8. Only for a child on a disk: insert the SD card and confirm its device name (section 8).
 9. sudo ./install (section 8).
 ```
 
@@ -290,7 +291,7 @@ movablecore=116G
              (the ~80GB contig window gets 36GB of dodge room - a window
               near the zone size cannot avoid early-userspace pages; the
               reference 112GB/116GB split failed exactly this way - run
-              scripts/probe-pool-ceiling.sh on a new machine)
+              sudo mkultra pool probe on a new machine)
 ```
 
 `movablecore` takes its share from the **top** of memory, so the child pool
@@ -315,12 +316,12 @@ cat /proc/iomem | grep -i multikernel         # pool chunk registered IORESOURCE
 - Keep any VMs on the host well under the ~45GB share (reference: 8GB VM — verified) so the host's post-baseline share is never exhausted.
 - Changing a VM's allocation in virt-manager requires the VM powered OFF — the Memory field is a cold change, not a live adjustment.
 - Hibernate/suspend with a movablecore split is untested — verify before relying on it.
-- The spawn preflight (`spawn-child-instance.sh`) **aborts** if ZONE_MOVABLE
+- The launch check (`sudo mkultra launch`) **aborts** if ZONE_MOVABLE
   cannot cover the child. The override (`MEMORY_RESERVATION_ACKNOWLEDGED="true"`
   in the config) exists only for platforms that reserve memory by another
   mechanism.
 - The baseline is applied at boot by `mkultra-pool.service` (deterministic,
-  pre-session). `spawn-child-instance.sh` keeps an identical idempotent
+  pre-session). `mkultra launch` keeps an identical idempotent
   fallback: it applies the baseline on spawn only if the pool is not yet
   populated, and skips cleanly when it is.
 
@@ -349,7 +350,7 @@ running the wizard, confirm the host copy matches your newest build (re-tar
 from your working VM/dev machine, or `git pull` on the host). A stale host
 copy silently runs older preflights and older documentation.
 
-**Confirm the target disk name.** `TARGET_DISK` in `/etc/mkultra/mkultra.conf`
+**Confirm the target disk name (only for a child on a disk).** `TARGET_DISK` in `/etc/mkultra/mkultra.conf`
 is the bare device name (`sdb`). After inserting the SD card, run `lsblk` and
 confirm it enumerated as expected — the disk-selection logic uses the
 configured name when that block device exists and falls back to interactive
@@ -362,7 +363,7 @@ The wizard walks 8 phases; the interactive prompts:
    cannot read the compressed file — a past bug, now fixed and guarded).
 2. **Configuration** — security level (basic/intermediate/advanced),
    filesystems (btrfs/ext4 leapfrog is the recommended pairing), install
-   target, and **child hardware assignment**: memory (81917M reference - derive your ceiling with `scripts/probe-pool-ceiling.sh`), CPU mask
+   target, and **child hardware assignment**: memory (81917M reference - derive your ceiling with `sudo mkultra pool probe`), CPU mask
    (`0xFFFFFFF0` — host keeps CPUs 0-3), PCI devices (`01:00.0` — the GPU,
    display handoff by default; append `00:14.0` for USB-root deployments). The wizard prints the exact
    `movablecore=` line your selection requires.
@@ -375,13 +376,16 @@ The wizard walks 8 phases; the interactive prompts:
    SUSPICIOUS layers plus update plumbing.
 8. **Final verification** — checks scripts, config completeness, spawn path.
 
-Answer the target-disk prompt carefully: it is the **SD card / secondary
+If you chose a child on a disk, answer the target-disk prompt carefully: it is the **SD card / secondary
 disk**, never the host's root disk. `partition-disk.sh` requires typing
 `YES` before it touches anything.
 
 ---
 
-## 9. What the SD Card Deployment Creates
+## 9. What a Child on an SD Card Creates
+
+A child in memory creates none of this: its image is one file on the host
+(`/var/lib/mkultra/child/`), and what runs is gone when the child stops.
 
 ```
 /dev/sdb (32GB SD card)
@@ -436,7 +440,7 @@ What the spawn does:
    `local_agent.nspawn` carries the full config) — on top of the kernel
    boundary itself, which is the hard isolation the blueprint triad
    supplements.
-3. **Boot separately** with `scripts/boot-instance.sh <name>`: it moves the
+3. **Boot**, also done by `sudo mkultra launch`: it moves the
    `PASSTHROUGH_PCI_DEVICES` into the child (`device-add` overlay targeting
    `/instances/<name>`), releases host drivers at the boot instant (default:
    deferred to the core — `SPAWN_KEEP_BOUND=true`), writes the boot command
@@ -446,20 +450,31 @@ What the spawn does:
 
 What you experience depends on the display mode — choose deliberately:
 
-**Display-handoff (default: `PASSTHROUGH_PCI_DEVICES="01:00.0"` — the GPU):**
-spawn hands the GPU to the child — the screen blanks at child boot, then the
-**child owns the display** and its boot messages scroll. This is the
-Qubes-style takeover: the child IS the machine; the host is a headless
-launch-pad (SSH is the host's control channel — verify it is up BEFORE the
-handoff). On child exit the device returns and udev rebinds the driver.
-Append the USB controller for USB-root child deployments
-(`PASSTHROUGH_PCI_DEVICES="01:00.0 00:14.0"`) — the child then also gets
-keyboard/mouse/SD reader. Marked FIRST-SPAWN VALIDATION: the multikernel
-core's handling of bound devices at handoff is unproven until the first
-real spawn — `SPAWN_KEEP_BOUND=true` (default) keeps host drivers bound
-and lets the core manage the handoff itself.
+**Display-handoff (`CHILD_DEVICES` has the GPU, and the USB controllers for
+the keyboard):** the child takes over the screen and the keyboard. This is
+the Qubes-style takeover: the child IS the machine; the host is a headless
+launch-pad. Selecting everything is fine: the launch leaves out what the
+host needs for itself (the controller of its own disk; its network adapter
+when screen or keyboard go) and says so.
 
-**Headless-child (`PASSTHROUGH_PCI_DEVICES=""` or any non-GPU slot):** the
+1. `sudo mkultra launch` asks once, then closes the host's desktop. A
+   graphics card cannot be taken from under one. The rest runs on its own
+   (`journalctl -u mkultra-handover`), so the closing terminal does no harm.
+2. The child gets the devices and lights the screen: its boot messages, then
+   a login prompt (user `agent`).
+3. If the child has no picture within `CHILD_SCREEN_WAIT` seconds, or does
+   not prove its sandbox, it is stopped, the host takes every device back and
+   starts its desktop again.
+4. **Ctrl+Alt+Del on the child's keyboard** ends the child, and the host's
+   desktop comes back. Over SSH: `sudo mkultra stop`.
+
+The child image holds drivers and firmware for the devices it was built for.
+If the selection changed since, or an older version built the image, the
+launch builds it again first and keeps the password. Some graphics cards
+(mostly AMD) cannot be reset by software; such a card may stay dark until the
+machine is restarted, whichever side had it last.
+
+**Headless-child (`CHILD_DEVICES=""` or no GPU in it):** the
 child has NO display device — its boot messages go nowhere visible. The
 host keeps the GPU and its session; you interact with the child through the
 tools that reach it (instance sysfs status; a future serial/vsock console).
@@ -476,10 +491,8 @@ baseline, and child instance states — any violation triggers the response
 layer (auto-destroy → preserve → forensic → relaunch).
 
 ```bash
-sudo cp detection/mkultra-watch.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now suspicious-watch
-journalctl -u suspicious-watch -f          # watch it work
+systemctl status mkultra-watch          # the installer sets it up
+journalctl -u mkultra-watch -f          # watch it work
 ```
 
 Module-signing enforcement chain (honest summary): enforcement is the kernel
@@ -518,7 +531,7 @@ next command on failure. What each check covers:
    host-side stop).
 2. **FSV-2 sysfs API**: instance status=running + config present = the core
    accepted the DT; a FAIL names the dmesg command that identifies the
-   rejected field (fix = the single DT heredoc in spawn-child-instance.sh).
+   rejected field (kerf writes the device tree; `sudo mkultra doctor` checks its version).
 3. **FSV-3 GPU handoff**: driver release verified via sysfs (unbound = child
    owns the device); `SPAWN_KEEP_BOUND=true` documented bypass.
 4. **FSV-4 USB handoff/reclaim**: input-device count delta vs the
@@ -535,15 +548,16 @@ cat /proc/sys/kernel/tainted        # must be 0 — ALWAYS
 
 # On the CHILD:
 cat /proc/sys/kernel/tainted        # 12288 with nvidia-open-dkms loaded
-mount | grep -E "sdb|nvme"          # child sees only its own disk
+mount | grep -E "sdb|nvme"          # child on a disk: only its own; in memory: nothing
 ls /dev/sda 2>&1                    # No such file — host NVMe invisible
 ```
 
 | Invariant | Enforcement |
 |-----------|-------------|
-| Host taint = 0 forever | Host loads nouveau only; NVIDIA modules live only in the child; child is ephemeral |
-| Child cannot reach host data | Host NVMe never in the passthrough list; separate physical disks |
-| Untrusted code cannot persist | Child root is ephemeral; user data lives on a separate partition the host can inspect |
+| Host taint = 0 forever | Host loads nouveau only; NVIDIA modules live only in the child |
+| Child cannot reach host data | Host disks are never handed over; the child runs from its own memory or from a disk of its own |
+| Untrusted code cannot persist | In-memory child: nothing outlives a stop except what you `fetch`. Child on a disk: the agent can write only its work folder (`/data/workspace`), which **does** persist, also over a rebuild, and its home, which a rebuild replaces, and so would a change made by root in the child |
+| The agent stays in its sandbox | Triple lock inside the child (`child/sandbox.py`), proven at boot, before each session and every five minutes: `sudo mkultra audit` |
 | Memory corruption cannot cross kernels | Boot-time ZONE_MOVABLE reservation + baseline pool, verified by spawn preflight |
 | Devices cannot DMA across boundaries | IOMMU (VT-d/AMD-Vi) + per-device passthrough list |
 
@@ -564,7 +578,7 @@ ls /dev/sda 2>&1                    # No such file — host NVMe invisible
 | `Waiting 10 seconds for device /dev/mapper/root` loop at boot | Initramfs lacks modules or cmdline is broken | Boot a prior kernel, fix options line, rebuild initramfs (section 5.2, 6) |
 | `mkinitcpio -g` says "must be writable" / "not a directory" | Target path confusion — `-g` wants the exact initrd file path | `sudo mkinitcpio -g /boot/<machine-id>/7.0.0-mk2-g<hash>/initrd` |
 | `ERROR: '/lib/modules/<ver>' is not a valid kernel module directory` | Running mkinitcpio against a version whose modules are absent | Rebuild against the running kernel or the path that exists (`ls /lib/modules/`) |
-| Child boot: status never becomes running | DT field rejected by multikernel core | `dmesg | grep -i multikernel` names the field; adjust the DT heredoc in spawn-child-instance.sh |
+| Child boot: status never becomes running | DT field rejected by multikernel core | `dmesg | grep -i multikernel` names the field; `sudo mkultra doctor` checks that kerf fits the kernel |
 | `mkinitcpio -g` rejects a `mk-7.0.0-g4...`-style argument | `-g` requires the full initrd file path, not a kernel-name shorthand | `sudo mkinitcpio -g /boot/<machine-id>/7.0.0-mk2-g<hash>/initrd` |
 | virt-manager Memory change will not apply | VM allocation is a cold change | Power the VM OFF fully, set the allocation, then start it — rebooting the guest is not sufficient |
 
@@ -578,17 +592,17 @@ Framework reference: https://github.com/loudmumble/cbpi-sus-pub
 | CBPI vulnerability class | This deployment's enforcement |
 |--------------------------|-------------------------------|
 | Compositional Boundary Precedence Inversion (config claims a boundary it cannot enforce) | Every boundary here is claim-then-verify: the spawn preflight aborts when ZONE_MOVABLE cannot cover the child; `CHILD_ROOT_DEVICE` must exist as a block device; config completeness is validated in the final phase |
-| Dual-Master Agentic Paradox (split brain/cloud trust) | The child has `private-network=yes` by default — no remote master; the host kernel is the single local trust root |
-| Identity-collision attacks (UID == UID across a soft boundary) | Separate kernels: the child's UID space cannot collide with the host's because there is no shared kernel to arbitrate — plus `private-users=pick` inside the child |
-| Privilege escalation | `capability=none` in the nspawn blueprint (child rootfs hardening); unsigned module loading monitored and blocked on the host |
-| Persistence after compromise | Child root is ephemeral by design; destroy = `boot-instance.sh --destroy` (graceful `shutdown` control write, overlay-remove fallback); taint dies with the child |
+| Dual-Master Agentic Paradox (split brain/cloud trust) | The agent has a private network namespace with a loopback device only, and its model runs in the child or on this host — `mkultra endpoint` accepts no other address, so there is no remote master |
+| Identity-collision attacks (UID == UID across a soft boundary) | Separate kernels: the child's UID space cannot collide with the host's because there is no shared kernel to arbitrate — plus `--private-users=pick` for the agent inside the child, so it is not even that child's UID 1000 |
+| Privilege escalation | `--drop-capability=all`, `--no-new-privileges=yes` and a syscall deny list for the agent; the child kernel is locked down and takes signed modules only; unsigned module loading is monitored on the host |
+| Persistence after compromise | In-memory child: its root is unpacked anew at every start. Child on a disk: its root persists until you rebuild it (`install-child-kernel.sh`), so rebuild it after a compromise. Destroy = `sudo mkultra stop --all`; taint dies with the child |
 | Memory-layer boundary inversion | `movablecore=` boot reservation + baseline pool + preflight — after the baseline, the host allocator provably never owns child frames |
 
 Sovereign-runtime alignment (local-only master, transparent prompts,
 user-owned model weights) is preserved because the child is a full Linux
 userspace the user controls end-to-end — the framework's triple-lock
-(namespace virtualization, syscall filtering, read-only root) is expressed
-in the DT security block and hardened further by the fact that the isolation
+(namespace virtualization, syscall filtering, read-only root) is applied to
+the agent inside the child by `child/sandbox.py` and hardened further by the fact that the isolation
 substrate is the kernel boundary itself, not a process inside it.
 
 ---
@@ -628,7 +642,7 @@ the multikernel approach puts the isolation in the Linux kernel itself with
 no hypervisor layer — smaller trusted computing base, native performance.
 
 **Q: Can the child infect the host through the SD card?**
-A: The child's poisoned filesystem cannot leapfrog to the host: different
+A: A child in memory has no SD card or disk. With one: the child's poisoned filesystem cannot leapfrog to the host: different
 kernel, different partition, and (with leapfrog enabled) a different
 filesystem whose metadata the payload was not built for. The host may mount
 `/dev/sdb3` (user data) read-only for inspection — by design.
@@ -638,12 +652,13 @@ A: The response layer destroys the child, preserves user data, writes forensic
 logs, and (optionally) relaunches a clean child. Host state is untouched.
 
 **Q: Where do my files actually live?**
-A: `/dev/sdb3` — the persistent partition. Child rebuilds and destructions
+A: In memory, gone when the child stops: `mkultra launch --files DIR` brings
+files in and `mkultra fetch DIR` takes results out. For a child on a disk:
+`/dev/sdb3` — the persistent partition. Child rebuilds and destructions
 never touch it. Back it up from the host with `mount /dev/sdb3 /mnt/...`.
 
 **Q: Can I run this on a laptop?**
-A: Yes, if it meets section 3 (IOMMU-capable, 2 disks or a large SD card).
-The SD card path exists precisely for machines you cannot repartition.
+A: Yes, if it meets section 3 (IOMMU-capable). One disk is enough.
 
 **Q: What belongs in this repository — and what doesn't?**
 A: Curated documentation (`docs/`), scripts, and configuration. Raw session

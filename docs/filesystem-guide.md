@@ -1,9 +1,11 @@
 # Filesystem Guide
 
-> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build (`etc/reference-build.conf`); on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
+> **v2 note:** installation and operation are now `sudo ./install` and the `mkultra` command (see the README and docs/LAUNCH-RUNBOOK.md). Hardware values in this document describe the original 128 GB reference build; on any other machine the installer derives them from a scan. Commands below have been updated where they changed; background sections are kept for context.
 
 
 ## Overview
+
+**No second disk is needed.** By default the child's whole OS is in its own memory. This guide is only for the other choice, a child with a disk of its own.
 
 PROJ-MK-ULTRA supports multiple filesystems for child kernel instances. Each filesystem has different security properties, performance characteristics, and use cases.
 
@@ -13,7 +15,7 @@ PROJ-MK-ULTRA supports multiple filesystems for child kernel instances. Each fil
 - **IOMMU**: Intel VT-d or AMD-Vi enabled in BIOS/UEFI
 - **Kernel Parameters**: `intel_iommu=on` or `amd_iommu=on` in GRUB/bootloader
 - **VFIO Driver**: `modprobe vfio-pci` for device passthrough
-- **Multiple Disks**: Host disk + child disk (SD card or secondary drive)
+- **Only for a child on a disk**: a disk of its own beside the host's (SD card or secondary drive). A child in memory needs none
 
 ### Disk Identification
 ```bash
@@ -23,7 +25,7 @@ lsblk
 # Identify host disk (where / is mounted - DO NOT FORMAT)
 df -h /
 
-# Identify child disk (secondary - WILL BE FORMATTED)
+# Only for a child on a disk: identify it (secondary - WILL BE FORMATTED)
 # Typically /dev/sdb, /dev/sdc, etc.
 ```
 
@@ -37,7 +39,7 @@ CHILD_DATA_DEVICE="/dev/sdb3"    # For user data persistence
 
 ### Safety Notes
 - **Host disk is never formatted** - scripts auto-detect and exclude root device
-- **Child disk is destroyed** - all data will be lost
+- **A child disk, if you choose one, is erased** - all data will be lost
 - **User data persists** - `/dev/sdb3` survives child root rebuilds
 - **IOMMU boundary** - hardware-enforced isolation between host/child
 
@@ -186,36 +188,11 @@ A payload crafted to exploit ext4 metadata structures will fail on btrfs because
 
 ### Configuration
 
-In `proj-mk-ultra.conf`:
+In `/etc/mkultra/mkultra.conf` (for a child on a disk; pick another one than the host uses):
 ```
-CHILD_LEAPFROG_FS_ENABLE="true"
-CHILD_LEAPFROG_FS="btrfs"
-CHILD_LEAPFROG_ALT="xfs"
+CHILD_ROOT_FS="xfs"
+CHILD_DATA_FS="xfs"
 ```
-
-## Security Level Presets
-
-### Basic
-
-- Same filesystem for all partitions
-- No leapfrog
-- No cross-distro
-- Simplest configuration
-
-### Intermediate
-
-- Leapfrog enabled
-- User selects filesystems
-- No cross-distro
-- Good balance of security and complexity
-
-### Advanced
-
-- Leapfrog enabled
-- User selects filesystems for each generation
-- Cross-distro optional (recommended for maximum isolation)
-- btrfs snapshots optional (if using btrfs)
-- Maximum isolation and security
 
 ## Recommendations
 
@@ -223,25 +200,21 @@ CHILD_LEAPFROG_ALT="xfs"
 
 - Use **ext4** for host and child
 - Skip leapfrog (adds complexity)
-- Use **basic** security level
 
 ### For Security Researchers
 
 - Use **ext4** for host
 - Use **btrfs** for child (snapshots)
 - Enable leapfrog
-- Use **intermediate** or **advanced** security level
 
 ### For Testing
 
 - Use **ext4** for host
 - Use **f2fs** for SD card testing
 - Enable leapfrog if testing security features
-- Use **basic** or **intermediate** security level
 
 ### For Production
 
 - Use **ext4** or **xfs** for host
 - Use **btrfs** for child (rollback capability)
 - Enable leapfrog
-- Use **advanced** security level

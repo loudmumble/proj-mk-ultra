@@ -30,7 +30,7 @@ mk_require_root
 [ "${BTRFS_SNAPSHOT_ENABLE:-false}" = true ] || { mk_info "snapshots are disabled (BTRFS_SNAPSHOT_ENABLE=false in ${MK_CONF})"; exit 0; }
 mk_have btrfs || mk_die "btrfs-progs is not installed"
 DEV="${CHILD_ROOT_DEVICE:-}"
-[ "${CHILD_ROOT_MODE:-disk}" = disk ] && [ -b "${DEV}" ] || mk_die "no child root disk configured or present"
+[ "${CHILD_ROOT_MODE:-ram}" = disk ] && [ -b "${DEV}" ] || mk_die "no child root disk configured or present"
 [ "${CHILD_ROOT_FS:-}" = btrfs ] || mk_die "the child root is ${CHILD_ROOT_FS:-unknown}, not btrfs - snapshots are not available"
 if mountpoint -q "${MK_SYSFS}" 2>/dev/null && [ -n "$(mk_instances)" ]; then mk_die "a child instance exists - stop it first: sudo mkultra stop --all --release"; fi
 mk_dev_mounted "${DEV}" && mk_die "${DEV} is mounted - unmount it first"

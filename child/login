@@ -1,0 +1,4 @@
+#!/bin/sh
+# login shell of the user 'agent' in the child: straight into the sandbox.
+# sudo allows exactly this command, nothing else.
+exec sudo -n /usr/local/lib/mkultra/sandbox.py enter

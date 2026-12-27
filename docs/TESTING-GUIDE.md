@@ -23,9 +23,10 @@ The test is split into stages so a failure is easy to locate:
 - **Stage 1b - a full OS without a disk:** the child's whole operating system
   is held in its memory. No disk is erased and no device leaves the host, so
   this tests a real userspace (systemd, login) with the fewest moving parts.
-- **Stage 2 - real child:** give the child its own disk and OS, start it by
-  hand, log in; only then let the "isolated agent" boot entry start it.
-- **Stage 3 - GPU handoff (AMD Arch machine):** give the child the AMD GPU.
+- **Stage 2 - a child on a disk (optional):** only if the child should keep
+  its system between runs. Give it its own disk and OS, start it by hand, log in; only then let the "isolated agent" boot entry start it.
+- **Stage 3 - screen and keyboard:** give the child the GPU and the USB
+  controllers. Works with a child in memory: no second disk.
 
 At any point, if something fails: run `sudo mkultra report` and bring back the
 file it prints (see [Bringing results back](#bringing-results-back)). Your
@@ -42,11 +43,11 @@ usual system.
   your real hardware's IOMMU, firmware or devices.
 - 16 GB RAM or more, 4 or more CPU threads, 40 GB free disk space (the kernel
   build), internet access.
-- For stage 2: a spare disk the child can own - a USB 3 stick/SSD (32 GB+)
+- For stage 2 only, which is optional: a spare disk the child can own - a USB 3 stick/SSD (32 GB+)
   is fine for testing. **It will be erased.**
-- For stage 3: a way to reach the host while the GPU is gone. Either a second
-  GPU / integrated graphics for the host's screen, or a second computer you
-  can SSH from.
+- For stage 3: nothing more. Ctrl+Alt+Del on the child's keyboard ends the
+  child and brings the host's screen back, and so does a child that cannot
+  light the screen. A second computer with SSH is a useful extra.
 - About 1-3 hours for stage 1 (most of it is the kernel build).
 
 ### Rehearsing in a virtual machine (optional, untested by this project)
@@ -168,8 +169,6 @@ the project folder):
 
 ```
 $ git checkout -b mkultra-v2        # if not done yet
-$ git rm --cached --ignore-unmatch systemd/mk-baseline.service detection/suspicious-watch.service etc/proj-mk-ultra.conf etc/proj-mk-ultra.conf.example
-$ rm -f systemd/mk-baseline.service detection/suspicious-watch.service etc/proj-mk-ultra.conf etc/proj-mk-ultra.conf.example
 $ git add -A && git commit -m "PROJ-MK-ULTRA v2"
 $ git push -u origin mkultra-v2
 ```
@@ -220,7 +219,7 @@ Choose exactly this for the first test:
 | Step 1: IOMMU / Secure Boot / SSH | Only shown if relevant | Read, Enter |
 | Step 2 of 12: Packages | Packages it will install | **Yes** (1-10 min) |
 | Step 3 of 12: Build the multikernel kernel | Explanation | Enter |
-| Step 3: Which multikernel version | Kernel + kerf must match | **latest** |
+| Step 3: Which multikernel version | Kernel + kerf must match | **pinned** |
 | Step 3: Kernel source location | Where the source goes | Enter (default) |
 | Step 3: Kernel configuration | Base config | **running-local** (plug in the USB disk for stage 2 *before* this) |
 | Step 3: Review configuration? | menuconfig | **No** |
@@ -228,7 +227,7 @@ Choose exactly this for the first test:
 | Step 4 of 12: kerf | Installs the multikernel tool matching the kernel just built | Enter (about a minute) |
 | Step 5 of 12: CPU and memory split | Recommended split | **Use the recommendation** |
 | Step 6 of 12: Devices for the child | GPU/USB/NIC handoff | **Tick nothing**, Enter |
-| Step 7 of 12: Child disk | Disk for the child OS | **none** |
+| Step 7 of 12: Where the child OS lives | In memory, or on a disk of its own | **In memory** (then step 8 asks for the distribution and a password, 5-15 min) |
 | Step 9 of 12: Protection on the host | Watcher etc. | Leave the defaults, Enter |
 | Step 9: Default boot entry | Default in the boot menu | **Keep my current default** |
 | Step 10 | Installs files/services (no screen) | - |
@@ -282,8 +281,8 @@ Check these lines:
 
 - `Running kernel  ... (multikernel: yes)`
 - `IOMMU  active=yes` (if `no`: recheck the firmware IOMMU setting, section 1.
-  Not needed for stage 1. **Required for stages 2 and 3**: the child's disk
-  controller and GPU are devices, and the launch refuses to hand any device
+  Not needed for stage 1. **Required for stages 2 and 3**: a GPU, a USB
+  controller and the controller of a child's disk are devices, and the launch refuses to hand any device
   over without an active IOMMU, because the child could otherwise reach all
   host memory through it)
 
@@ -399,7 +398,7 @@ Menu "PROJ-MK-ULTRA is installed" → **Change settings**. Then:
 |---|---|
 | Step 5: CPU and memory split | Keep the current values - but the child needs about **4G or more** for this stage; choose "my own values" if it has less |
 | Step 6: Devices | Tick nothing |
-| Step 7: Child disk | **No child disk: a full child OS held in memory** |
+| Step 7: Where the child OS lives | **In memory** |
 | Step 8: Child operating system | Kali machine: **Kali Linux rolling**. Arch machine: **Arch Linux** |
 | Step 8: Child login password | a password you will remember (twice) |
 | Step 9: Protection profile | **Test** for the first boot (see below) |
@@ -412,13 +411,37 @@ $ sudo mkultra launch --console
 ```
 
 Press **Enter** for the login prompt `mkultra-agent login:`, log in as
-`agent`. `uname -r` shows the `-mkultra` kernel, `nproc` and `free -g` the
-child's CPUs and memory, `ip link` only `lo`. Leave with **Ctrl+]** then
-**.**, then:
+`agent`: you are in the agent's sandbox. `uname -r` shows the `-mkultra`
+kernel, `nproc` and `free -g` the child's CPUs and memory, `cat /proc/net/dev`
+only `lo`, and `touch /usr/x` fails with "Read-only file system". Leave with
+**Ctrl+]** then **.**, then:
 
 ```
+$ sudo mkultra audit
 $ sudo bash /opt/mkultra/scripts/first-spawn-validate.sh
 $ sudo mkultra stop --all --release
+```
+
+The last part of `mkultra audit`, "The agent's sandbox", must start with
+`PASS`. A line with `FAIL` there means the child refused to run the agent:
+bring back the report.
+
+Then the round trip with files:
+
+```
+$ mkdir ~/mk-in && echo hello > ~/mk-in/a.txt
+$ sudo mkultra launch --files ~/mk-in
+$ sudo mkultra console                 # as agent: cp /workspace/io/in/a.txt /workspace/io/out/b.txt
+$ sudo mkultra fetch ~/mk-out && cat ~/mk-out/b.txt
+$ sudo mkultra stop --all --release
+```
+
+And, with a model server such as Ollama running on this machine:
+
+```
+$ sudo mkultra endpoint set http://127.0.0.1:11434 --model NAME
+$ sudo mkultra launch
+$ sudo mkultra console                 # as agent: curl http://127.0.0.1:11434/v1/models
 ```
 
 3. Now switch the protection on and repeat step 2:
@@ -437,7 +460,9 @@ signed modules or the lockdown option - `sudo mkultra doctor` names it.
 
 ---
 
-## 5. Stage 2 - a real child with its own disk and OS
+## 5. Stage 2 (optional) - a child with its own disk and OS
+
+Skip this if the child runs in memory; nothing after it depends on it.
 
 1. Plug in the disk for the child (USB SSD/stick). Make sure it does not
    contain anything you need.
@@ -456,7 +481,7 @@ Menu "PROJ-MK-ULTRA is installed" → **Change settings**. Then:
 |---|---|
 | Step 5: CPU and memory split | Keep the current values (first line) |
 | Step 6: Devices | Tick nothing (stage 3 handles the GPU) |
-| Step 7: Child disk | **your USB disk** (check the size and model!) - the first line of this menu is "No child disk"; move down to the disk |
+| Step 7: Where the child OS lives | **your USB disk** (check the size and model!) - the first line of this menu is "In memory"; move down to the disk |
 | Step 7: Child filesystem | the "different from the host (recommended)" option |
 | Step 7: Child root size | Enter (20G) |
 | Step 7: ERASE /dev/sdX | type `WIPE-sdX` exactly as shown, Enter |
@@ -469,7 +494,7 @@ Menu "PROJ-MK-ULTRA is installed" → **Change settings**. Then:
 The child disk is added to the child's devices automatically (the child must
 own the disk it boots from, and with it the controller the disk is attached
 to). **If your keyboard or network is on that same controller**, the
-installer warns you and asks you to type `HEADLESS`. In that case either plug the child disk into a different USB
+installer says so and asks. In that case either plug the child disk into a different USB
 port/controller (a port on the other side of the case, or a USB-C port, is
 often a different controller - re-run the step and compare), or make sure SSH
 works first (section 2).
@@ -507,8 +532,10 @@ $ df -h /data       # the child's data partition
 ```
 
 Note: `agent` is an ordinary user without `sudo` - by design (root inside the
-child could attack the child's kernel, which is the isolation boundary). Log
-in as `root` on the console when you need to administer the child.
+child could attack the child's kernel, which is the isolation boundary). `root`
+is locked. To administer the child, stop it, give root a password of its own
+with `sudo mkultra child-passwd --root`, launch again and log in as `root` on
+the console.
 
 Leave the console with **Ctrl+]** followed by **.** (the child keeps running).
 `sudo mkultra console --log` shows the captured boot log without attaching.
@@ -543,8 +570,7 @@ Requirements before you start:
 
 - Stage 2 works on this machine.
 - `sudo mkultra detect` shows `IOMMU active=yes`.
-- You can reach the host another way: integrated graphics / a second GPU for
-  the host's display, **or** SSH from another computer (test it now:
+- Useful, not required: SSH from another computer (test it now:
   `ssh <user>@<ip>` from the other computer).
 - Arch: `sudo pacman -S --needed linux-firmware` (amdgpu firmware is copied
   into the child from the host).
@@ -554,12 +580,14 @@ Steps:
 1. `sudo bash ~/proj-mk-ultra/install` → **Change settings**.
 2. Step 6, Devices: tick the line `GPU: ... (amdgpu)`. The next screen shows
    the devices that must go with it (its HDMI/DP audio function) - Enter.
-3. Read the "AMD graphics card" screen. If the GPU drives your screen, the
-   installer asks you to type `HEADLESS`.
-4. Step 7: choose **Keep the current child disk**.
-5. Finish the screens, reboot, choose **PROJ-MK-ULTRA - isolated agent**.
-6. The host's screen goes dark when the child takes the GPU (if it was the
-   only GPU). From the second computer:
+   Tick the USB controllers too: without them you cannot type into the child.
+3. Read the "AMD graphics card" screen and the one that lists what the host
+   does without meanwhile.
+4. Step 7: keep the first line (**In memory**, or your current child disk).
+5. Finish the screens, reboot, choose **PROJ-MK-ULTRA - host only**, then
+   `sudo mkultra launch`.
+6. The desktop closes and the child's login appears on the screen. If it does
+   not, the desktop comes back by itself. To look from a second computer:
 
 ```
 $ ssh <user>@<ip>
@@ -571,7 +599,7 @@ $ sudo mkultra console
 In the child: `lspci -k | grep -A3 -i vga` should show `Kernel driver in use:
 amdgpu`, and a monitor plugged into that GPU shows the child's console.
 
-7. Give it back: `sudo mkultra stop --all --release`. **Known AMD
+7. Give it back: Ctrl+Alt+Del in the child, or `sudo mkultra stop`. **Known AMD
    limitation:** many AMD GPUs cannot be reset without a reboot, so the card
    may not return to the host until you reboot. That is expected.
 
@@ -616,7 +644,7 @@ Look at the first `✗` line in the output.
 | `kerf init failed`, other reasons | bring back the report - `kerf.log` in it has kerf's exact message |
 | `kerf init failed` + `Cannot allocate memory` | `sudo mkultra config set SMOKE_MEMORY 2G`, then `sudo mkultra smoke-test`; also `sudo mkultra pool probe` |
 | `kerf load failed` | Secure Boot on? (turn it off). Otherwise bring back the report. |
-| `went to 'failed' after start` / `did not become active` | Bring back the report (the child console log is in it). If you chose the *pinned* kernel, rebuild with *latest* (installer, step 3) - kernel and kerf versions must match. |
+| `went to 'failed' after start` / `did not become active` | Bring back the report (the child console log is in it). If you chose the *latest* kernel, rebuild with *pinned* (installer, step 3) - kernel and kerf versions must match. |
 | `busybox not found` | Kali: `sudo apt install busybox-static`; Arch: `sudo pacman -S busybox` |
 
 After a change, rerun just the test: `sudo mkultra smoke-test`.
