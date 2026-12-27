@@ -833,7 +833,18 @@ eq "default entry preset:NAME"       "$(pv DEFAULT)" "mkultra-preset-big"
 eq "default to a missing preset"     "$(pv DEFAULT_GONE)" ""
 eq "broken preset left out"          "$(pv AFTER_BROKEN)" "2"
 eq "skipped preset not the default"  "$(pv DEFAULT_BROKEN)" ""
-grep -q 'mkultra.preset' "${ROOT}/README.md" && grep -q 'mkultra.preset' "${ROOT}/docs/LAUNCH-RUNBOOK.md" && ok "boot-time choice documented" || bad "boot-time choice documented"
+for k in $(grep -o '^[A-Z_]*=' "${ROOT}/etc/mkultra.conf.example"); do grep -q "^| \`${k%=}\` |" "${ROOT}/docs/SETTINGS.md" || echo "${k%=}"; done > "${W}/undoc"
+eq "every setting is in SETTINGS.md" "$(cat "${W}/undoc")" ""
+( cd "${ROOT}"; python3 - README.md docs/*.md <<'PY'
+import os, re, sys
+def anchors(f): return {re.sub(r"[^\w\- ]", "", h.lower()).replace(" ", "-") for h in re.findall(r"^#+ (.+)$", open(f).read(), re.M)}
+bad = [f"{f}: {l}" for f in sys.argv[1:] for l in re.findall(r"\]\((?!http)([^)]+)\)", open(f).read())
+       for p, _, a in [l.partition("#")] for t in [os.path.normpath(os.path.join(os.path.dirname(f), p)) if p else f]
+       if not os.path.exists(t) or (a and a not in anchors(t))]
+print("\n".join(bad))
+PY
+) > "${W}/links"; eq "links in the documents lead somewhere" "$(cat "${W}/links")" ""
+grep -q 'mkultra.preset' "${ROOT}/docs/GUIDE.md" && ok "boot-time choice documented" || bad "boot-time choice documented"
 grep -q 'preset save NAME' <<< "$("${ROOT}/bin/mkultra" help)" && ok "help lists preset save" || bad "help lists preset save"
 
 echo "== Arch specifics =="

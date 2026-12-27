@@ -841,7 +841,7 @@ step_smoke() {
     if ui_run "Step 12 of ${TOTAL}: smoke test" "${MK_PREFIX}/bin/mkultra" smoke-test; then
         mark smoke
     else
-        ui_msg "$(T 12 'Smoke test failed')" "The child kernel did not start (the reason is in the output above). Nothing was handed over; the host is unaffected.\n\nPlease run:\n    sudo mkultra report\nand bring back the .tar.gz file it prints (under /root/).\n\nThings you can try first (docs/TESTING-GUIDE.md, 'If the smoke test fails'):\n  - 'cannot allocate memory':  sudo mkultra pool probe\n  - 'kernel image was rejected as unsigned':  turn Secure Boot off\n\nThen run  sudo bash ./install  again to retry."
+        ui_msg "$(T 12 'Smoke test failed')" "The child kernel did not start (the reason is in the output above). Nothing was handed over; the host is unaffected.\n\nPlease run:\n    sudo mkultra report\nand bring back the .tar.gz file it prints (under /root/).\n\nThings you can try first (docs/GUIDE.md, 'When something fails'):\n  - 'cannot allocate memory':  sudo mkultra pool probe\n  - 'kernel image was rejected as unsigned':  turn Secure Boot off\n\nThen run  sudo bash ./install  again to retry."
         exit 1
     fi
 }
