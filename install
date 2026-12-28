@@ -351,7 +351,7 @@ step_kernel() {
     [ "${MK_DRY_RUN:-0}" = 1 ] && flags+=(--dry-run)
     # stop before the long build when its result could not show the child's screen
     ! mk_kernel_dark none "$(plan_devices)" || flags+=(--need-screen)
-    kernel_changes kerf; KERNEL_TRIED=1
+    kernel_changes kerf
     ui_run "Step 3 of ${TOTAL}: building the multikernel kernel" bash "${SRC_ROOT}/pre-install/build-multikernel.sh" "${flags[@]}" \
         || { ui_msg "$(T 3 'Kernel build failed')" "The build stopped (see the last lines above).\n\nCommon causes: a missing package (re-run the installer - step 2 is skipped once done, so install it by hand), out of disk space, or 'required options missing' (choose 'running' instead of 'running-local'), or a 'latest' kernel that cannot give the child a screen (choose 'pinned').\n\n${FAILHINT}"; exit 1; }
     if [ "${MK_DRY_RUN:-0}" != 1 ]; then
@@ -366,10 +366,12 @@ step_kernel() {
 }
 
 # With --all-screens the devices come after the kernel, which was taken without
-# knowing them: ask again when its child could not light the screen chosen since
+# knowing them (a "latest" one may have been built without patches/0002): ask
+# again when its child could not light the screen chosen since
 kernel_recheck() {
-    [ -z "${KERNEL_TRIED:-}" ] && done_step kernel && mk_kernel_dark "${HOST_KERNEL_VERSION:-none}" "$(plan_devices)" || return 0
-    ui_msg "$(T 3 'Another kernel is needed')" "The kernel ${HOST_KERNEL_VERSION:-in use} was built before graphics drivers could start in a child, so the screen you just gave to the child would stay dark.\n\nThe kernel step comes again now. (To keep this kernel instead, cancel, and leave the graphics card out in the devices step.)"
+    # a dry run builds nothing, so its kernel stays the old one
+    [ "${MK_DRY_RUN:-0}" != 1 ] && done_step kernel && mk_kernel_dark "${HOST_KERNEL_VERSION:-none}" "$(plan_devices)" || return 0
+    ui_msg "$(T 3 'Another kernel is needed')" "The kernel ${HOST_KERNEL_VERSION:-in use} cannot start graphics drivers in a child, so the screen you just gave to the child would stay dark.\n\nThe kernel step comes again now. (To keep this kernel instead, cancel, and leave the graphics card out in the devices step.)"
     unmark kernel; step_kernel
     done_step kerf || step_kerf
 }
