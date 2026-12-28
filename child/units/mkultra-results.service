@@ -1,0 +1,15 @@
+[Unit]
+Description=PROJ-MK-ULTRA: the host saves the agent's results before the child ends
+# stopped before these at a shutdown
+After=mkultra-setup.service mkultra-broker.service
+RequiresMountsFor=/run/mkultra/io
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/lib/mkultra/sandbox.py end
+TimeoutStopSec=960
+
+[Install]
+WantedBy=multi-user.target

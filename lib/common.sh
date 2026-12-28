@@ -198,6 +198,9 @@ mk_config_defaults() {
     : "${CHILD_AUDIT_WAIT:=120}"            # seconds a launch waits for the child's sandbox audit
     : "${MODEL_ENDPOINT:=}"                 # "" | child | http://127.0.0.1:PORT | unix:/path (mkultra endpoint)
     : "${MODEL_NAMES:=}"
+    : "${RESULTS_SAVE:=true}"           # save the results of a child in memory when it ends
+    : "${RESULTS_DIR:=}"                # "" = mkultra-results in the home folder of RESULTS_USER
+    : "${RESULTS_USER:=}"               # who gets them (the installer: who ran it); "" = who calls sudo, else only root can read them, in MK_STATE/results
     : "${FETCH_MAX_MB:=1024}"
     : "${BTRFS_SNAPSHOT_ENABLE:=false}"
     : "${BTRFS_SNAPSHOT_KEEP:=5}"

@@ -409,16 +409,28 @@ mk_boot_entries_remove() {
     mk_ok "PROJ-MK-ULTRA boot entries removed"
 }
 
-# Next boot only: host-only entry (autolaunch safety net)
+# Next boot only: host-only entry (autolaunch safety net). MK_ONESHOT=1 then.
 mk_boot_oneshot_host() {
+    MK_ONESHOT=0
     mk_detect_load
     case "${DET_BOOTLOADER}" in
-        systemd-boot) bootctl set-oneshot mkultra-host.conf 2>/dev/null && mk_info "next boot: host-only entry (one time)" ;;
+        systemd-boot) bootctl set-oneshot mkultra-host.conf 2>/dev/null && MK_ONESHOT=1 && mk_info "next boot: host-only entry (one time)" ;;
         grub)
             local gr; gr=$(command -v grub-reboot || command -v grub2-reboot)
-            [ -n "${gr}" ] && grep -q '^GRUB_DEFAULT=saved' /etc/default/grub 2>/dev/null && "${gr}" mkultra-host 2>/dev/null && mk_info "next boot: host-only entry (one time)" ;;
+            [ -n "${gr}" ] && grep -q '^GRUB_DEFAULT=saved' /etc/default/grub 2>/dev/null && "${gr}" mkultra-host 2>/dev/null && MK_ONESHOT=1 && mk_info "next boot: host-only entry (one time)" ;;
     esac
     return 0
+}
+
+# Offer the restart into that entry. 1: not now.
+mk_restart_offer() {
+    echo
+    mk_info "this machine has to restart into the entry 'PROJ-MK-ULTRA - host only'. After that, run: sudo mkultra"
+    mk_is_tty && [ "${MK_DRY_RUN:-0}" != 1 ] && mk_confirm "Restart now? (save your work first)" n || return 1
+    mk_boot_oneshot_host
+    [ "${MK_ONESHOT}" = 1 ] || { mk_warn "choose 'PROJ-MK-ULTRA - host only' in the boot menu yourself (hold Space for systemd-boot, Shift or Esc for GRUB)"; sleep 5; }
+    systemctl reboot || { mk_err "the restart could not be started"; return 1; }
+    exit 0
 }
 
 # Hooks that keep entries and integrity baselines correct across updates

@@ -5,6 +5,7 @@ Runs as root in the child:
   setup   once at boot: work folder, model socket folder, kernel settings
   enter   run the audit, then a shell (or the command after --) as the agent
   audit   prove every rule from inside a sandbox and from outside it
+  end     at shutdown: stop the agent and wait until the host has its results
 
 The three locks of the SUSPICIOUS framework, all set by systemd-nspawn:
   identity     a user namespace picked at start; the agent's UID 1000 is an
@@ -20,6 +21,7 @@ import fcntl
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -31,6 +33,11 @@ RUN = "/run/mkultra"
 IO = f"{RUN}/io"
 HOME = f"{RUN}/home"
 MODEL_DIR = f"{RUN}/model"
+LINK_DIR = f"{RUN}/link"                # broker.py says there what the host does
+ENDING = f"{RUN}/ending"
+BROKEN = f"{RUN}/broken"                # an audit has failed
+HOLD = f"{LINK_DIR}/hold"               # what the host asked for, and the answers
+HELD = f"{RUN}/held"
 AUDIT_FILE = f"{RUN}/audit"
 LOCK_FILE = f"{RUN}/sandbox.lock"
 PROBE_SECONDS = 90
@@ -90,7 +97,9 @@ def setup():
     uid, gid = agent_ids()
     os.makedirs(IO, exist_ok=True)
     os.makedirs(MODEL_DIR, exist_ok=True)
-    os.chown(MODEL_DIR, uid, gid)
+    os.makedirs(LINK_DIR, exist_ok=True)
+    for folder in (MODEL_DIR, LINK_DIR):
+        os.chown(folder, uid, gid)
     if not os.path.ismount(IO):
         if not in_memory() and os.path.ismount("/data") and os.path.isdir(DISK_WORKSPACE) \
                 and not os.path.islink(DISK_WORKSPACE):
@@ -345,9 +354,7 @@ def check_child():
 
 def notes():
     """What is no fault of the sandbox but the host has to know."""
-    with open("/proc/mounts", encoding="utf-8") as src:
-        kinds = [line.split()[2] for line in src if line.split()[1] == IO]
-    if not in_memory() and kinds[-1:] == ["tmpfs"]:
+    if not in_memory() and work_in_memory():
         return ["  note  the work folder is in memory: there is no usable data partition"]
     return []
 
@@ -444,6 +451,7 @@ def save(text):
 
 
 def stop_everything():
+    write(BROKEN, "")
     for pid in list(sandboxed()):
         try:
             os.kill(pid, 9)
@@ -454,6 +462,124 @@ def stop_everything():
     subprocess.Popen(["systemd-run", "--quiet", "--on-active=10", "systemctl", "poweroff", "--no-wall"])
 
 
+# ------------------------------------------------------------------- hold ---
+# System calls in which a program waits for the one it starts, and cannot be
+# stopped itself: clone, fork, vfork, clone3 (x86-64). The other one can.
+STARTING = {"56", "57", "58", "435"}
+
+
+def moves(pid):
+    """Can a thread of this process still change anything?"""
+    for tid in os.listdir(f"/proc/{pid}/task"):
+        state = status_of(f"{pid}/task/{tid}").get("State", "?")[0]
+        if state in "TtZX":
+            continue
+        with open(f"/proc/{pid}/task/{tid}/syscall", encoding="ascii") as src:
+            if state != "D" or src.read().split()[0] not in STARTING:
+                return True
+    return False
+
+
+def go_on(stopped):
+    """Children first: a shell that finds its program stopped would take the
+    terminal back from it."""
+    def depth(pid):
+        steps = 0
+        while pid > 1:
+            pid, steps = parent(pid), steps + 1
+        return steps
+
+    for pid in sorted(stopped & set(sandboxed()), key=depth, reverse=True):
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGCONT)
+
+
+def freeze(stopped, seconds=15):
+    """Stop every program in a sandbox and note it in STOPPED; one that was
+    just being started is found in the next round."""
+    until = time.monotonic() + seconds
+    quiet = 0
+    while quiet < 2:
+        if time.monotonic() > until:
+            return False
+        moving = False
+        for pid in list(sandboxed()):
+            try:
+                if moves(pid):
+                    moving = True
+                    stopped.add(pid)
+                    os.kill(pid, signal.SIGSTOP)
+            except OSError:                     # it has ended meanwhile
+                moving = True
+        quiet = 0 if moving else quiet + 1
+        time.sleep(0.02)
+    return True
+
+
+def hold():
+    """The agent stands still while the host asks for it. Meanwhile no session
+    starts and no audit runs (one_at_a_time)."""
+    os.makedirs(HELD, exist_ok=True)
+    answered, stopped = set(), set()
+    with one_at_a_time():
+        try:
+            while names := set(os.listdir(HOLD)):
+                if names - answered:
+                    # an agent with sudo has no sandbox to be stopped in
+                    # (no audit runs meanwhile: what the last one found still counts)
+                    broken = os.path.exists(BROKEN)
+                    held = not broken and config().get("sandbox") != "off" and freeze(stopped)
+                    for name in names - answered:
+                        write(f"{HELD}/{name}.new", "broken" if broken else "held" if held else "no")
+                        os.rename(f"{HELD}/{name}.new", f"{HELD}/{name}")
+                    answered |= names
+                time.sleep(0.1)
+        finally:
+            for name in os.listdir(HELD):
+                os.unlink(f"{HELD}/{name}")
+            go_on(stopped)
+
+
+# -------------------------------------------------------------------- end ---
+def work_in_memory():
+    with open("/proc/mounts", encoding="utf-8") as src:
+        kinds = [line.split()[2] for line in src if line.split()[1] == IO]
+    return kinds[-1:] == ["tmpfs"]
+
+
+def end(start_wait=20, longest=900):
+    """What is in memory is gone after the shutdown, so the host, if it is
+    waiting for this moment, gets the time to copy the agent's results. It is
+    over when the host says that it has them on its disk."""
+    if os.path.exists(BROKEN):
+        console("MKULTRA: the sandbox did not hold - the host is not asked to save the results")
+        return
+    if not work_in_memory() or not os.path.exists(f"{LINK_DIR}/watched") or not os.listdir(f"{IO}/out"):
+        return
+    for _ in range(100):                        # nothing changes them any more
+        if not list(sandboxed()):
+            break
+        for pid in list(sandboxed()):
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+        time.sleep(0.05)
+    console("MKULTRA: the host is saving the agent's results")
+    write(ENDING, "")
+    last = time.monotonic() + longest
+    idle = time.monotonic() + start_wait
+    while time.monotonic() < min(idle, last):
+        busy = os.path.exists(f"{LINK_DIR}/taking")     # also what a person fetches meanwhile
+        if os.path.exists(f"{LINK_DIR}/taken") and not busy:
+            with open(f"{LINK_DIR}/taken", encoding="ascii") as src:
+                part = src.read() == "part"
+            console("MKULTRA: the host has the results" + (", without some that could not be read" if part else ""))
+            return
+        if busy:
+            idle = time.monotonic() + start_wait
+        time.sleep(0.2)
+    console("MKULTRA: the host did not save the results")
+
+
 def main():
     what = sys.argv[1] if len(sys.argv) > 1 else ""
     if os.geteuid() != 0:
@@ -462,13 +588,17 @@ def main():
         setup()
     elif what == "audit" and len(sys.argv) == 2:
         sys.exit(0 if audit() else 1)
+    elif what == "end" and len(sys.argv) == 2:
+        end()
+    elif what == "hold" and len(sys.argv) == 2:
+        hold()
     elif what == "enter":
         rest = sys.argv[2:]
         if rest and (rest[0] != "--" or len(rest) < 2):
             raise SystemExit("usage: sandbox.py enter [-- COMMAND [ARG]...]")
         sys.exit(enter(rest[1:] or ["/bin/bash", "-l"]))
     else:
-        raise SystemExit("usage: sandbox.py setup | enter [-- COMMAND [ARG]...] | audit")
+        raise SystemExit("usage: sandbox.py setup | enter [-- COMMAND [ARG]...] | audit | hold | end")
 
 
 if __name__ == "__main__":

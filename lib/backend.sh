@@ -453,7 +453,9 @@ mk_child_wait_screen() { # NAME MARK
 
 # ---------------------------------------- does the child image fit? ---
 # 2: with screen.py, the drivers of the handed-over devices, NVIDIA's display module
-MK_CHILD_BUILD_VERSION=2
+# 4: waits at its end until the host has stored the results, and pauses the
+#    agent for the last copy before a stop
+MK_CHILD_BUILD_VERSION=4
 mk_child_image_misfit() { # "pci pci ..." -> the reason, and 0, when the child has to be built again for them
     local d miss=""
     case "${CHILD_ROOT_MODE:-ram}" in initramfs) return 1 ;; esac
@@ -461,15 +463,16 @@ mk_child_image_misfit() { # "pci pci ..." -> the reason, and 0, when the child h
     if [ "${CHILD_ROOT_MODE:-ram}" = ram ] && [ -f "$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}").old" ]; then
         echo "its last build was interrupted before its settings were saved"; return 0
     fi
-    [ -n "$1" ] || return 1
+    # without an image the launch says how to build one
+    [ -n "$1" ] || [ "${CHILD_ROOT_MODE:-ram}" != ram ] || [ -f "$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}")" ] || return 1
     if [ "${CHILD_ROOT_MODE:-ram}" = ram ]; then
         # /dev/disk names and the like were resolved by the caller
         for d in $1; do case " ${CHILD_BUILT_FOR:-} " in *" ${d} "*) ;; *) miss+="${d} " ;; esac; done
     fi
     if [ "${CHILD_BUILD_VERSION:-0}" -lt "${MK_CHILD_BUILD_VERSION}" ] 2>/dev/null; then
         # a child on a disk has all drivers; only the screen needs the new parts
-        [ "${CHILD_ROOT_MODE:-ram}" = ram ] || [ -n "$(mk_screens_in "$1")" ] || return 1
-        echo "it was built by an older version, which did not prepare a child for its own screen and devices"; return 0
+        [ "${CHILD_ROOT_MODE:-ram}" = ram ] || { [ "${CHILD_BUILD_VERSION:-0}" -lt 2 ] && [ -n "$(mk_screens_in "$1")" ]; } || return 1
+        echo "it was built by an older version, which lacks parts that this one needs"; return 0
     fi
     [ -n "${miss}" ] || return 1
     echo "it has no drivers for ${miss% }"
@@ -495,6 +498,9 @@ mk_gpus_without_driver() { # "pci pci ..."
     for d in $1; do if mk_is_gpu "${d}" && [ -z "$(mk_gpu_driver "${d}")" ]; then out+="${d} "; fi; done
     echo "${out% }"
 }
+# A new kernel: also a child whose settings the installer may bring back (its
+# marks os-was-SYSTEM-VERSION) has the modules of the one before
+mk_child_was_outdated() { [ ! -f "${MK_STATE}/install.state" ] || sed -i 's/^\(os-was-[a-z]*\)-[0-9]*=done$/\1-0=done/' "${MK_STATE}/install.state"; }
 # A kernel without the driver ('running-local' leaves out what was not loaded)
 # gets it: the same configuration, built again on top of the last build.
 mk_kernel_add_gpu() { # PCI...
@@ -504,6 +510,7 @@ mk_kernel_add_gpu() { # PCI...
     bash "${MK_ROOT}/pre-install/build-multikernel.sh" --base running || { mk_err "the kernel could not be built"; return 1; }
     mk_load_config
     mk_config_set CHILD_BUILD_VERSION 0         # the child has the modules of the kernel before
+    mk_child_was_outdated
     [ ! -f "${MK_BOOT_ENV}" ] || mk_boot_entries_write || mk_warn "boot entries not refreshed: sudo mkultra boot-entries refresh"
     if [ -n "$(mk_gpus_without_driver "$*")" ]; then mk_err "the new kernel still has no driver for $*"; return 1; fi
     mk_ok "the kernel has the driver now. Restart, choose 'PROJ-MK-ULTRA - host only', and run: sudo mkultra launch"
@@ -1254,6 +1261,7 @@ mk_child_install_sandbox() { # ROOT ram|disk
     for u in "${src}"/units/*; do
         f="$(basename "${u}")"; want=multi-user; [[ "${f}" == *.timer ]] && want=timers
         install -m 0644 "${u}" "${r}/etc/systemd/system/${f}" || return 1
+        grep -q '^\[Install\]' "${u}" || continue
         ln -sfn "../${f}" "${r}/etc/systemd/system/${want}.target.wants/${f}" || return 1
     done
     if [ "${state}" = on ]; then
@@ -1296,7 +1304,7 @@ mk_child_install_sandbox() { # ROOT ram|disk
 mk_py() { # SCRIPT ARGS... - with a python3 that is not influenced by the caller
     local p
     for p in /usr/bin/python3 "${MK_PREFIX}/venv/bin/python3" "$(command -v python3 2>/dev/null)"; do
-        [ -n "${p}" ] && [ -x "${p}" ] && { ${MK_PY_TIMEOUT:+timeout "${MK_PY_TIMEOUT}"} "${p}" -I -B "$@"; return; }
+        [ -n "${p}" ] && [ -x "${p}" ] && { ${MK_PY_TIMEOUT:+timeout --foreground "${MK_PY_TIMEOUT}"} "${p}" -I -B "$@"; return; }
     done
     mk_err "python3 is missing"; return 127
 }
@@ -1362,7 +1370,10 @@ mk_child_wait_audit() { # NAME [MARK of the run that is meant]
                 elif [ "${CHILD_SANDBOX:-}" = off ]; then mk_warn "sandbox: $(head -n 1 <<< "${text}")"
                 else mk_err "the child has no agent sandbox, but this host expects one (CHILD_SANDBOX=${CHILD_SANDBOX:-})"; return 1; fi
                 if mk_child_volatile_note "${text}"; then
-                    mk_warn "the child found no usable data partition: the agent's work is in memory and is gone at a stop, unless you fetch it"
+                    mk_warn "the child found no usable data partition: the agent's work is in memory and is gone at a stop. $([ "${RESULTS_SAVE}" = true ] && echo "'sudo mkultra stop' saves the results first" || echo "Take the results before: sudo mkultra fetch DIR")"
+                    # not a reason to erase its system and build it again unasked
+                    [ "${CHILD_ROOT_MODE:-ram}" = ram ] || [ "${CHILD_BUILD_VERSION:-0}" -ge "${MK_CHILD_BUILD_VERSION}" ] \
+                        || mk_warn "this child was built by an older version: when it shuts itself down, nothing is saved. End it with 'sudo mkultra stop', or build it again: sudo bash ${MK_ROOT}/pre-install/install-child-kernel.sh"
                     mk_run_note volatile "${name}" "${mark}"
                 else mk_run_note ondisk "${name}" "${mark}"; fi
                 return 0 ;;
@@ -1875,8 +1886,8 @@ _mk_launch_start() {
                 else mk_err "the child could NOT be stopped - try again: sudo mkultra stop ${name}"; fi
                 return 1
             fi
-            mk_guard_start "${name}" "${mark}"
         fi
+        mk_guard_start "${name}" "${mark}"
         trap - INT TERM; eval "${traps}"
         if [ -n "${attach}" ] && mk_is_tty; then mk_console_attach "${name}" || true; fi
     fi
@@ -1884,19 +1895,94 @@ _mk_launch_start() {
     return 0
 }
 
+# ------------------------------------------------- the agent's results ---
+# The work of an agent whose child is in memory ends with it, so it is copied
+# first: before a stop, and when the child shuts itself down (mk_guard_run).
+mk_results_in_memory() { # NAME
+    [ -n "${CHILD_SANDBOX:-}" ] && [ "$1" != mkultra-smoke ] && [ "$(mk_instance_status "$1")" = active ] || return 1
+    # when it cannot be told, a copy too many does no harm
+    local rc=0; mk_work_volatile "$1" || rc=$?
+    [ "${rc}" != 1 ]
+}
+# To RESULTS_USER, else to who called sudo. Without either they are unpacked as
+# 'nobody' into a folder that only root can open: never as root.
+# LAST: the child is ended next, so the agent is paused first.
+# 0 saved or nothing there, 4 saved but not all of it, 6 saved, but the agent
+# was not paused, 3 refused, 1 not saved
+mk_results_save() { # NAME MARK [last]
+    local id out user="${RESULTS_USER:-}" uid="" gid="" dir="${RESULTS_DIR:-}" rc=0 folder
+    id="$(mk_instance_id "$1")"; [[ "${id}" =~ ^[0-9]+$ ]] && [[ "${FETCH_MAX_MB}" =~ ^[1-9][0-9]{0,6}$ ]] || return 1
+    user="${user:-${SUDO_USER:-}}"
+    if [ -n "${user}" ] && uid="$(id -u "${user}" 2>/dev/null)" && [ "${uid}" != 0 ]; then
+        gid="$(id -g "${user}")"; dir="${dir:-$(getent passwd "${user}" | cut -d: -f6)/mkultra-results}"
+    else
+        [ -z "${RESULTS_USER:-}${dir}" ] || mk_warn "RESULTS_USER='${RESULTS_USER:-}' is no ordinary user of this host - the results go to ${MK_STATE}/results"
+        uid=""; dir="${MK_STATE}/results"
+    fi
+    # child-link.py becomes that user before it writes anything
+    # and no child holds up its own end: the units that stop one wait 600 s in all
+    out="$(MK_PY_TIMEOUT="${3:+${MK_SAVE_LONGEST:-420}}" MK_SAVE_RUN="${MK_RUN}/run-$1 $2" SUDO_UID="${uid}" SUDO_GID="${gid}" mk_py "${MK_ROOT}/lib/child-link.py" save "${id}" "${dir}" "${FETCH_MAX_MB}" ${3:+last})" || rc=$?
+    folder="$(head -n 1 <<< "${out}")"
+    case "${rc}" in
+        5|6) [ -z "${folder}" ] || [ -n "${uid}" ] || rmdir "${folder}" 2>/dev/null     # an empty one
+             if [ -z "${folder}" ] || [ ! -d "${folder}" ]; then mk_info "the agent left no results"; [ "${rc}" = 6 ] || rc=0; return "${rc}"; fi ;;
+    esac
+    case "${rc}" in
+        0|4|6) mk_ok "the agent's results are in ${folder} ($(tail -n 1 <<< "${out}")). They were made by the agent: look at them before you run or open anything"
+             echo "${folder}" > "${MK_STATE}/last-results"
+             return "${rc}" ;;
+        3) return 3 ;;
+        124) mk_warn "the copy took too long and was given up; what had arrived is in ${dir}" ;;
+    esac
+    return 1
+}
+
 # While the child has the screen nobody can type on the host: when the child
 # ends by itself (Ctrl+Alt+Del on its keyboard, shutdown, a crash), this gives
-# the screen and the rest back.
+# the screen and the rest back. And a child in memory that shuts down waits
+# for this to save the agent's results.
 mk_guard_start() { # NAME MARK
     mk_have systemd-run || return 0
+    [ -f "${MK_HANDOVER}" ] || { [ "${RESULTS_SAVE}" = true ] && mk_results_in_memory "$1"; } || return 0
     systemctl stop mkultra-guard.service 2>/dev/null
     systemctl reset-failed mkultra-guard.service 2>/dev/null
-    systemd-run --quiet --collect --unit=mkultra-guard "${MK_ROOT}/bin/mkultra" _guard "$1" "$2" 2>/dev/null \
-        || mk_warn "nothing watches for the end of the child: give the screen back over SSH with: sudo mkultra stop ${1}"
+    systemd-run --quiet --collect --unit=mkultra-guard --setenv=SUDO_USER="${SUDO_USER:-}" "${MK_ROOT}/bin/mkultra" --conf "$(readlink -f "${MK_CONF}")" _guard "$1" "$2" 2>/dev/null && return 0
+    [ ! -f "${MK_HANDOVER}" ] || mk_warn "nothing watches for the end of the child: give the screen back over SSH with: sudo mkultra stop ${1}"
 }
 mk_guard_run() { # NAME MARK
-    local i
-    while [ "$(mk_run_mark "$1")" = "$2" ] && [ "$(mk_instance_status "$1")" = active ]; do sleep 2; done
+    local i id rc save="" watch="" since=0 failed=0
+    [ "${RESULTS_SAVE}" = true ] && mk_results_in_memory "$1" && save=1
+    id="$(mk_instance_id "$1")"
+    while [ "$(mk_run_mark "$1")" = "$2" ] && [ "$(mk_instance_status "$1")" = active ]; do
+        if [ -n "${watch}" ] && ! kill -0 "${watch}" 2>/dev/null; then
+            if wait "${watch}"; then
+                mk_info "$1 is shutting down - saving the agent's results"
+                # the child waits a while for another try
+                for (( i=1; i<=3; i++ )); do
+                    # with the settings of now, also when one was taken out: who gets the results may have changed
+                    rc=0; ( unset RESULTS_SAVE RESULTS_DIR RESULTS_USER FETCH_MAX_MB; mk_load_config; [ "${RESULTS_SAVE}" = true ] || exit 7; mk_results_save "$1" "$2" ) || rc=$?
+                    [ "${rc}" = 1 ] && [ "${i}" -lt 3 ] && [ "$(mk_run_mark "$1")" = "$2" ] && [ "$(mk_instance_status "$1")" = active ] || break
+                    mk_warn "that did not work - trying again"; sleep "${MK_GUARD_POLL:-2}"
+                done
+                case "${rc}" in
+                    0) ;;
+                    7) mk_info "not saved: RESULTS_SAVE was turned off" ;;
+                    4) mk_err "some of the agent's results could not be read (see above)" ;;
+                    *) mk_err "the agent's results could not be saved" ;;
+                esac
+                save=""
+            elif [ $(( SECONDS - since )) -gt 60 ]; then failed=0
+            # a child built before this, or one that does not answer now: less often
+            else failed=$(( failed + 1 )); fi
+            watch=""
+        fi
+        if [ -n "${save}" ] && [ -z "${watch}" ] && { [ "${failed}" -lt 10 ] || [ $(( SECONDS - since )) -ge "${MK_GUARD_RETRY:-30}" ]; }; then
+            mk_py "${MK_ROOT}/lib/child-link.py" watch "${id}" 2>/dev/null & watch=$!; since="${SECONDS}"
+        fi
+        sleep "${MK_GUARD_POLL:-2}"
+    done
+    [ -z "${watch}" ] || kill "${watch}" 2>/dev/null
+    [ -f "${MK_HANDOVER}" ] || return 0
     sleep 1         # its last console lines
     mk_info "$1 has ended - the host takes its devices back"
     # nobody can type on this host until that has worked: do not give up at once

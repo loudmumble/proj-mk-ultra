@@ -1,0 +1,9 @@
+[Unit]
+Description=PROJ-MK-ULTRA: pause the agent while the host takes its last copy
+Requires=mkultra-setup.service
+After=mkultra-setup.service
+# asked for again and again, it must still answer
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/lib/mkultra/sandbox.py hold

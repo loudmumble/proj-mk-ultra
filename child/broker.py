@@ -6,6 +6,8 @@ outside the agent's sandbox. It only answers: the host dials.
   1001  results   one tar of the output folder, then the connection ends
   1002  model     carries one request of the agent to the host's relay
   1003  status    the last result of the sandbox audit, and of the screen
+  1004  ending    says when the child shuts down and waits for its results to be saved
+  1005  hold      pauses the agent until the connection ends: the last copy before a stop
 The agent sees none of this, only the UNIX socket MODEL_SOCKET.
 """
 
@@ -16,6 +18,7 @@ import stat
 import sys
 import tarfile
 import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mkvsock  # noqa: E402
@@ -24,6 +27,15 @@ OUT_DIR = "/run/mkultra/io/out"
 AUDIT_FILE = "/run/mkultra/audit"
 SCREEN_FILE = "/run/mkultra/screen"
 MODEL_SOCKET = "/run/mkultra/model/model.sock"
+# between this program and 'sandbox.py end', which holds up the shutdown
+ENDING = "/run/mkultra/ending"
+LINK_DIR = "/run/mkultra/link"
+WATCHED, TAKING, TAKEN = (f"{LINK_DIR}/{name}" for name in ("watched", "taking", "taken"))
+# between this program and 'sandbox.py hold': one name for each request
+HOLD, HELD = f"{LINK_DIR}/hold", "/run/mkultra/held"
+KEPT = "kept-"          # in front of a request whose copy is made
+HOLD_WAIT = 120         # an audit or a new session may be under way
+HOLD_KEPT = 420         # after the copy: the host waits up to 300 s for its other commands before it ends this child
 MAX_DEPTH = 200         # folders inside each other; one file descriptor each
 
 
@@ -98,7 +110,104 @@ class Windowed:
         self._block(text.encode("utf-8", "replace")[:mkvsock.WINDOW])
 
 
+TAKERS = []
+TAKERS_LOCK = threading.Lock()
+
+
 def results(conn):
+    """The child may end once the host says that the copy is on its disk.
+    Only the copy it keeps by itself says so, not one that a person fetches."""
+    ending = os.path.exists(ENDING)
+    with TAKERS_LOCK:
+        TAKERS.append(conn)
+        mark(TAKING, True)
+    try:
+        send_results(conn)
+        said = conn.recv(1)
+        if ending and said in (b"a", b"p"):     # all, or all but what could not be read
+            mark(TAKEN, True, "all" if said == b"a" else "part")
+    finally:
+        with TAKERS_LOCK:
+            TAKERS.remove(conn)
+            if not TAKERS:
+                mark(TAKING, False)
+
+
+def mark(path, there, text=""):
+    try:
+        if there:
+            with open(f"{path}.new", "w", encoding="ascii") as out:
+                out.write(text)
+            os.rename(f"{path}.new", path)
+        else:
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+WATCHERS = []
+WATCHING = threading.Lock()                     # the list and its marker change together
+
+
+def ending(conn):
+    """The host waits here for the whole life of the child."""
+    with WATCHING:
+        WATCHERS.append(conn)
+        mark(WATCHED, True)
+    try:
+        while not os.path.exists(ENDING):
+            if select.select([conn], [], [], 0.5)[0]:
+                return                          # the host has gone
+        mkvsock.send_all(conn, b"E")
+        conn.recv(1)
+    finally:
+        with WATCHING:
+            WATCHERS.remove(conn)
+            if not WATCHERS:
+                mark(WATCHED, False)
+
+
+def hold(conn):
+    """The agent stands still from the answer "H" until the host has gone, or,
+    if the host has its copy and ends this child, for a little longer."""
+    name = os.urandom(8).hex()
+    mark(f"{LINK_DIR}/{name}", True)            # made there: 'hold' lists requests only
+    os.rename(f"{LINK_DIR}/{name}", f"{HOLD}/{name}")
+    try:
+        until = time.monotonic() + HOLD_WAIT
+        while not os.path.exists(f"{HELD}/{name}"):
+            if time.monotonic() > until or select.select([conn], [], [], 0.1)[0]:
+                return
+        with open(f"{HELD}/{name}", encoding="ascii") as src:
+            said = src.read()
+            if said != "held":
+                conn.sendall(b"B" if said == "broken" else b"N")
+                conn.recv(1)
+                return
+        conn.sendall(b"H")
+        if conn.recv(1) == b"k":
+            mark(f"{LINK_DIR}/{name}", True)
+            os.rename(f"{LINK_DIR}/{name}", f"{HOLD}/{KEPT}{name}")
+            conn.sendall(b"k")
+            time.sleep(HOLD_KEPT)
+    finally:
+        mark(f"{HOLD}/{KEPT}{name}", False)
+        mark(f"{HOLD}/{name}", False)
+
+
+def holds_left():
+    """By a broker that was started again. The host counts on what it was
+    promised: such a pause goes on for its time."""
+    for name in os.listdir(HOLD):
+        if name.startswith(KEPT):
+            later = threading.Timer(HOLD_KEPT, mark, (f"{HOLD}/{name}", False))
+            later.daemon = True
+            later.start()
+        else:
+            mark(f"{HOLD}/{name}", False)
+
+
+def send_results(conn):
     out = Windowed(conn)
     missed = []
     with tarfile.open(fileobj=out, mode="w|", format=tarfile.PAX_FORMAT) as tar:
@@ -293,7 +402,12 @@ def model(conn):
 
 def main():
     global AGENT_SIDE
-    services = [(mkvsock.PORT_RESULTS, results), (mkvsock.PORT_STATUS, status)]
+    for left in (WATCHED, TAKING, TAKEN):       # by a broker that was started again
+        mark(left, False)
+    os.makedirs(HOLD, exist_ok=True)
+    holds_left()
+    services = [(mkvsock.PORT_RESULTS, results), (mkvsock.PORT_STATUS, status), (mkvsock.PORT_ENDING, ending),
+                (mkvsock.PORT_HOLD, hold)]
     with open("/proc/cmdline", encoding="utf-8") as src:
         relayed = "mkultra.model=relay" in src.read().split()
     if relayed:

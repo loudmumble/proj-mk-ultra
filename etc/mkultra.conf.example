@@ -91,6 +91,9 @@ MODEL_ENDPOINT=""                # "" none | child (a model server inside the ch
                                  # http://127.0.0.1:PORT or unix:/path (a model server on this host).
                                  # Nothing beyond this machine is accepted.
 MODEL_NAMES=""                   # the models the agent may use there
+RESULTS_SAVE="true"              # copy the agent's results to the host when a child in memory ends
+RESULTS_DIR=""                   # where to; "" = the folder mkultra-results in the home of RESULTS_USER
+RESULTS_USER=""                  # who gets them (recorded by the installer); "" = who calls sudo
 FETCH_MAX_MB="1024"              # most that 'mkultra fetch' takes from the child
 
 # ---- Updates (all off by default) -------------------------------------------------------

@@ -239,6 +239,7 @@ grep -q 'smoke-test' <<< "$("${ROOT}/bin/mkultra" help)" && ok "help" || bad "he
 "${ROOT}/bin/mkultra" bogus >/dev/null 2>&1 && bad "unknown command fails" || ok "unknown command fails"
 
 echo "== units"
+grep -lE '^(After|Requires)=.*\.service' "${ROOT}"/child/units/*.path "${ROOT}"/child/units/*.timer && bad "child: a path or timer waits for a service (ordering cycle at boot)" || ok "child: paths and timers wait for no service"
 for u in "${ROOT}"/systemd/*.service "${ROOT}"/systemd/*.timer; do
     grep -q '^\[Unit\]' "${u}" && ok "$(basename "${u}")" || bad "$(basename "${u}")"
 done
@@ -543,7 +544,7 @@ X
     grep -q 'install-child-kernel.sh --ram' "${W}/ram0.out" && ok "missing image explains how to build it" || bad "missing image message" "$(cat "${W}/ram0.out")"
     ( CHILD_ROOT_MODE=ram; CHILD_INITRD_PATH="${W}/ram.img"; CHILD_RAMROOT_MIB=4000; CHILD_MEMORY=8G; mk_launch agent ) >/dev/null 2>&1 && bad "ram child needs enough memory" || ok "ram child needs enough memory"
     : > "${FAKE_KERF_LOG}"
-    ( CHILD_ROOT_MODE=ram; CHILD_INITRD_PATH="${W}/ram.img"; CHILD_RAMROOT_MIB=600; CHILD_MEMORY=8G; CHILD_DISK=/dev/disk/by-id/none-such; CHILD_LOCKDOWN=none; mk_launch agent ) > "${W}/ram1.out" 2>&1 && ok "ram child launches (no disk needed)" || bad "ram child launch" "$(tail -4 "${W}/ram1.out")"
+    ( CHILD_ROOT_MODE=ram; CHILD_INITRD_PATH="${W}/ram.img"; CHILD_BUILD_VERSION="${MK_CHILD_BUILD_VERSION}"; CHILD_RAMROOT_MIB=600; CHILD_MEMORY=8G; CHILD_DISK=/dev/disk/by-id/none-such; CHILD_LOCKDOWN=none; mk_launch agent ) > "${W}/ram1.out" 2>&1 && ok "ram child launches (no disk needed)" || bad "ram child launch" "$(tail -4 "${W}/ram1.out")"
     grep -q -- '--cmdline=console=mktty0 rdinit=/init rw mkultra.lockdown=off$' "${FAKE_KERF_LOG}" && ok "ram child cmdline has no root=" || bad "ram cmdline" "$(grep load "${FAKE_KERF_LOG}")"
     grep -q -- '--devices=none' "${FAKE_KERF_LOG}" && ok "ram child gets no devices" || bad "ram devices" "$(grep init "${FAKE_KERF_LOG}")"
     ( mk_stop_all release ) >/dev/null 2>&1
@@ -833,7 +834,18 @@ eq "default entry preset:NAME"       "$(pv DEFAULT)" "mkultra-preset-big"
 eq "default to a missing preset"     "$(pv DEFAULT_GONE)" ""
 eq "broken preset left out"          "$(pv AFTER_BROKEN)" "2"
 eq "skipped preset not the default"  "$(pv DEFAULT_BROKEN)" ""
-grep -q 'mkultra.preset' "${ROOT}/README.md" && grep -q 'mkultra.preset' "${ROOT}/docs/LAUNCH-RUNBOOK.md" && ok "boot-time choice documented" || bad "boot-time choice documented"
+for k in $(grep -o '^[A-Z_]*=' "${ROOT}/etc/mkultra.conf.example"); do grep -q "^| \`${k%=}\` |" "${ROOT}/docs/SETTINGS.md" || echo "${k%=}"; done > "${W}/undoc"
+eq "every setting is in SETTINGS.md" "$(cat "${W}/undoc")" ""
+( cd "${ROOT}"; python3 - README.md docs/*.md <<'PY'
+import os, re, sys
+def anchors(f): return {re.sub(r"[^\w\- ]", "", h.lower()).replace(" ", "-") for h in re.findall(r"^#+ (.+)$", open(f).read(), re.M)}
+bad = [f"{f}: {l}" for f in sys.argv[1:] for l in re.findall(r"\]\((?!http)([^)]+)\)", open(f).read())
+       for p, _, a in [l.partition("#")] for t in [os.path.normpath(os.path.join(os.path.dirname(f), p)) if p else f]
+       if not os.path.exists(t) or (a and (os.path.isdir(t) or a not in anchors(t)))]
+print("\n".join(bad))
+PY
+) > "${W}/links" || echo "the check itself failed" >> "${W}/links"; eq "links in the documents lead somewhere" "$(cat "${W}/links")" ""
+grep -q 'mkultra.preset' "${ROOT}/docs/GUIDE.md" && ok "boot-time choice documented" || bad "boot-time choice documented"
 grep -q 'preset save NAME' <<< "$("${ROOT}/bin/mkultra" help)" && ok "help lists preset save" || bad "help lists preset save"
 
 echo "== Arch specifics =="
@@ -1126,16 +1138,54 @@ rt() { ( MK_RUN="${W}/rt"; rm -rf "${MK_RUN}"; mkdir -p "${MK_RUN}"; CHILD_SANDB
     mk_run_note run agent A; "$@" ) 2>/dev/null; }
 rt_replaced() { MK_STOP_ONLY="agent|A"; mk_run_note run agent B; mk_instance_stop agent >/dev/null; echo "$?:$(cat "${MK_RUN}/calls" 2>/dev/null)"; }
 rt_same() { MK_STOP_ONLY="agent|A" mk_instance_stop agent >/dev/null; echo "$?:$(tr '\n' ' ' < "${MK_RUN}/calls")"; }
-rt_notes() { mk_run_note fetched agent A; mk_run_has fetched agent && echo yes; mk_run_note run agent B; mk_run_has fetched agent || echo no; }
+rt_notes() { mk_run_note volatile agent A; mk_run_has volatile agent && echo yes; mk_run_note run agent B; mk_run_has volatile agent || echo no; }
+# the child shuts down: its results are saved once, by whom and where to
+rt_guard() { mk_load_config() { RESULTS_SAVE=true RESULTS_DIR="" RESULTS_USER=nobody FETCH_MAX_MB=5; }; MK_GUARD_POLL=0.1; ( sleep 20; : > "${MK_RUN}/over" ) >/dev/null 2>&1 & MK_HANDOVER="${MK_RUN}/none"; CHILD_ROOT_MODE=ram; RESULTS_SAVE=true RESULTS_DIR="" RESULTS_USER=nobody SUDO_USER="" FETCH_MAX_MB=5; MK_STATE="${MK_RUN}"; n=0
+    mk_instance_id() { echo 1; }; getent() { echo "nobody:x:1:1::${MK_RUN}/home:/"; }; mk_instance_status() { [ -f "${MK_RUN}/over" ] && echo loaded || echo active; }
+    mk_py() { shift; echo "$1 ${3:-} ${SUDO_UID:-}" >> "${MK_RUN}/py"; case "$1" in watch) [ "$(grep -c watch "${MK_RUN}/py")" -gt 1 ] ;; save) : > "${MK_RUN}/over"; echo "/x/1"; echo "1 file(s)"; return "${code:-0}" ;; esac; }
+    code="$1"; mk_guard_run agent A >/dev/null; echo "$?:$(grep save "${MK_RUN}/py" | sed "s#${MK_RUN}##"):$(cat "${MK_RUN}/last-results" 2>/dev/null)"; }
 rt_proven() { mk_child_wait_audit() { echo asked >> "${MK_RUN}/asked"; return "${answer}"; }; answer=0; mk_child_proven agent; echo "$?"; answer=1; mk_child_proven agent; echo "$?:$(grep -c . "${MK_RUN}/asked")"; }
 rt_swapped() { mk_instance_status() { echo active; }; mk_child_status() { mk_run_note run agent B; echo "PASS 1 of 1"; }; CHILD_AUDIT_WAIT=2; mk_child_wait_audit agent A >/dev/null; echo "$?"; }
 rt_stopped() { mk_instance_status() { echo absent; }; gone="$1"; CHILD_AUDIT_WAIT=2; mk_child_wait_audit agent A >/dev/null; echo "$?"; }
 rt_relay() { : > "${MK_RUN}/relay.env"; systemctl() { [ "$1" = is-active ]; }; mk_relay_stop; echo "$?:$(ls "${MK_RUN}" | grep -c relay.env)"; }
 eq "a stop decided for one run spares its successor" "$(rt rt_replaced)" "1:"
 eq "a stop of the same run" "$(rt rt_same)" "0:kerf unload kerf delete "
-eq "a fetch counts for its own run only" "$(rt rt_notes | tr '\n' ' ')" "yes no "
+eq "a note counts for its own run only" "$(rt rt_notes | tr '\n' ' ')" "yes no "
+eq "a child that shuts down has its results saved, once" "$(rt rt_guard 0)" "0:save /home/mkultra-results $(id -u nobody):/x/1"
+eq "no results, no folder" "$(rt rt_guard 5)" "0:save /home/mkultra-results $(id -u nobody):"
 eq "a running child is asked for its audit every time" "$(rt rt_proven | tr '\n' ' ')" "0 1:2 "
 eq "the proof of a successor is not the proof of this launch" "$(rt rt_swapped)" "3"
+# who gets the results: 'to CID DIR MB [last]' as which user
+rt_owner() { MK_STATE="${MK_RUN}/state"; mkdir -p "${MK_STATE}"; FETCH_MAX_MB=5; RESULTS_USER="$1" SUDO_USER="$2" RESULTS_DIR="$3"; mk_instance_id() { echo 1; }
+    id() { case "$2" in ann) echo 1001 ;; bob) echo 1002 ;; root) echo 0 ;; *) return 1 ;; esac; }; getent() { echo "$2:x:1:1::/home/$2:/"; }
+    mk_py() { echo "$2 $4 ${SUDO_UID:-none}${6:+ $6}" >> "${MK_RUN}/py"; return 5; }; mk_results_save agent A last >/dev/null; echo "$?:$(sed "s#${MK_RUN}##" "${MK_RUN}/py")"; }
+eq "results: RESULTS_USER comes before who calls sudo" "$(rt rt_owner ann bob '')" "0:save /home/ann/mkultra-results 1001 last"
+eq "results: else who calls sudo"              "$(rt rt_owner '' bob '')" "0:save /home/bob/mkultra-results 1002 last"
+eq "results: root alone, not as root"          "$(rt rt_owner '' root /home/x)" "0:save /state/results none last"
+eq "results: an account that is gone is not replaced by another" "$(rt rt_owner carl bob /home/x)" "0:save /state/results none last"
+rt_again() { mk_load_config() { RESULTS_SAVE="${2:-true}"; }; MK_GUARD_POLL=0.1; MK_HANDOVER="${MK_RUN}/none"; CHILD_ROOT_MODE=ram; RESULTS_SAVE=true; mk_instance_id() { echo 1; }; mk_results_in_memory() { :; }; mk_py() { :; }
+    mk_instance_status() { [ -f "${MK_RUN}/over" ] && echo loaded || echo active; }; mk_results_save() { echo x >> "${MK_RUN}/n"; [ "$(wc -l < "${MK_RUN}/n")" -lt "${1:+$ok}" ] && return "${code}"; : > "${MK_RUN}/over"; return 0; }
+    code="$1" ok=2; [ "$1" = 1 ] || { ok=9; ( sleep 1; : > "${MK_RUN}/over" ) & }; mk_guard_run agent A >/dev/null; wc -l < "${MK_RUN}/n"; }
+rt_slow() { MK_STATE="${MK_RUN}"; FETCH_MAX_MB=5 RESULTS_USER="" SUDO_USER="" RESULTS_DIR="" MK_SAVE_LONGEST=1; mk_instance_id() { echo 1; }; mkdir -p "${MK_RUN}/lib"; echo 'import time; time.sleep(8)' > "${MK_RUN}/lib/child-link.py"; MK_ROOT="${MK_RUN}"
+    local t="${SECONDS}"; mk_results_save agent A last 2>&1 | grep -c 'took too long'; [ $(( SECONDS - t )) -lt 5 ] && echo quick; }
+eq "a copy before a stop has an end" "$(rt rt_slow | tr '\n' ' ')" "1 quick "
+eq "a save that fails at the end is tried again" "$(rt rt_again 1)" 2
+rt_late() { MK_GUARD_POLL=0.1; MK_HANDOVER="${MK_RUN}/none"; CHILD_ROOT_MODE=ram; RESULTS_SAVE=true RESULTS_USER=ann; mk_instance_id() { echo 1; }; mk_results_in_memory() { :; }; mk_py() { :; }
+    mk_instance_status() { [ -f "${MK_RUN}/over" ] && echo loaded || echo active; }; mk_results_save() { echo "$1 $2 ${RESULTS_USER}" >> "${MK_RUN}/n"; }
+    mk_load_config() { : > "${MK_RUN}/over"; RESULTS_USER=bob RESULTS_SAVE="${now}"; }; now="$1"; mk_guard_run agent A >/dev/null; cat "${MK_RUN}/n"; }
+eq "the settings at the end count: who gets them" "$(rt rt_late true)" "agent A bob"
+eq "the settings at the end count: turned off"    "$(rt rt_late false)" ""
+# a setting taken out of the file meanwhile, and a broker that is away for a while
+rt_gone() { mk_load_config() { : "${RESULTS_SAVE:=true}" "${RESULTS_USER:=}"; }; RESULTS_USER=ann; RESULTS_SAVE=true; MK_GUARD_POLL=0.05 MK_GUARD_RETRY=1 MK_HANDOVER="${MK_RUN}/none"; mk_instance_id() { echo 1; }; mk_results_in_memory() { :; }
+    mk_py() { echo x >> "${MK_RUN}/py"; [ "$(wc -l < "${MK_RUN}/py")" -gt 12 ]; }; mk_instance_status() { [ -f "${MK_RUN}/over" ] || [ "${SECONDS}" -gt "${until}" ] && echo loaded || echo active; }; until=$(( SECONDS + 15 ))
+    mk_results_save() { echo "to:${RESULTS_USER}" > "${MK_RUN}/n"; : > "${MK_RUN}/over"; }; mk_guard_run agent A >/dev/null; cat "${MK_RUN}/n"; }
+eq "a broker that was away is watched again, a recipient taken out gets nothing" "$(rt rt_gone)" "to:"
+rt_conf() { MK_CONF="${MK_RUN}/other.conf"; MK_HANDOVER="${MK_RUN}/h"; : > "${MK_HANDOVER}"; systemctl() { :; }; systemd-run() { echo "$*" > "${MK_RUN}/unit"; }; mk_have() { :; }; mk_guard_start agent A; sed "s#$(readlink -f "${MK_RUN}")#RUN#; s/.*bin.mkultra //" "${MK_RUN}/unit"; }
+eq "the guard uses the settings file of the launch" "$(rt rt_conf)" "--conf RUN/other.conf _guard agent A"
+eq "one that is refused is not"                  "$(rt rt_again 3)" 1
+rt_old() { mk_instance_status() { echo active; }; mk_child_status() { printf 'PASS 1 of 1\n  note  the work folder is in memory: x\n'; }; CHILD_ROOT_MODE=disk CHILD_BUILD_VERSION="$1" CHILD_AUDIT_WAIT=2; mk_child_wait_audit agent A 2>&1 | grep -c 'older version'; }
+eq "an older child on a disk that works in memory: said"  "$(rt rt_old 2)" 1
+eq "a current one: not"                                   "$(rt rt_old "${MK_CHILD_BUILD_VERSION}")" 0
 rt_undo() { mk_instance_stop() { return "${stuck}"; }; : > "${MK_RUN}/active-instance"; stuck=1; mk_run_undo agent A; echo "$?:$(ls "${MK_RUN}" | grep -c active-instance)"; stuck=0; mk_run_undo agent A; echo "$?:$(ls "${MK_RUN}" | grep -c active-instance)"; }
 rt_left() { : > "${MK_RUN}/relay.env"; systemctl() { [ "$1" = is-active ]; }; MODEL_ENDPOINT="" MODEL_NAMES=""; mk_relay_left_over && echo left; rm "${MK_RUN}/relay.env"; mk_relay_left_over || echo none; }
 rt_conf() { local i; MK_CONF="${MK_RUN}/c/x.conf"; mkdir "${MK_RUN}/c"; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do mk_config_set_many "KEY_${i}" "${i}" & done; wait; grep -c '^KEY_' "${MK_CONF}"; }
@@ -1211,12 +1261,20 @@ eq "screen: not when the card stays" "$(hscreen 0000:03:00.0)" ""
 eq "child messages go to its screen too" "$(MK_SYSROOT="${H}"; mk_child_consoles '0000:03:00.0 0000:01:00.0')" "console=tty0 console=mktty0"
 hfit() { ( CHILD_ROOT_MODE="$1" CHILD_BUILD_VERSION="$2" CHILD_BUILT_FOR="$3"; mk_child_image_misfit "$4" ) >/dev/null && echo rebuild || echo fits; }
 eq "image: from an older version"   "$(hfit ram 0 '' 0000:03:00.0)" rebuild
-eq "image: built for other devices" "$(hfit ram 2 0000:03:00.0 '0000:01:00.0 0000:03:00.0')" rebuild
-eq "image: built for these"         "$(hfit ram 2 '0000:01:00.0 0000:03:00.0' 0000:03:00.0)" fits
-eq "image: no devices, nothing to do" "$(hfit ram 0 '' '')" fits
+eq "image: built for other devices" "$(hfit ram 4 0000:03:00.0 '0000:01:00.0 0000:03:00.0')" rebuild
+eq "image: built for these"         "$(hfit ram 4 '0000:01:00.0 0000:03:00.0' 0000:03:00.0)" fits
+hold="$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}")"; mkdir -p "$(dirname "${hold}")"
+eq "image: no devices, no image"      "$(hfit ram 3 '' '')" fits
+: > "${hold}"
+eq "image: no devices, an older version" "$(hfit ram 3 '' '')" rebuild
+rm -f "${hold}"
+eq "image: no devices, this version"  "$(hfit ram 4 '' '')" fits
+eq "image: no devices, a disk"        "$(hfit disk 3 '' '')" fits
 hold="$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}").old"; mkdir -p "$(dirname "${hold}")"; : > "${hold}"
-eq "image: an interrupted build is made again" "$(hfit ram 2 '' '')" rebuild
-eq "image: that is no matter for a child on a disk" "$(hfit disk 2 '' '')" fits
+eq "image: a disk with a screen, parts for it" "$(MK_SYSROOT="${H}"; hfit disk 2 '' 0000:01:00.0)" fits
+eq "image: a disk with a screen, none"         "$(MK_SYSROOT="${H}"; hfit disk 1 '' 0000:01:00.0)" rebuild
+eq "image: an interrupted build is made again" "$(hfit ram 4 '' '')" rebuild
+eq "image: that is no matter for a child on a disk" "$(hfit disk 4 '' '')" fits
 rm -f "${hold}"
 # the child has ended and the first tries to take the screen back fail
 hguard() { ( MK_RUN="${W}/guard"; MK_SYSFS="${W}/guardfs"; MK_HANDOVER="${MK_RUN}/handover"; MK_GUARD_TRIES=4 MK_GUARD_PAUSE=0
@@ -1255,6 +1313,67 @@ PY
 
 for f in "${ROOT}"/patches/*.patch; do git apply --numstat "${f}" >/dev/null 2>&1 && ok "well-formed: ${f##*/}" || bad "well-formed: ${f##*/}"; done
 eq "default kernel track" "$( (unset KERNEL_TRACK; mk_config_defaults; echo "${KERNEL_TRACK}") )" "pinned"
+
+echo "== installer: one page (dry run on the fixture) =="
+IN="${W}/inst"; mkdir -p "${IN}"; bash "${ROOT}/tests/make-fixture.sh" "${IN}/fx" >/dev/null
+inst() { # NAME ARGS... : answers on stdin, one per line
+    local n="$1"; shift; cat > "${IN}/${n}.in"
+    local fd=7; [[ " $* " == *" --yes "* ]] && fd=""
+    UI_FD="${fd}" MK_SYSROOT="${IN}/fx" MK_STATE="${IN}/${n}/state" MK_ETC="${IN}/${n}/etc" MK_LOG_DIR="${IN}/${n}/log" MK_RUN="${IN}/${n}/run" MKULTRA_CONF="${IN}/${n}/etc/mkultra.conf" \
+        bash "${ROOT}/install" --dry-run --plain "$@" 7< "${IN}/${n}.in" > "${IN}/${n}.out" 2>&1; echo "rc $?" >> "${IN}/${n}.out"
+}
+asked() { grep -c 'choice \[\|Password for\|Continue?\|to continue\|to select' "${IN}/$1.out"; }
+modes="$(stat -c '%a %n' "${ROOT}"/*/*.sh)"
+for n in osyes osno osall; do mkdir -p "${IN}/${n}/etc"; printf 'CHILD_ROOT_MODE="disk"\nCHILD_DISK="/dev/null"\nCHILD_ROOT_DEVICE="/dev/null"\nCHILD_DISTRO="arch"\nCHILD_CPUS="1-3"\nCHILD_MEMORY="8G"\n' > "${IN}/${n}/etc/mkultra.conf"; chmod 644 "${IN}/${n}/etc/mkultra.conf"; done
+mkdir -p "${IN}/fed/etc"; sed 's/"disk"/"ram"/; s/"arch"/"fedora"/; /DISK\|DEVICE/d' "${IN}/osno/etc/mkultra.conf" > "${IN}/fed/etc/mkultra.conf"; chmod 644 "${IN}/fed/etc/mkultra.conf"
+mkdir -p "${IN}/late/state"; printf 'plan=done\npackages=done\n' > "${IN}/late/state/install.state"
+printf '5\n1\n1\ny\nsecret-pw\nsecret-pw\n' | inst osyes & printf '5\n1\n1\nn\n' | inst osno & { printf '5\n1\n9\n'; yes '' | head -40; } | inst osall & printf '1\nsecret-pw\nsecret-pw\n' | inst fed & printf '' | inst late --all-screens &
+printf '1\nsecret-pw\nsecret-pw\n' | inst one & printf '2\n3\n1-3\n8G\n\n4\n2\n1\n' | inst change & printf '' | inst auto --yes & printf '9\n' | inst all & printf '6\n1\n1\nsecret-pw\nsecret-pw\n' | inst keepk & wait
+while read -r m f; do chmod "${m}" "${f}"; done <<< "${modes}"
+eq "installer: the page and the password, nothing else is asked" "$(asked one) $(tail -1 "${IN}/one.out")" "2 rc 0"
+grep -q 'would build a minimal' "${IN}/one.out" && grep -q 'building the multikernel kernel' "${IN}/one.out" && grep -q 'One restart is left' "${IN}/one.out" && ok "installer: goes through to the restart" || bad "installer: one page" "$(tail -20 "${IN}/one.out")"
+grep -q 'secret-pw' "${IN}/one.out" && bad "installer: password shown" || ok "installer: the password is not shown"
+grep -q 'CPUs 1-3, memory 8G' "${IN}/change.out" && grep -q 'none: a busybox shell' "${IN}/change.out" && ! grep -q 'would build a minimal' "${IN}/change.out" && ok "installer: changed lines are used" || bad "installer: change" "$(tail -40 "${IN}/change.out")"
+grep -q 'ERASES the child' "${IN}/osyes.out" && grep -q 'would.*debian' "${IN}/osyes.out" && ok "installer: another system for the disk there is gets installed" || bad "installer: os on a disk" "$(tail -30 "${IN}/osyes.out")"
+grep -q 'ERASES the child' "${IN}/osno.out" && ! grep -q 'would.*debian' "${IN}/osno.out" && ok "installer: and not without a yes" || bad "installer: os on a disk, no" "$(tail -30 "${IN}/osno.out")"
+grep -q 'Step 1 of 12: What was detected' "${IN}/late.out" && grep -q 'Step 3 of 12' "${IN}/late.out" && ok "installer: --all-screens also counts for one that was begun" || bad "installer: late --all-screens" "$(tail "${IN}/late.out")"
+eq "installer: after a no the child's system is the old one again" "$(grep -o 'Child runs: *[a-z]*' "${IN}/osno.out" | tail -1 | awk '{print $3}')" arch
+osback() { ( eval "$(sed -n '/^plan_os_was()/p; /^plan_os_settled()/p; /^plan_os_check()/p; /^plan_os_back()/,/^}/p' "${ROOT}/install")"; M=" $1 "; done_step() { [[ "${M}" == *" $1 "* ]]; }; unmark() { M="${M/ $1 / }"; }; set_conf() { printf -v "$1" '%s' "$2"; }
+    CHILD_DISTRO=debian CHILD_BUILD_VERSION="${2:-0}"; plan_os_back; echo "${CHILD_DISTRO} ${CHILD_BUILD_VERSION}${M}" ); }
+eq "installer: the old system and its version come back" "$(osback os-was-arch-4)" "arch 4 "
+eq "installer: not after a build without the installer" "$(osback os-was-arch-4 4)" "debian 4 "
+printf 'os-was-arch-4=done\nplan=done\n' > "${W}/install.state"; ( MK_STATE="${W}"; mk_child_was_outdated )
+eq "installer: nor its version after a new kernel" "$(tr '\n' ' ' < "${W}/install.state")" "os-was-arch-0=done plan=done "
+resuser() { ( eval "$(sed -n '/^install_tree()/,/set_conf RESULTS_USER/p' "${ROOT}/install"); }"; MK_CONF="${W}/resuser.conf"; printf '%s\n' "$1" > "${MK_CONF}"; set_conf() { echo "$2"; }; SUDO_USER="$2"; install_tree ); }
+eq "installer: who installs gets the results"      "$(resuser 'CHILD_CPUS="1"' ann)" "ann"
+eq "installer: an update does not take them over"  "$(resuser 'RESULTS_USER=""' ann)" ""
+eq "installer: nor replaces who was set"           "$(resuser 'RESULTS_USER="bob"' ann)" ""
+eq "installer: root alone is nobody's account"     "$(resuser 'CHILD_CPUS="1"' root)" ""
+eq "installer: nothing to bring back" "$(osback plan)" "debian 0 plan "
+grep -q 'Keep the current child disk' "${IN}/osall.out" && grep -q 'pick}" = keep \]; then plan_os_back' "${ROOT}/install" && ! grep -q 'would install a minimal' "${IN}/osall.out" && ok "installer: keeping the disk keeps its system in the settings" || bad "installer: keep the disk" "$(tail -40 "${IN}/osall.out")"
+grep -q -- 'fedora' <<< "$(grep 'would' "${IN}/fed.out")" && ! grep -q 'would build.*debian' "${IN}/fed.out" && ok "installer: a missing tool does not lead to another system" || bad "installer: missing tool" "$(tail -30 "${IN}/fed.out")"
+eq "installer: --yes asks nothing" "$(asked auto) $(tail -1 "${IN}/auto.out")" "0 rc 0"
+grep -q 'Step 1 of 12: What was detected' "${IN}/all.out" && ok "installer: every screen on request" || bad "installer: all screens" "$(tail "${IN}/all.out")"
+grep -q 'use the one that is installed (6.18.0-mkultra)' "${IN}/keepk.out" && ! grep -q 'building the multikernel kernel' "${IN}/keepk.out" && ok "installer: keeps an installed kernel when told to" || bad "installer: keep kernel" "$(tail -40 "${IN}/keepk.out")"
+
+echo "== sudo mkultra: the next step =="
+sed -n '/^cmd_next() {/,/^}/p' "${ROOT}/bin/mkultra" > "${W}/next.sh"
+nx() { # INSTALLED(yes|no|restart) ON-MK-KERNEL CHILD ANSWER
+    ( MK_STATE="${W}/nx"; MK_RUN="${W}/nx"; rm -rf "${W}/nx"; mkdir -p "${W}/nx" "${W}/nxr"; MK_ROOT="${W}/nxr"; SELF=launcher; ON="$2"; CH="$3"; AN="$4"
+      [ "$1" = yes ] && echo done=done > "${MK_STATE}/install.state"; [ "${CH}" = active ] && echo agent > "${MK_RUN}/active-instance"
+      echo 'echo installer' > "${MK_ROOT}/install"; [ "$1" = no ] && echo "echo done=done > '${MK_STATE}/install.state'" >> "${MK_ROOT}/install"
+      need_conf() { :; }; mk_load_config() { :; }; mk_detect_all() { :; }; mk_detect_load() { DET_RUNNING_IS_MK="${ON}"; }; mk_mount_sysfs() { :; }
+      mk_restart_offer() { echo restart; }; mk_instance_status() { echo "${CH}"; }; cmd_tui() { echo menu; }; mk_child_devices() { :; }; mk_confirm() { [ "${AN}" = y ]; }
+      launcher() { echo "$*"; }; . "${W}/next.sh"; cmd_next ) | grep -v '^$\|not running' | tr '\n' ' '
+}
+( mk_is_tty() { :; }; mk_confirm() { :; }; mk_boot_oneshot_host() { MK_ONESHOT=1; }; systemctl() { return 1; }; mk_restart_offer; echo "back $?" ) 2>&1 | grep -q 'back 1' && ok "a restart that fails is told" || bad "restart offer"
+eq "next: not installed, installer first; it ends with a restart" "$(nx restart no '' y)" "installer "
+eq "next: installed and tested, then the child starts"            "$(nx no yes '' y)" "installer launch --console "
+eq "next: on the normal kernel, offer the restart"                "$(nx yes no '' y)" "restart "
+eq "next: a child runs, show the menu"                            "$(nx yes yes active y)" "menu "
+eq "next: ready, start the child"                                 "$(nx yes yes '' y)" "launch --console "
+eq "next: ready but not now, show the menu"                       "$(nx yes yes '' n)" "menu "
+grep -q 'Usage\|mkultra - PROJ-MK-ULTRA' <<< "$(bash "${ROOT}/bin/mkultra" </dev/null 2>&1)" && ok "next: without a terminal, only the help" || bad "next: help"
 
 echo
 echo "${pass} passed, ${fail} failed"
