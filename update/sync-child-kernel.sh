@@ -48,9 +48,9 @@ mk_step "Modules ${KVER}"
 # cannot redirect these root writes (and rsync --delete) onto the HOST.
 MODDST="$(mk_child_path "${R}" "/lib/modules/${KVER}")" || mk_die "child /lib/modules path does not resolve"
 FWDST="$(mk_child_path "${R}" /lib/firmware)" || mk_die "child /lib/firmware path does not resolve"
-# nor onto the child's other files: --delete is for the module folder alone
+# nor onto the child's other files, through a link planted there
 case "${MODDST}" in "${R}/lib/modules/${KVER}"|"${R}/usr/lib/modules/${KVER}") ;; *) mk_die "the child's /lib/modules/${KVER} leads elsewhere (${MODDST#"${R}"}) - nothing was copied" ;; esac
-case "${FWDST}/" in "${R}"/*) ;; *) mk_die "internal: ${FWDST} is outside the child root" ;; esac
+case "${FWDST}" in "${R}/lib/firmware"|"${R}/usr/lib/firmware") ;; *) mk_die "the child's /lib/firmware leads elsewhere (${FWDST#"${R}"}) - nothing was copied" ;; esac
 mkdir -p "${MODDST}" "${FWDST}" || mk_die "cannot create the module/firmware directories in the child"
 # NVIDIA's driver was compiled into the child for the kernel before, and is not
 # on this host: say so, or a launch would count on it for the screen
