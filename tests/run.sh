@@ -1312,9 +1312,10 @@ inst() { # NAME ARGS... : answers on stdin, one per line
 }
 asked() { grep -c 'choice \[\|Password for\|Continue?\|to continue\|to select' "${IN}/$1.out"; }
 modes="$(stat -c '%a %n' "${ROOT}"/*/*.sh)"
-for n in osyes osno; do mkdir -p "${IN}/${n}/etc"; printf 'CHILD_ROOT_MODE="disk"\nCHILD_DISK="/dev/null"\nCHILD_ROOT_DEVICE="/dev/null"\nCHILD_DISTRO="arch"\nCHILD_CPUS="1-3"\nCHILD_MEMORY="8G"\n' > "${IN}/${n}/etc/mkultra.conf"; chmod 644 "${IN}/${n}/etc/mkultra.conf"; done
+for n in osyes osno osall; do mkdir -p "${IN}/${n}/etc"; printf 'CHILD_ROOT_MODE="disk"\nCHILD_DISK="/dev/null"\nCHILD_ROOT_DEVICE="/dev/null"\nCHILD_DISTRO="arch"\nCHILD_CPUS="1-3"\nCHILD_MEMORY="8G"\n' > "${IN}/${n}/etc/mkultra.conf"; chmod 644 "${IN}/${n}/etc/mkultra.conf"; done
+mkdir -p "${IN}/fed/etc"; sed 's/"disk"/"ram"/; s/"arch"/"fedora"/; /DISK\|DEVICE/d' "${IN}/osno/etc/mkultra.conf" > "${IN}/fed/etc/mkultra.conf"; chmod 644 "${IN}/fed/etc/mkultra.conf"
 mkdir -p "${IN}/late/state"; printf 'plan=done\npackages=done\n' > "${IN}/late/state/install.state"
-printf '5\n1\n1\ny\nsecret-pw\nsecret-pw\n' | inst osyes & printf '5\n1\n1\nn\n' | inst osno & printf '' | inst late --all-screens &
+printf '5\n1\n1\ny\nsecret-pw\nsecret-pw\n' | inst osyes & printf '5\n1\n1\nn\n' | inst osno & { printf '5\n1\n9\n'; yes '' | head -40; } | inst osall & printf '1\nsecret-pw\nsecret-pw\n' | inst fed & printf '' | inst late --all-screens &
 printf '1\nsecret-pw\nsecret-pw\n' | inst one & printf '2\n3\n1-3\n8G\n\n4\n2\n1\n' | inst change & printf '' | inst auto --yes & printf '9\n' | inst all & printf '6\n1\n1\nsecret-pw\nsecret-pw\n' | inst keepk & wait
 while read -r m f; do chmod "${m}" "${f}"; done <<< "${modes}"
 eq "installer: the page and the password, nothing else is asked" "$(asked one) $(tail -1 "${IN}/one.out")" "2 rc 0"
@@ -1324,6 +1325,13 @@ grep -q 'CPUs 1-3, memory 8G' "${IN}/change.out" && grep -q 'none: a busybox she
 grep -q 'ERASES the child' "${IN}/osyes.out" && grep -q 'would.*debian' "${IN}/osyes.out" && ok "installer: another system for the disk there is gets installed" || bad "installer: os on a disk" "$(tail -30 "${IN}/osyes.out")"
 grep -q 'ERASES the child' "${IN}/osno.out" && ! grep -q 'would.*debian' "${IN}/osno.out" && ok "installer: and not without a yes" || bad "installer: os on a disk, no" "$(tail -30 "${IN}/osno.out")"
 grep -q 'Step 1 of 12: What was detected' "${IN}/late.out" && grep -q 'Step 3 of 12' "${IN}/late.out" && ok "installer: --all-screens also counts for one that was begun" || bad "installer: late --all-screens" "$(tail "${IN}/late.out")"
+eq "installer: after a no the child's system is the old one again" "$(grep -o 'Child runs: *[a-z]*' "${IN}/osno.out" | tail -1 | awk '{print $3}')" arch
+osback() { ( eval "$(sed -n '/^plan_os_was()/p; /^plan_os_settled()/p; /^plan_os_back()/,/^}/p' "${ROOT}/install")"; M=" $1 "; done_step() { [[ "${M}" == *" $1 "* ]]; }; unmark() { M="${M/ $1 / }"; }; set_conf() { printf -v "$1" '%s' "$2"; }
+    CHILD_DISTRO=debian CHILD_BUILD_VERSION=0; plan_os_back; echo "${CHILD_DISTRO} ${CHILD_BUILD_VERSION}${M}" ); }
+eq "installer: the old system and its version come back" "$(osback os-was-arch-4)" "arch 4 "
+eq "installer: nothing to bring back" "$(osback plan)" "debian 0 plan "
+grep -q 'Keep the current child disk' "${IN}/osall.out" && grep -q 'pick}" = keep \]; then plan_os_back' "${ROOT}/install" && ! grep -q 'would install a minimal' "${IN}/osall.out" && ok "installer: keeping the disk keeps its system in the settings" || bad "installer: keep the disk" "$(tail -40 "${IN}/osall.out")"
+grep -q -- 'fedora' <<< "$(grep 'would' "${IN}/fed.out")" && ! grep -q 'would build.*debian' "${IN}/fed.out" && ok "installer: a missing tool does not lead to another system" || bad "installer: missing tool" "$(tail -30 "${IN}/fed.out")"
 eq "installer: --yes asks nothing" "$(asked auto) $(tail -1 "${IN}/auto.out")" "0 rc 0"
 grep -q 'Step 1 of 12: What was detected' "${IN}/all.out" && ok "installer: every screen on request" || bad "installer: all screens" "$(tail "${IN}/all.out")"
 grep -q 'use the one that is installed (6.18.0-mkultra)' "${IN}/keepk.out" && ! grep -q 'building the multikernel kernel' "${IN}/keepk.out" && ok "installer: keeps an installed kernel when told to" || bad "installer: keep kernel" "$(tail -40 "${IN}/keepk.out")"

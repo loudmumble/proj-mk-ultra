@@ -327,7 +327,7 @@ class ResultsOut(unittest.TestCase):
         for module, names in ((broker, {"OUT_DIR": f"{run}/io/out", "ENDING": f"{run}/ending", "WATCHED": f"{run}/link/watched",
                                         "TAKING": f"{run}/link/taking", "TAKEN": f"{run}/link/taken", "LINK_DIR": f"{run}/link",
                                         "HOLD": f"{run}/link/hold", "HELD": f"{run}/held"}),
-                              (sandbox, {"IO": f"{run}/io", "ENDING": f"{run}/ending", "LINK_DIR": f"{run}/link",
+                              (sandbox, {"IO": f"{run}/io", "ENDING": f"{run}/ending", "BROKEN": f"{run}/broken", "LINK_DIR": f"{run}/link",
                                          "HOLD": f"{run}/link/hold", "HELD": f"{run}/held", "LOCK_FILE": f"{run}/lock",
                                          "work_in_memory": lambda: True, "sandboxed": lambda: [], "console": lambda text: said.append(text)})):
             for name, value in names.items():
@@ -336,6 +336,13 @@ class ResultsOut(unittest.TestCase):
         said = []
         sandbox.end()                           # no host is waiting: no delay, no word
         self.assertEqual(said, [])
+        with open(f"{run}/link/watched", "wb"), open(f"{run}/broken", "wb"):
+            pass
+        sandbox.end()                           # a sandbox that did not hold
+        self.assertEqual(said.pop(), "MKULTRA: the sandbox did not hold - the host is not asked to save the results")
+        self.assertFalse(os.path.exists(f"{run}/ending"))
+        os.unlink(f"{run}/link/watched")
+        os.unlink(f"{run}/broken")
         self.addCleanup(setattr, mkvsock, "dial", mkvsock.dial)
 
         def dial(_, port):

@@ -134,8 +134,14 @@ plan_child_ready() {
     [ "${CHILD_ROOT_MODE}" = ram ] && [ -f "$(mk_ramroot_path "${HOST_KERNEL_VERSION:-none}")" ] \
         && [ "${CHILD_BUILD_VERSION}" -ge "${MK_CHILD_BUILD_VERSION}" ] && ! mk_child_image_misfit "${CHILD_DEVICES}" >/dev/null
 }
-# the system the child had before another one was chosen, until that is installed
-plan_os_was() { local d; for d in arch debian fedora; do ! done_step "os-was-${d}" || echo "${d}"; done; }
+# "SYSTEM BUILD-VERSION" the child had before another system was chosen, until
+# that one is installed
+plan_os_was() { local d v; for d in arch debian fedora; do for (( v=0; v<=MK_CHILD_BUILD_VERSION; v++ )); do ! done_step "os-was-${d}-${v}" || echo "${d} ${v}"; done; done; }
+plan_os_settled() { local was; was="$(plan_os_was)"; [ -z "${was}" ] || unmark "os-was-${was/ /-}"; }
+plan_os_back() { # the child there is stays: so do its settings
+    local was; was="$(plan_os_was)"; [ -n "${was}" ] || return 0
+    set_conf CHILD_DISTRO "${was% *}"; set_conf CHILD_BUILD_VERSION "${was#* }"; plan_os_settled
+}
 plan_defaults() {
     grep -q '^KERNEL_BASE_CONFIG=' "${MK_CONF}" 2>/dev/null || set_conf KERNEL_BASE_CONFIG running-local
     [ -n "${CHILD_CPUS}" ] && [ -n "${CHILD_MEMORY}" ] && valid_cpus "${CHILD_CPUS}" && return 0
@@ -147,7 +153,7 @@ step_plan() {
     mk_detect_load
     plan_defaults
     local pick text kernel devs where os guard note build
-    local was
+    local was ver
     while :; do
         if plan_kernel_use; then kernel="use the one that is installed (${DET_MK_KERNEL})"; build="10-30 minutes"
         else
@@ -176,17 +182,18 @@ step_plan() {
         case "${pick}" in
             install)
                 # another system for the disk there is: that replaces what is on it
-                was="$(plan_os_was)"
+                was="$(plan_os_was)"; was="${was% *}"
+                [ "${was}" != "$(plan_distro)" ] || { plan_os_back; was=""; }       # chosen away and back
                 if [ "${CHILD_ROOT_MODE}" = disk ] && [ -n "${CHILD_ROOT_DEVICE:-}" ] && { ! done_step disk || done_step childos; } && [ -n "${was}" ] && [ "${was}" != "$(plan_distro)" ]; then
-                    ui_yesno "Replace the child's system" "The child's disk holds ${was}. Installing $(plan_distro) ERASES the child's system on it (${CHILD_ROOT_DEVICE}), with the agent's home folder. The data partition (/data) stays.\n\nReplace it?" n || continue
+                    ui_yesno "Replace the child's system" "The child's disk holds ${was}. Installing $(plan_distro) ERASES the child's system on it (${CHILD_ROOT_DEVICE}), with the agent's home folder. The data partition (/data) stays.\n\nReplace it?" n || { plan_os_back; continue; }
                     unmark childos; mark disk; CHILDOS_SKIP=0
                 fi
                 break ;;
             cpu) plan_step step_resources ;;
             devices) plan_step step_devices ;;
             place) unmark disk childos; plan_step step_disk ;;
-            os) was="$(plan_distro)"; plan_step childos_ask
-                [ -n "$(plan_os_was)" ] || [ "${was}" = "$(plan_distro)" ] || mark "os-was-${was}" ;;
+            os) was="$(plan_distro)"; ver="${CHILD_BUILD_VERSION:-0}"; plan_step childos_ask
+                [ -n "$(plan_os_was)" ] || [ "${was}" = "$(plan_distro)" ] || mark "os-was-${was}-${ver}" ;;
             kernel) plan_step kernel_ask ;;
             guard) plan_step step_security ;;
             scan) ui_text "What was detected" "${MK_STATE}/detect-report.txt" ;;
@@ -330,7 +337,7 @@ kerf_from_source() { # ref-or-empty  date-or-empty
     "${venv}/bin/pip" install --force-reinstall "${src}"
 }
 step_kerf() {
-    mk_load_config
+    [ "${MK_DRY_RUN:-0}" = 1 ] || mk_load_config      # a dry run saves no choice
     local venv="${MK_PREFIX}/venv" ver="${KERF_VERSION_PIN:-}" kdate="" how
     # shellcheck disable=SC1091
     [ -f "${MK_STATE}/kernel-source.env" ] && . "${MK_STATE}/kernel-source.env"
@@ -564,7 +571,7 @@ step_disk() {
         pick="$(basename "$(readlink -f "${CHILD_DISK}")")"
         grep -q "^${pick}|" <<< "${DET_DISKS}" && [ "$(grep "^${pick}|" <<< "${DET_DISKS}" | cut -d'|' -f6)" = no ] || mk_die "CHILD_DISK from the answers file (${CHILD_DISK}) is in use by this host or is not a whole disk"
     fi
-    if [ "${pick}" = keep ]; then CHILDOS_SKIP=1; mark disk; mark childos; return; fi
+    if [ "${pick}" = keep ]; then plan_os_back; CHILDOS_SKIP=1; mark disk; mark childos; return; fi
     [ "${UNATTENDED}" = 1 ] && [ "${pick}" = ram ] && [ "${CHILD_ROOT_MODE:-}" = initramfs ] && pick=none
     if [ "${pick}" = ram ]; then
         local memg; memg="$(mk_size_gib "${CHILD_MEMORY:-0}" 2>/dev/null || echo 0)"
@@ -616,7 +623,7 @@ ${how}" HEADLESS \
     { mk_have parted && mk_have mkfs.vfat; } || step_packages
     MK_CONFIRM_TOKEN="WIPE-${pick}" ui_run "Step 7 of ${TOTAL}: partitioning /dev/${pick}" bash "${SRC_ROOT}/pre-install/partition-disk.sh" --disk "${byid_path}" $([ "${MK_DRY_RUN:-0}" = 1 ] && echo --dry-run) \
         || { ui_msg "$(T 7 'Partitioning failed')" "See the output above.\n\nCommon causes: the disk is mounted by the desktop (unmount it in your file manager), or it is write-protected.\n\n${FAILHINT}"; exit 1; }
-    mk_load_config
+    [ "${MK_DRY_RUN:-0}" = 1 ] || mk_load_config      # a dry run saves no choice
     # (the disk's controller is handed over automatically at launch -
     # mk_child_devices - so it is not added to CHILD_DEVICES)
     set_conf CHILD_ROOT_MODE disk
@@ -651,12 +658,20 @@ step_childos() {
     # nothing to install on: the disk step chose "keep" or "none"
     [ "${CHILDOS_SKIP}" = 1 ] && return 0
     case "${CHILD_ROOT_MODE:-ram}" in disk|ram) ;; *) mark childos; return 0 ;; esac
-    local d pw="" pwf pwarg=() ramarg=()
+    local d tool pw="" pwf pwarg=() ramarg=()
     [ "${CHILD_ROOT_MODE}" = ram ] && ramarg=(--ram)
     if _ui_auto; then
         if plan_child_ready && [ ! -f "${PWFILE}" ]; then mk_ok "the child's image is up to date"; mark childos; return 0; fi
         d="$(plan_distro)"
-        case "${d}" in arch) mk_have pacstrap ;; debian) mk_have debootstrap ;; fedora) mk_have dnf ;; esac || childos_ask
+        # never another system than the one that was agreed to
+        case "${d}" in arch) tool=pacstrap ;; fedora) tool=dnf ;; *) tool=debootstrap ;; esac
+        if mk_have "${tool}"; then :
+        elif [ "${MK_DRY_RUN:-0}" = 1 ]; then mk_info "[dry-run] ${tool} would have to be installed first"
+        else
+            unmark plan
+            ui_msg "$(T 8 'Child OS')" "The child is to run ${d}, but the program that installs it, ${tool}, is missing on this host. Nothing was changed in the child.\n\nInstall ${tool}, or run the installer again and choose another system."
+            exit 1
+        fi
         [ -f "${PWFILE}" ] || plan_password || ui_cancelled
         if [ -f "${PWFILE}" ]; then pw="$(cat "${PWFILE}")"; else pwarg=(--keep-password); fi
     else childos_ask; fi
@@ -673,7 +688,7 @@ step_childos() {
     ui_run "Step 8 of ${TOTAL}: installing the child OS (${d})" bash "${SRC_ROOT}/pre-install/install-child-kernel.sh" --distro "${d}" ${ramarg[@]+"${ramarg[@]}"} "${pwarg[@]}" $([ "${MK_DRY_RUN:-0}" = 1 ] && echo --dry-run) \
         || { rm -f "${pwf}"; ui_msg "$(T 8 'Child OS install failed')" "See the output above.\n\nCommon causes: no internet, mirror problems (Kali: http.kali.org reachable?), missing debootstrap/arch-install-scripts.\n\n${FAILHINT}"; exit 1; }
     rm -f "${pwf}" "${PWFILE}"
-    unmark os-was-arch os-was-debian os-was-fedora
+    plan_os_settled
     ui_init
     mark childos
 }
@@ -779,7 +794,7 @@ install_units() {
     [ "${MK_DRY_RUN:-0}" = 1 ] || for u in mk-baseline suspicious-watch suspicious-updates; do systemctl disable --now "${u}.service" 2>/dev/null || true; done
 }
 step_finalize() {
-    mk_load_config
+    [ "${MK_DRY_RUN:-0}" = 1 ] || mk_load_config      # a dry run saves no choice
     mk_step "Step 10 of ${TOTAL}: installing PROJ-MK-ULTRA files and services"
     install_tree
     install_units

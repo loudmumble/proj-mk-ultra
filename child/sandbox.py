@@ -35,6 +35,7 @@ HOME = f"{RUN}/home"
 MODEL_DIR = f"{RUN}/model"
 LINK_DIR = f"{RUN}/link"                # broker.py says there what the host does
 ENDING = f"{RUN}/ending"
+BROKEN = f"{RUN}/broken"                # an audit has failed
 HOLD = f"{LINK_DIR}/hold"               # what the host asked for, and the answers
 HELD = f"{RUN}/held"
 AUDIT_FILE = f"{RUN}/audit"
@@ -450,6 +451,7 @@ def save(text):
 
 
 def stop_everything():
+    write(BROKEN, "")
     for pid in list(sandboxed()):
         try:
             os.kill(pid, 9)
@@ -547,6 +549,9 @@ def end(start_wait=20, longest=900):
     """What is in memory is gone after the shutdown, so the host, if it is
     waiting for this moment, gets the time to copy the agent's results. It is
     over when the host says that it has them on its disk."""
+    if os.path.exists(BROKEN):
+        console("MKULTRA: the sandbox did not hold - the host is not asked to save the results")
+        return
     if not work_in_memory() or not os.path.exists(f"{LINK_DIR}/watched") or not os.listdir(f"{IO}/out"):
         return
     for _ in range(100):                        # nothing changes them any more
