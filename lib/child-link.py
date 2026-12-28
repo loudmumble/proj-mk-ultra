@@ -417,13 +417,13 @@ def watch(cid):
 # ------------------------------------------------------------------- link ---
 def link():
     """Can this kernel talk to a child at all? Asked of one that does not
-    exist, so only an error that means "no transport" counts."""
+    exist, so only an error that means "no transport" or "not allowed" counts."""
     with mkvsock.reserved_socket() as sock:
         sock.settimeout(1)
         try:
             sock.connect((NO_CHILD, mkvsock.PORT_STATUS))
         except OSError as err:
-            if err.errno in (errno.ENODEV, errno.ENOPROTOOPT, errno.EAFNOSUPPORT):
+            if err.errno in (errno.ENODEV, errno.ENOPROTOOPT, errno.EAFNOSUPPORT, errno.EACCES, errno.EPERM):
                 raise
 
 
