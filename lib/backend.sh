@@ -455,7 +455,8 @@ mk_child_wait_screen() { # NAME MARK
 # 2: with screen.py, the drivers of the handed-over devices, NVIDIA's display module
 # 4: waits at its end until the host has stored the results, and pauses the
 #    agent for the last copy before a stop
-MK_CHILD_BUILD_VERSION=4
+# 5: NVIDIA's driver starts without an interrupt line
+MK_CHILD_BUILD_VERSION=5
 mk_child_image_misfit() { # "pci pci ..." -> the reason, and 0, when the child has to be built again for them
     local d miss=""
     case "${CHILD_ROOT_MODE:-ram}" in initramfs) return 1 ;; esac
@@ -472,6 +473,11 @@ mk_child_image_misfit() { # "pci pci ..." -> the reason, and 0, when the child h
     if [ "${CHILD_BUILD_VERSION:-0}" -lt "${MK_CHILD_BUILD_VERSION}" ] 2>/dev/null; then
         # a child on a disk has all drivers; only the screen needs the new parts
         [ "${CHILD_ROOT_MODE:-ram}" = ram ] || { [ "${CHILD_BUILD_VERSION:-0}" -lt 2 ] && [ -n "$(mk_screens_in "$1")" ]; } || return 1
+        # 5 is about graphics cards only: without one, version 4 is as good
+        if [ "${CHILD_BUILD_VERSION:-0}" = 4 ] && [ -z "${miss}" ]; then
+            for d in $1; do ! mk_is_gpu "${d}" || miss=gpu; done
+            [ -n "${miss}" ] || return 1
+        fi
         echo "it was built by an older version, which lacks parts that this one needs"; return 0
     fi
     [ -n "${miss}" ] || return 1
@@ -1399,7 +1405,8 @@ mk_child_wait_audit() { # NAME [MARK of the run that is meant]
                 if mk_child_volatile_note "${text}"; then
                     mk_warn "the child found no usable data partition: the agent's work is in memory and is gone at a stop. $([ "${RESULTS_SAVE}" = true ] && echo "'sudo mkultra stop' saves the results first" || echo "Take the results before: sudo mkultra fetch DIR")"
                     # not a reason to erase its system and build it again unasked
-                    [ "${CHILD_ROOT_MODE:-ram}" = ram ] || [ "${CHILD_BUILD_VERSION:-0}" -ge "${MK_CHILD_BUILD_VERSION}" ] \
+                    # (4: the first version that saves the results at its own shutdown)
+                    [ "${CHILD_ROOT_MODE:-ram}" = ram ] || [ "${CHILD_BUILD_VERSION:-0}" -ge 4 ] \
                         || mk_warn "this child was built by an older version: when it shuts itself down, nothing is saved. End it with 'sudo mkultra stop', or build it again: sudo bash ${MK_ROOT}/pre-install/install-child-kernel.sh"
                     mk_run_note volatile "${name}" "${mark}"
                 else mk_run_note ondisk "${name}" "${mark}"; fi
@@ -1787,6 +1794,16 @@ mk_launch_devices() {
     fi
     echo "${devs}"
 }
+# Does a child of this kernel leave these graphics cards dark? Without
+# patches/0002 no driver for Intel, AMD or NVIDIA starts in a child.
+mk_kernel_dark() { # KVER "pci pci ..."
+    local d
+    for d in $2; do
+        mk_is_gpu "${d}" || continue
+        case "$(cat "$(_mk_dev "${d}")/vendor" 2>/dev/null)" in 0x8086|0x1002|0x10de) ! mk_kconfig_screen "$1"; return ;; esac
+    done
+    return 1
+}
 # Refuse to give away the screen to a child that has no driver for it.
 mk_child_can_show() { # "pci pci ..."
     local d
@@ -1795,6 +1812,20 @@ mk_child_can_show() { # "pci pci ..."
         mk_err "neither the kernel nor the child has a driver for graphics card ${d}: the screen would stay dark"
         return 1
     done
+    mk_child_lit "$1"
+}
+# The same for the kernel the child will run. What an image of the user's own
+# can do is not known: said, not refused, as the host takes a dark screen back.
+mk_child_dark() { # "pci pci ..."
+    local v="${HOST_KERNEL_VERSION:-$(uname -r)}"
+    if [ -n "${CHILD_KERNEL_PATH:-}" ] && ! cmp -s "${CHILD_KERNEL_PATH}" "$(mk_kernel_image "${v}")"; then
+        ! mk_kernel_dark none "$1" || mk_warn "the child runs your own kernel image ${CHILD_KERNEL_PATH} (CHILD_KERNEL_PATH): it can only light the screen if it was built with patches/0002"
+        return 1
+    fi
+    mk_kernel_dark "${v}" "$1"
+}
+mk_child_lit() { # "pci pci ..."
+    ! mk_child_dark "$1" || { mk_err "this kernel was built before graphics drivers could start in a child: the screen would stay dark. Build a new one: sudo bash ./install, then 'Change settings' and INSTALL. Until then, without the screen: sudo mkultra launch --console --no-devices"; return 1; }
 }
 # With a graphics card the child's messages also go to its screen.
 mk_child_consoles() { # "pci pci ..."

@@ -917,6 +917,7 @@ cmd_doctor() {
             if [ -n "$(mk_screens_in "${devs}")" ]; then
                 why="$(mk_gpus_without_driver "$(mk_screens_in "${devs}")")"
                 [ -z "${why}" ] || d_fail "the kernel has no driver for graphics card ${why}" "sudo mkultra launch  (offers to add it; needs a restart)"
+                ! HOST_KERNEL_VERSION="${kv}" mk_child_dark "$(mk_screens_in "${devs}")" || d_fail "this kernel was built before graphics drivers could start in a child: the screen would stay dark, so the launch refuses" "build a new one: sudo bash ${MK_ROOT}/install, then 'Change settings' and INSTALL. Until then: sudo mkultra launch --console --no-devices"
                 if mk_keyboard_in "${devs}"; then d_ok "the child takes over the screen and the keyboard; Ctrl+Alt+Del in the child gives them back"
                 else d_warn "the child takes over the screen, but the keyboard stays with the host: nobody could type into the child"; fi
             fi
@@ -1069,7 +1070,7 @@ case "${cmd}" in
                 if c_devs="$(MK_DEVMAP_READONLY=1 mk_launch_devices)"; then
                     [ -z "${c_devs}" ] || mk_device_preflight "${c_devs}" || rc=1
                     c_why="$(mk_child_image_misfit "${c_devs}")" && mk_info "the launch builds the child again first: ${c_why}"
-                    [ -z "$(mk_screens_in "${c_devs}")" ] || mk_info "the child takes over this machine's screen"
+                    [ -z "$(mk_screens_in "${c_devs}")" ] || { mk_info "the child takes over this machine's screen"; mk_child_lit "${c_devs}" || rc=1; }
                 else rc=1; c_devs="(unresolved: $(mk_child_devices))"; fi
             fi
             echo "  plan            CPUs ${c_cpus}  memory ${c_mem}  devices ${c_devs:-none}"
@@ -1094,6 +1095,7 @@ case "${cmd}" in
                     mk_child_can_show "${h_devs}" || exit 1
                     mk_warn "the child can light the screen, but this host cannot take it back without a restart"
                 fi
+                mk_child_lit "${h_devs}" || exit 1
                 mk_child_image_ready "${h_devs}" || exit 1
                 rc=0; handover_launch "${h_screens}" "${h_devs}" "${launch_args[@]}" || rc=$?
                 exit "${rc}"

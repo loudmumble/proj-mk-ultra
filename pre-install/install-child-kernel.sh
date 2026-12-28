@@ -315,6 +315,11 @@ build_nvidia_arch() {
     src="$(find "${bdir}/usr/src" -maxdepth 2 -name dkms.conf -printf '%h\n' 2>/dev/null | head -1)"
     [ -n "${src}" ] && [ -f "${src}/Makefile" ] || { mk_warn "NVIDIA: no module source found in ${pkg}"; rm -rf "${bdir}"; return 1; }
     ver="$(basename "${src}")"; ver="${ver#nvidia-}"
+    # It refuses a card without an interrupt line, which no card has in a
+    # child, though it only ever uses message interrupts (on Hyper-V it knows).
+    sed -i '/^static NvBool nv_treat_missing_irq_as_error/,/^}/s/return .*;/return NV_FALSE;/' "${src}/kernel-open/nvidia/nv-pci.c" 2>/dev/null
+    grep -A9 '^static NvBool nv_treat_missing_irq_as_error' "${src}/kernel-open/nvidia/nv-pci.c" 2>/dev/null | grep -q 'return NV_FALSE;' \
+        || mk_warn "NVIDIA: this release checks for an interrupt line in another way than expected - its driver may refuse the card in the child"
     # kernel modules and user-space libraries must be the same release
     if ls "${R}"/usr/lib/libnvidia-ml.so.*.* >/dev/null 2>&1 && [ ! -e "${R}/usr/lib/libnvidia-ml.so.${ver}" ]; then
         mk_warn "NVIDIA: module source ${ver} and the nvidia-utils in the child differ - they must match; run 'sudo pacman -Syu' and rebuild the child"

@@ -1197,6 +1197,7 @@ eq "the guard uses the settings file of the launch" "$(rt rt_conf)" "--conf RUN/
 eq "one that is refused is not"                  "$(rt rt_again 3)" 1
 rt_old() { mk_instance_status() { echo active; }; mk_child_status() { printf 'PASS 1 of 1\n  note  the work folder is in memory: x\n'; }; CHILD_ROOT_MODE=disk CHILD_BUILD_VERSION="$1" CHILD_AUDIT_WAIT=2; mk_child_wait_audit agent A 2>&1 | grep -c 'older version'; }
 eq "an older child on a disk that works in memory: said"  "$(rt rt_old 2)" 1
+eq "one that saves them itself: not"                      "$(rt rt_old 4)" 0
 eq "a current one: not"                                   "$(rt rt_old "${MK_CHILD_BUILD_VERSION}")" 0
 rt_undo() { mk_instance_stop() { return "${stuck}"; }; : > "${MK_RUN}/active-instance"; stuck=1; mk_run_undo agent A; echo "$?:$(ls "${MK_RUN}" | grep -c active-instance)"; stuck=0; mk_run_undo agent A; echo "$?:$(ls "${MK_RUN}" | grep -c active-instance)"; }
 rt_left() { : > "${MK_RUN}/relay.env"; systemctl() { [ "$1" = is-active ]; }; MODEL_ENDPOINT="" MODEL_NAMES=""; mk_relay_left_over && echo left; rm "${MK_RUN}/relay.env"; mk_relay_left_over || echo none; }
@@ -1273,20 +1274,21 @@ eq "screen: not when the card stays" "$(hscreen 0000:03:00.0)" ""
 eq "child messages go to its screen too" "$(MK_SYSROOT="${H}"; mk_child_consoles '0000:03:00.0 0000:01:00.0')" "console=tty0 console=mktty0"
 hfit() { ( CHILD_ROOT_MODE="$1" CHILD_BUILD_VERSION="$2" CHILD_BUILT_FOR="$3"; mk_child_image_misfit "$4" ) >/dev/null && echo rebuild || echo fits; }
 eq "image: from an older version"   "$(hfit ram 0 '' 0000:03:00.0)" rebuild
-eq "image: built for other devices" "$(hfit ram 4 0000:03:00.0 '0000:01:00.0 0000:03:00.0')" rebuild
-eq "image: built for these"         "$(hfit ram 4 '0000:01:00.0 0000:03:00.0' 0000:03:00.0)" fits
+eq "image: built for other devices" "$(hfit ram "${MK_CHILD_BUILD_VERSION}" 0000:03:00.0 '0000:01:00.0 0000:03:00.0')" rebuild
+eq "image: built for these"         "$(hfit ram "${MK_CHILD_BUILD_VERSION}" '0000:01:00.0 0000:03:00.0' 0000:03:00.0)" fits
 hold="$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}")"; mkdir -p "$(dirname "${hold}")"
 eq "image: no devices, no image"      "$(hfit ram 3 '' '')" fits
 : > "${hold}"
+eq "image: before the graphics parts, without and with a graphics card" "$(MK_SYSROOT="${H}"; hfit ram 4 '' '') $(MK_SYSROOT="${H}"; hfit ram 4 0000:01:00.0 0000:01:00.0)" "fits rebuild"
 eq "image: no devices, an older version" "$(hfit ram 3 '' '')" rebuild
 rm -f "${hold}"
-eq "image: no devices, this version"  "$(hfit ram 4 '' '')" fits
+eq "image: no devices, this version"  "$(hfit ram "${MK_CHILD_BUILD_VERSION}" '' '')" fits
 eq "image: no devices, a disk"        "$(hfit disk 3 '' '')" fits
 hold="$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}").old"; mkdir -p "$(dirname "${hold}")"; : > "${hold}"
 eq "image: a disk with a screen, parts for it" "$(MK_SYSROOT="${H}"; hfit disk 2 '' 0000:01:00.0)" fits
 eq "image: a disk with a screen, none"         "$(MK_SYSROOT="${H}"; hfit disk 1 '' 0000:01:00.0)" rebuild
-eq "image: an interrupted build is made again" "$(hfit ram 4 '' '')" rebuild
-eq "image: that is no matter for a child on a disk" "$(hfit disk 4 '' '')" fits
+eq "image: an interrupted build is made again" "$(hfit ram "${MK_CHILD_BUILD_VERSION}" '' '')" rebuild
+eq "image: that is no matter for a child on a disk" "$(hfit disk "${MK_CHILD_BUILD_VERSION}" '' '')" fits
 rm -f "${hold}"
 # the child has ended and the first tries to take the screen back fail
 hguard() { ( MK_RUN="${W}/guard"; MK_SYSFS="${W}/guardfs"; MK_HANDOVER="${MK_RUN}/handover"; MK_GUARD_TRIES=4 MK_GUARD_PAUSE=0
@@ -1298,11 +1300,38 @@ hguard() { ( MK_RUN="${W}/guard"; MK_SYSFS="${W}/guardfs"; MK_HANDOVER="${MK_RUN
     mk_guard_run agent m1 >/dev/null 2>&1; echo "rc $? stops ${n}" ); }
 eq "guard: tries again until the host has its screen" "$(hguard 2)" "rc 0 stops 2"
 eq "guard: says so when it cannot"                    "$(hguard 99)" "rc 1 stops 2"
-hcan() { ( MK_SYSROOT="${H}"; CHILD_NVIDIA_BUILT="$1"; modprobe() { echo "${HMOD}"; }; mk_child_can_show 0000:01:00.0 ) >/dev/null 2>&1 && echo yes || echo no; }
+hcan() { ( MK_SYSROOT="${H}"; _R="${H}"; HOST_KERNEL_VERSION=7.0-t; CHILD_KERNEL_PATH=""; mkdir -p "${H}/lib/modules/7.0-t"; echo "${2:-CONFIG_MULTIKERNEL_DISPLAY=y}" > "${H}/lib/modules/7.0-t/config"; CHILD_NVIDIA_BUILT="$1"; modprobe() { echo "${HMOD}"; }; mk_child_can_show 0000:01:00.0 ) >/dev/null 2>&1 && echo yes || echo no; }
 echo 0x10de > "${H}/sys/bus/pci/devices/0000:01:00.0/vendor"
 eq "a screen without any driver is not given away"  "$(HMOD=nvidiafb hcan '')" no
 eq "NVIDIA's driver in the child will do"           "$(HMOD='' hcan 595.1)" yes
 eq "the kernel's driver will do"                    "$(HMOD=nouveau hcan '')" yes
+eq "not when no driver starts in its children"      "$(HMOD=nouveau hcan 595.1 CONFIG_ACPI_WMI=m)" no
+hown() { ( MK_SYSROOT="${H}"; _R="${H}"; HOST_KERNEL_VERSION=7.0-t; echo "$2" > "${H}/lib/modules/7.0-t/config"; echo a > "${W}/own"; echo "$1" > "${W}/host"; CHILD_KERNEL_PATH="${W}/own"; mk_kernel_image() { echo "${W}/host"; }; mk_child_lit 0000:01:00.0 2>&1; echo "rc $?" ) | grep -o 'your own kernel image\|stay dark\|rc .' | xargs; }
+eq "an image of the user's own: said, not refused"  "$(hown b CONFIG_ACPI_WMI=m) / $(hown b CONFIG_MULTIKERNEL_DISPLAY=y)" "your own kernel image rc 0 / your own kernel image rc 0"
+eq "the same image under another name is judged"    "$(hown a CONFIG_ACPI_WMI=m) / $(hown a CONFIG_MULTIKERNEL_DISPLAY=y)" "stay dark rc 1 / rc 0"
+echo 0x1234 > "${H}/sys/bus/pci/devices/0000:01:00.0/vendor"
+eq "a virtual machine's card needs no such kernel"  "$(HMOD=bochs hcan '' CONFIG_ACPI_WMI=m)" yes
+echo 0x10de > "${H}/sys/bus/pci/devices/0000:01:00.0/vendor"
+pdark() { ( _R="${H}"; MK_SYSROOT="${H}"; DET_MK_KERNEL=7.0-t; DET_MK_CONFIG_MISSING=""; HOST_KERNEL_VERSION=7.0-t; done_step() { false; }; CHILD_DEVICES="$1"; echo "$2" > "${H}/lib/modules/7.0-t/config"
+    eval "$(sed -n '/^plan_kernel_linkless()/,/^plan_kernel_changes()/p' "${ROOT}/install")"; plan_kernel_use && echo keep || echo build ); }
+eq "installer: a kernel that leaves the child's screen dark is built again" "$(pdark 0000:01:00.0 CONFIG_ACPI_WMI=m) $(pdark '' CONFIG_ACPI_WMI=m) $(pdark 0000:01:00.0 CONFIG_MULTIKERNEL_DISPLAY=y)" "build keep keep"
+eq "installer: also when the card is named by its short address" "$(pdark 01:00.0 CONFIG_ACPI_WMI=m) $(pdark 01:00.0 CONFIG_MULTIKERNEL_DISPLAY=y)" "build keep"
+precheck() { ( _R="${H}"; MK_SYSROOT="${H}"; HOST_KERNEL_VERSION=7.0-t; CHILD_DEVICES="$1"; echo "$2" > "${H}/lib/modules/7.0-t/config"; MK_DRY_RUN="${3:-0}"; T() { :; }; ui_msg() { :; }; unmark() { echo "un$1"; }; done_step() { [ "$1" = kernel ]; }; step_kernel() { echo kernel; HOST_KERNEL_VERSION=7.1-new; }; step_kerf() { echo kerf; }
+    eval "$(sed -n '/^plan_devices()/,/^}/p; /^kernel_recheck()/,/^}/p' "${ROOT}/install")"; kernel_recheck; echo "rc $?" ) | xargs; }
+eq "installer: a card chosen after the kernel brings the kernel step back" "$(precheck 01:00.0 CONFIG_ACPI_WMI=m)" "unkernel kernel kerf rc 0"
+prelate() { ( _R="${H}"; MK_SYSROOT="${H}"; MK_CONF="${W}/pl.conf"; MK_STATE="${W}/pl"; SRC_ROOT="${W}/pl"; TOTAL=12; mkdir -p "${W}/pl/pre-install" "${W}/pl/etc"; HOST_KERNEL_VERSION="" DET_MK_KERNEL="" CHILD_DEVICES="" KERNEL_TRACK=latest KERNEL_SRC=/s KERNEL_BASE_CONFIG=running KERNEL_MENUCONFIG=false MK_DRY_RUN=0 M=" "; T() { :; }
+    ui_msg() { :; }; ui_yesno() { :; }; ui_init() { :; }; _ui_auto() { false; }; mk_detect_all() { :; }; mk_detect_load() { DET_MK_KERNEL="${HOST_KERNEL_VERSION}"; }; plan_kernel_version() { :; }; kernel_ask() { [ -z "${HOST_KERNEL_VERSION}" ] || KERNEL_TRACK=pinned; }; plan_kernel_use() { false; }; kernel_changes() { :; }; mk_child_was_outdated() { :; }; step_kerf() { echo kerf; }
+    set_conf() { printf -v "$1" '%s' "$2"; }; mark() { M+="$1 "; }; unmark() { local u; for u in "$@"; do M="${M/ ${u} / }"; done; }; done_step() { [[ "${M}" == *" $1 "* ]]; }
+    ui_run() { local v=7.1-late o=ACPI_WMI=m; [[ "$*" != *"--track pinned"* ]] || { v=7.0-pin; o=MULTIKERNEL_DISPLAY=y; }; [ "${v}" = 7.0-pin ] || [[ "$*" != *--need-screen* ]] || return 1; mkdir -p "${H}/lib/modules/${v}"; echo "CONFIG_${o}" > "${H}/lib/modules/${v}/config"; echo "${v}" > "${MK_STATE}/built-kernel"; echo "built ${v}$(grep -o ' --need-screen' <<< "$*")"; }
+    eval "$(sed -n '/^plan_devices()/,/^}/p; /^step_kernel()/,/^}/p; /^kernel_recheck()/,/^}/p' "${ROOT}/install" | sed 's#\[ -d "/lib/modules/\${kv}" \]#true#')"
+    CHILD_ROOT_MODE="${2:-ram}" CHILD_BUILD_VERSION=4; step_kernel; CHILD_DEVICES="$1"; kernel_recheck; echo "with ${HOST_KERNEL_VERSION}${2:+ child ${CHILD_BUILD_VERSION}}" ) 2>&1 | xargs; }
+eq "installer: a latest kernel built before the card was chosen is not kept" "$(prelate 01:00.0)" "built 7.1-late built 7.0-pin --need-screen kerf with 7.0-pin"
+eq "installer: it is kept when no card is chosen"                            "$(prelate '')" "built 7.1-late with 7.1-late"
+eq "installer: a new kernel makes the image in memory outdated, not a system on a disk" "$(prelate '' ram | sed 's/.*child //') $(prelate '' disk | sed 's/.*child //')" "0 4"
+eq "installer: not for a kernel that can, no card, or in a dry run" "$(precheck 01:00.0 CONFIG_MULTIKERNEL_DISPLAY=y) $(precheck '' CONFIG_ACPI_WMI=m) $(precheck 01:00.0 CONFIG_ACPI_WMI=m 1)" "rc 0 rc 0 rc 0"
+eval "$(printf 'nvirq() { %s; }' "$(sed -n "/sed -i '.*nv_treat_missing_irq/s/\"\${src}.*//p" "${ROOT}/pre-install/install-child-kernel.sh") \"\$1\"")"
+printf 'static NvBool nv_treat_missing_irq_as_error(void)\n{\n#if defined(X)\n    return (nv_get_hypervisor_type() != OS_HYPERVISOR_HYPERV);\n#else\n    return NV_TRUE;\n#endif\n}\n\nstatic int other(void)\n{\n    return 1;\n}\n' > "${W}/nv-pci.c"; nvirq "${W}/nv-pci.c"
+eq "NVIDIA's driver does without an interrupt line" "$(grep -c 'return NV_FALSE;' "${W}/nv-pci.c") $(grep -c 'return 1;' "${W}/nv-pci.c")" "2 1"
 ( MK_SYSTEMD_RUN="${W}/sdrun"; mkdir -p "${MK_SYSTEMD_RUN}"; systemctl() { :; }; mk_handover_key on; grep -q 'mkultra stop --all' "${MK_SYSTEMD_RUN}/mkultra-giveback.service" && [ -f "${MK_SYSTEMD_RUN}/ctrl-alt-del.target" ] && mk_handover_key off && [ -z "$(ls "${MK_SYSTEMD_RUN}")" ] ) \
     && ok "Ctrl+Alt+Del on the host gives the screen back, and only then" || bad "handover key"
 hmode() { ( unset CHILD_ROOT_MODE CHILD_DISK CHILD_ROOT_DEVICE CHILD_ROOT_UUID CHILD_ROOT_PARTUUID; eval "$1"; mk_config_defaults; echo "${CHILD_ROOT_MODE}" ); }

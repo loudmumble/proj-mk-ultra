@@ -198,6 +198,8 @@ _detect_kernel() {
 # Can this kernel reach a child (its audit, results and model)? Kernels built
 # before 2026-12-23 may lack that part.
 mk_kconfig_link() { mk_kconfig_has "$1" 'CONFIG_VSOCKETS=[ym]' && mk_kconfig_has "$1" 'CONFIG_MULTIKERNEL_VSOCKETS=[ym]'; } # KVER
+# Can graphics drivers start in a child of this kernel? (patches/0002)
+mk_kconfig_screen() { mk_kconfig_has "$1" CONFIG_MULTIKERNEL_DISPLAY=y; } # KVER
 mk_kconfig_has() {
     local v="$1" opt="$2" f
     for f in "${_R}/boot/config-${v}" "${_R}/lib/modules/${v}/config" "${_R}/lib/modules/${v}/build/.config"; do

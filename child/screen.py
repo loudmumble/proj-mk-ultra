@@ -20,6 +20,7 @@ RESULT = "/run/mkultra/screen"
 FIRST = 12          # seconds the driver that udev picks has for itself
 EACH = 15           # seconds for every further one
 NVIDIA = "0x10de"
+REFUSED = []        # what modprobe said about drivers that did not load
 NVIDIA_MODULES = ("nvidia_drm", "nvidia_modeset", "nvidia_uvm", "nvidia")
 
 
@@ -69,7 +70,10 @@ def wait(seconds):
 
 
 def modprobe(*words):
-    subprocess.run(["modprobe", *words], stderr=subprocess.DEVNULL, check=False)
+    done = subprocess.run(["modprobe", *words], stderr=subprocess.PIPE, check=False)
+    for line in done.stderr.decode("utf-8", "replace").splitlines():
+        if line not in REFUSED:
+            REFUSED.append(line)
 
 
 def others():
@@ -112,7 +116,7 @@ def kernel_lines():
     out = subprocess.run(["dmesg"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False).stdout
     want = re.compile("|".join([re.escape(card) for card in cards()]
                                + ["nouveau", "NVRM", "nvidia", "amdgpu", "i915", r"\bxe\b", "drm", "firmware"]))
-    return [line for line in out.decode("utf-8", "replace").splitlines() if want.search(line)][-40:]
+    return [line for line in out.decode("utf-8", "replace").splitlines() if want.search(line)][-120:]
 
 
 def save(text):
@@ -139,7 +143,7 @@ def main():
         text = [f"MKULTRA-SCREEN-ON {', '.join(found)}"]
     else:
         save(f"  screen  off {why_not()}")
-        text = [f"MKULTRA-SCREEN-OFF {why_not()}", *kernel_lines()]
+        text = [f"MKULTRA-SCREEN-OFF {why_not()}", *REFUSED, *kernel_lines()]
     try:
         with open("/dev/console", "w", encoding="utf-8") as out:
             out.write("\r\n".join(text) + "\r\n")

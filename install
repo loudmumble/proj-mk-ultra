@@ -127,8 +127,20 @@ plan_step() { # STEP-FUNCTION - its own questions; Cancel comes back to the page
 }
 # an installed one that cannot reach a child is of no use, whatever was chosen
 plan_kernel_linkless() { [ -n "${DET_MK_KERNEL}" ] && [[ "${DET_MK_CONFIG_MISSING}" == *VSOCKETS* ]]; }
+# nor one whose child leaves the screen dark that it is to get
+plan_kernel_dark() { [ -n "${DET_MK_KERNEL}" ] && mk_kernel_dark "${DET_MK_KERNEL}" "$(plan_devices)"; }
+plan_devices() { # CHILD_DEVICES as full PCI addresses, as a launch sees them
+    local d; set -f
+    for d in ${CHILD_DEVICES:-}; do MK_DEVMAP_READONLY=1 mk_devices_resolve "${d}" 2>/dev/null || echo "${d}"; done | xargs
+    set +f
+}
+plan_kernel_unfit() { plan_kernel_linkless || plan_kernel_dark; }
+plan_kernel_why() {
+    if plan_kernel_linkless; then echo "The installed kernel ${DET_MK_KERNEL} was built without the connection to the child, so no launch can work with it."
+    else echo "The installed kernel ${DET_MK_KERNEL} was built before graphics drivers could start in a child, so the child's screen would stay dark."; fi
+}
 plan_kernel_use() { # keep the multikernel kernel there is? One that lacks options only when chosen before
-    [ -n "${DET_MK_KERNEL}" ] && ! done_step kernel-build && ! plan_kernel_linkless && { [ -z "${DET_MK_CONFIG_MISSING}" ] || [ "${HOST_KERNEL_VERSION:-}" = "${DET_MK_KERNEL}" ] || done_step kernel-use; }
+    [ -n "${DET_MK_KERNEL}" ] && ! done_step kernel-build && ! plan_kernel_unfit && { [ -z "${DET_MK_CONFIG_MISSING}" ] || [ "${HOST_KERNEL_VERSION:-}" = "${DET_MK_KERNEL}" ] || done_step kernel-use; }
 }
 # will the child run on another kernel than the one it was made for?
 plan_kernel_changes() { ! plan_kernel_use || [ "${HOST_KERNEL_VERSION:-}" != "${DET_MK_KERNEL}" ]; }
@@ -166,7 +178,7 @@ plan_kernel_version() {
     if [ "${KERNEL_PINNED_COMMIT}" = 4bc24ec0b394 ]; then
         old=1; set_conf KERNEL_PINNED_COMMIT "$(unset KERNEL_PINNED_COMMIT; mk_config_defaults; echo "${KERNEL_PINNED_COMMIT}")"
     fi
-    plan_kernel_use || done_step kernel-build || [ "${KERNEL_TRACK}" = pinned ] || { [ "${old}" = 0 ] && ! plan_kernel_linkless; } || set_conf KERNEL_TRACK pinned
+    plan_kernel_use || done_step kernel-build || [ "${KERNEL_TRACK}" = pinned ] || { [ "${old}" = 0 ] && ! plan_kernel_unfit; } || set_conf KERNEL_TRACK pinned
 }
 plan_defaults() {
     plan_kernel_version
@@ -193,7 +205,7 @@ step_plan() {
         guard="child locked down, watcher stops it on a violation"
         { [ "${CHILD_LOCKDOWN}" != none ] && [ "${AUTO_DESTROY_ON_DETECTION}" = true ] && [ "${WATCHER_ENABLE}" = true ]; } || guard="relaxed (lockdown ${CHILD_LOCKDOWN}, automatic stop ${AUTO_DESTROY_ON_DETECTION})"
         note=""
-        ! plan_kernel_linkless || note+="\n- The installed kernel ${DET_MK_KERNEL} was built without the connection to the child, so no launch can work with it. A new one is built."
+        ! plan_kernel_unfit || note+="\n- $(plan_kernel_why) A new one is built."
         [ "${DET_IOMMU_ACTIVE}" = yes ] || note+="\n- The IOMMU is off now. The new boot entries switch it on; if devices are refused later, enable VT-d / AMD-Vi in the firmware."
         plan_kernel_use || [ -z "${DET_BUILD_FREE_MIB}" ] || [ "${DET_BUILD_FREE_MIB}" -ge 12000 ] || note+="\n- Only $(( DET_BUILD_FREE_MIB / 1000 )) GB are free for the kernel build, which needs about 12. Choose another folder under 'kernel', or free some space."
         text="An isolated agent gets a Linux kernel of its own beside this one, with CPUs and memory taken from this machine. These settings fit what the scan found: ${DET_CPU_COUNT} CPUs, about ${DET_MEM_PHYS_GIB} GB of memory.\n\nYour normal boot entries stay as they are. It takes ${build} and needs internet; then one restart.${note}"
@@ -296,7 +308,7 @@ step_packages() {
 # ============================================================= 3. kernel ===
 kernel_ask() {
     local choice=build src base menu need free track
-    if [ -n "${DET_MK_KERNEL}" ] && ! plan_kernel_linkless; then
+    if [ -n "${DET_MK_KERNEL}" ] && ! plan_kernel_unfit; then
         choice=$(ui_menu "$(T 3 'Multikernel kernel')" "A multikernel kernel is already installed: ${DET_MK_KERNEL}${DET_MK_CONFIG_MISSING:+\n\nWARNING - its config lacks: ${DET_MK_CONFIG_MISSING}\nRebuilding is recommended.}" \
             use "Use ${DET_MK_KERNEL}" build "Build a fresh one from source") || ui_cancelled
     fi
@@ -337,18 +349,33 @@ step_kernel() {
     ui_yesno "$(T 3 'Start the build')" "Ready to build. This is the long step:\n\n- running-local: ~15-60 min\n- running: ~1-4 hours\n\nThe build output scrolls on screen; you can leave it running. If it fails, the error is the last lines shown and in ${MK_LOG_DIR}/install.log.\n\nStart now?" y || { mk_warn "kernel build postponed - run the installer again to continue"; exit 0; }
     local flags=(--src "${src}" --base "${base}" --track "${track}"); [ "${track}" != pinned ] || flags+=(--commit "${KERNEL_PINNED_COMMIT}"); [ "${menu}" = true ] && flags+=(--menuconfig)
     [ "${MK_DRY_RUN:-0}" = 1 ] && flags+=(--dry-run)
+    # stop before the long build when its result could not show the child's screen
+    ! mk_kernel_dark none "$(plan_devices)" || flags+=(--need-screen)
     kernel_changes kerf
     ui_run "Step 3 of ${TOTAL}: building the multikernel kernel" bash "${SRC_ROOT}/pre-install/build-multikernel.sh" "${flags[@]}" \
-        || { ui_msg "$(T 3 'Kernel build failed')" "The build stopped (see the last lines above).\n\nCommon causes: a missing package (re-run the installer - step 2 is skipped once done, so install it by hand), out of disk space, or 'required options missing' (choose 'running' instead of 'running-local').\n\n${FAILHINT}"; exit 1; }
+        || { ui_msg "$(T 3 'Kernel build failed')" "The build stopped (see the last lines above).\n\nCommon causes: a missing package (re-run the installer - step 2 is skipped once done, so install it by hand), out of disk space, or 'required options missing' (choose 'running' instead of 'running-local'), or a 'latest' kernel that cannot give the child a screen (choose 'pinned').\n\n${FAILHINT}"; exit 1; }
     if [ "${MK_DRY_RUN:-0}" != 1 ]; then
         local kv; kv=$(cat "${MK_STATE}/built-kernel" 2>/dev/null)
         [ -n "${kv}" ] && [ -d "/lib/modules/${kv}" ] || { ui_msg "$(T 3 'Kernel build failed')" "The build finished without recording an installed kernel version.\n\n${FAILHINT}"; exit 1; }
-        set_conf HOST_KERNEL_VERSION "${kv}"; set_conf CHILD_BUILD_VERSION 0; mk_child_was_outdated
+        set_conf HOST_KERNEL_VERSION "${kv}"
+        # a child on a disk keeps its system, and child_sync brings it the new modules
+        [ "${CHILD_ROOT_MODE}" = disk ] || { set_conf CHILD_BUILD_VERSION 0; mk_child_was_outdated; }
         unmark kernel-build kernel-use
     fi
     ui_init
     [ "${DET_SECUREBOOT}" = enabled ] && ui_msg "$(T 3 'Secure Boot reminder')" "Secure Boot is on: the new kernel image is NOT signed and will be refused at boot. Turn Secure Boot off in the firmware setup, or sign /boot/vmlinuz-${HOST_KERNEL_VERSION:-<version>} yourself before rebooting."
     mark kernel
+}
+
+# With --all-screens the devices come after the kernel, which was taken without
+# knowing them (a "latest" one may have been built without patches/0002): ask
+# again when its child could not light the screen chosen since
+kernel_recheck() {
+    # a dry run builds nothing, so its kernel stays the old one
+    [ "${MK_DRY_RUN:-0}" != 1 ] && done_step kernel && mk_kernel_dark "${HOST_KERNEL_VERSION:-none}" "$(plan_devices)" || return 0
+    ui_msg "$(T 3 'Another kernel is needed')" "The kernel ${HOST_KERNEL_VERSION:-in use} cannot start graphics drivers in a child, so the screen you just gave to the child would stay dark.\n\nThe kernel step comes again now. (To keep this kernel instead, cancel, and leave the graphics card out in the devices step.)"
+    unmark kernel; step_kernel
+    done_step kerf || step_kerf
 }
 
 # =============================================================== 4. kerf ===
@@ -943,7 +970,7 @@ fi
 
 if [ -z "${MK_INSTALL_ONLY:-}" ] && done_step done; then
     mk_detect_all >/dev/null 2>&1 || true; mk_detect_load
-    note=""; ! plan_kernel_linkless || note="The installed kernel ${DET_MK_KERNEL} was built without the connection to the child, so no launch can work with it. Choose 'Change settings', then INSTALL: that builds a new one.\n\n"
+    note=""; ! plan_kernel_unfit || note="$(plan_kernel_why) Choose 'Change settings', then INSTALL: that builds a new one.\n\n"
     act=$(ui_menu "PROJ-MK-ULTRA is installed" "${note}What would you like to do?" \
         status "Show status" reconfigure "Change settings" \
         bootentries "Rewrite boot entries" smoke "Run the smoke test again" quit "Exit") || exit 0
@@ -965,6 +992,7 @@ STEPS="${MK_INSTALL_ONLY:-welcome plan packages kernel kerf resources devices di
 for s in ${STEPS}; do
     # MK_INSTALL_ONLY names steps to run again even when already done
     if [ "${s}" = welcome ] || [ -n "${MK_INSTALL_ONLY:-}" ] || ! done_step "${s}"; then "step_${s}"; fi
+    [ "${s}" != devices ] || [ -n "${MK_INSTALL_ONLY:-}" ] || kernel_recheck
 done
 [ -n "${MK_INSTALL_ONLY:-}" ] && exit 0
 step_done
