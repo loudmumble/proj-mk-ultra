@@ -17,6 +17,8 @@
 #                        running-local = distro config trimmed to loaded modules (fast)
 #   --jobs N|auto        parallel jobs (auto = RAM-aware)
 #   --menuconfig         review the merged config interactively before building
+#   --need-screen        stop before the build if a child of this kernel could not
+#                        light a screen (patches/0002 does not apply)
 #   --config-only        stop after configuring + verifying (no build)
 #   --dry-run            show what would happen
 #
@@ -34,7 +36,7 @@ mk_load_config
 FRAGMENT="${MK_ROOT}/config/multikernel-proj-mk-ultra.fragment"
 UPSTREAM="https://github.com/multikernel/linux.git"
 SRC="${KERNEL_SRC}"; COMMIT="${KERNEL_PINNED_COMMIT}"; BASE="${KERNEL_BASE_CONFIG}"
-JOBS="${KERNEL_BUILD_JOBS}"; MENU="${KERNEL_MENUCONFIG}"; CONFIG_ONLY=0; TRACK="${KERNEL_TRACK}"
+JOBS="${KERNEL_BUILD_JOBS}"; MENU="${KERNEL_MENUCONFIG}"; CONFIG_ONLY=0; NEED_SCREEN=0; TRACK="${KERNEL_TRACK}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -45,9 +47,10 @@ while [ $# -gt 0 ]; do
         --jobs) JOBS="$2"; shift ;;
         --menuconfig) MENU=true ;;
         --config-only) CONFIG_ONLY=1 ;;
+        --need-screen) NEED_SCREEN=1 ;;
         --dry-run) MK_DRY_RUN=1 ;;
         --ignore-space) MK_SPACE_CHECK=off ;;
-        -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) mk_die "unknown option: $1" ;;
     esac
     shift
@@ -114,7 +117,8 @@ apply_patches() {
             # upstream the code they touch has changed (often because the
             # limit they lift was fixed upstream); the build is still valid.
             mk_warn "skipped (does not apply to current upstream): $(basename "${p}")"
-            case "${p}" in
+            case "${NEED_SCREEN}${p}" in
+                1*/0002-*) mk_die "the child is to get the screen, and without this patch it would stay dark. Choose the pinned kernel (--track pinned), or leave the graphics card with the host" ;;
                 */0002-*) mk_info "  without it a child cannot take over a screen; for that, build with --track pinned" ;;
                 *) mk_info "  it only matters for very large pools; if 'mkultra pool probe' tops out low, build with --track pinned" ;;
             esac

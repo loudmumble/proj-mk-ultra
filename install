@@ -128,7 +128,12 @@ plan_step() { # STEP-FUNCTION - its own questions; Cancel comes back to the page
 # an installed one that cannot reach a child is of no use, whatever was chosen
 plan_kernel_linkless() { [ -n "${DET_MK_KERNEL}" ] && [[ "${DET_MK_CONFIG_MISSING}" == *VSOCKETS* ]]; }
 # nor one whose child leaves the screen dark that it is to get
-plan_kernel_dark() { [ -n "${DET_MK_KERNEL}" ] && mk_kernel_dark "${DET_MK_KERNEL}" "${CHILD_DEVICES:-}"; }
+plan_kernel_dark() { [ -n "${DET_MK_KERNEL}" ] && mk_kernel_dark "${DET_MK_KERNEL}" "$(plan_devices)"; }
+plan_devices() { # CHILD_DEVICES as full PCI addresses, as a launch sees them
+    local d; set -f
+    for d in ${CHILD_DEVICES:-}; do MK_DEVMAP_READONLY=1 mk_devices_resolve "${d}" 2>/dev/null || echo "${d}"; done | xargs
+    set +f
+}
 plan_kernel_unfit() { plan_kernel_linkless || plan_kernel_dark; }
 plan_kernel_why() {
     if plan_kernel_linkless; then echo "The installed kernel ${DET_MK_KERNEL} was built without the connection to the child, so no launch can work with it."
@@ -344,9 +349,11 @@ step_kernel() {
     ui_yesno "$(T 3 'Start the build')" "Ready to build. This is the long step:\n\n- running-local: ~15-60 min\n- running: ~1-4 hours\n\nThe build output scrolls on screen; you can leave it running. If it fails, the error is the last lines shown and in ${MK_LOG_DIR}/install.log.\n\nStart now?" y || { mk_warn "kernel build postponed - run the installer again to continue"; exit 0; }
     local flags=(--src "${src}" --base "${base}" --track "${track}"); [ "${track}" != pinned ] || flags+=(--commit "${KERNEL_PINNED_COMMIT}"); [ "${menu}" = true ] && flags+=(--menuconfig)
     [ "${MK_DRY_RUN:-0}" = 1 ] && flags+=(--dry-run)
-    kernel_changes kerf
+    # stop before the long build when its result could not show the child's screen
+    ! mk_kernel_dark none "$(plan_devices)" || flags+=(--need-screen)
+    kernel_changes kerf; KERNEL_TRIED=1
     ui_run "Step 3 of ${TOTAL}: building the multikernel kernel" bash "${SRC_ROOT}/pre-install/build-multikernel.sh" "${flags[@]}" \
-        || { ui_msg "$(T 3 'Kernel build failed')" "The build stopped (see the last lines above).\n\nCommon causes: a missing package (re-run the installer - step 2 is skipped once done, so install it by hand), out of disk space, or 'required options missing' (choose 'running' instead of 'running-local').\n\n${FAILHINT}"; exit 1; }
+        || { ui_msg "$(T 3 'Kernel build failed')" "The build stopped (see the last lines above).\n\nCommon causes: a missing package (re-run the installer - step 2 is skipped once done, so install it by hand), out of disk space, or 'required options missing' (choose 'running' instead of 'running-local'), or a 'latest' kernel that cannot give the child a screen (choose 'pinned').\n\n${FAILHINT}"; exit 1; }
     if [ "${MK_DRY_RUN:-0}" != 1 ]; then
         local kv; kv=$(cat "${MK_STATE}/built-kernel" 2>/dev/null)
         [ -n "${kv}" ] && [ -d "/lib/modules/${kv}" ] || { ui_msg "$(T 3 'Kernel build failed')" "The build finished without recording an installed kernel version.\n\n${FAILHINT}"; exit 1; }
@@ -356,6 +363,15 @@ step_kernel() {
     ui_init
     [ "${DET_SECUREBOOT}" = enabled ] && ui_msg "$(T 3 'Secure Boot reminder')" "Secure Boot is on: the new kernel image is NOT signed and will be refused at boot. Turn Secure Boot off in the firmware setup, or sign /boot/vmlinuz-${HOST_KERNEL_VERSION:-<version>} yourself before rebooting."
     mark kernel
+}
+
+# With --all-screens the devices come after the kernel, which was taken without
+# knowing them: ask again when its child could not light the screen chosen since
+kernel_recheck() {
+    [ -z "${KERNEL_TRIED:-}" ] && done_step kernel && mk_kernel_dark "${HOST_KERNEL_VERSION:-none}" "$(plan_devices)" || return 0
+    ui_msg "$(T 3 'Another kernel is needed')" "The kernel ${HOST_KERNEL_VERSION:-in use} was built before graphics drivers could start in a child, so the screen you just gave to the child would stay dark.\n\nThe kernel step comes again now. (To keep this kernel instead, cancel, and leave the graphics card out in the devices step.)"
+    unmark kernel; step_kernel
+    done_step kerf || step_kerf
 }
 
 # =============================================================== 4. kerf ===
@@ -972,6 +988,7 @@ STEPS="${MK_INSTALL_ONLY:-welcome plan packages kernel kerf resources devices di
 for s in ${STEPS}; do
     # MK_INSTALL_ONLY names steps to run again even when already done
     if [ "${s}" = welcome ] || [ -n "${MK_INSTALL_ONLY:-}" ] || ! done_step "${s}"; then "step_${s}"; fi
+    [ "${s}" != devices ] || [ -n "${MK_INSTALL_ONLY:-}" ] || kernel_recheck
 done
 [ -n "${MK_INSTALL_ONLY:-}" ] && exit 0
 step_done

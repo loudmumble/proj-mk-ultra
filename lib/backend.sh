@@ -1400,7 +1400,8 @@ mk_child_wait_audit() { # NAME [MARK of the run that is meant]
                 if mk_child_volatile_note "${text}"; then
                     mk_warn "the child found no usable data partition: the agent's work is in memory and is gone at a stop. $([ "${RESULTS_SAVE}" = true ] && echo "'sudo mkultra stop' saves the results first" || echo "Take the results before: sudo mkultra fetch DIR")"
                     # not a reason to erase its system and build it again unasked
-                    [ "${CHILD_ROOT_MODE:-ram}" = ram ] || [ "${CHILD_BUILD_VERSION:-0}" -ge "${MK_CHILD_BUILD_VERSION}" ] \
+                    # (4: the first version that saves the results at its own shutdown)
+                    [ "${CHILD_ROOT_MODE:-ram}" = ram ] || [ "${CHILD_BUILD_VERSION:-0}" -ge 4 ] \
                         || mk_warn "this child was built by an older version: when it shuts itself down, nothing is saved. End it with 'sudo mkultra stop', or build it again: sudo bash ${MK_ROOT}/pre-install/install-child-kernel.sh"
                     mk_run_note volatile "${name}" "${mark}"
                 else mk_run_note ondisk "${name}" "${mark}"; fi
@@ -1806,7 +1807,20 @@ mk_child_can_show() { # "pci pci ..."
         mk_err "neither the kernel nor the child has a driver for graphics card ${d}: the screen would stay dark"
         return 1
     done
-    ! mk_kernel_dark "${HOST_KERNEL_VERSION:-$(uname -r)}" "$1" || { mk_err "this kernel was built before graphics drivers could start in a child: the screen would stay dark. Build a new one: sudo bash ./install, then 'Change settings' and INSTALL. Until then, without the screen: sudo mkultra launch --console --no-devices"; return 1; }
+    mk_child_lit "$1"
+}
+# The same for the kernel the child will run. What an image of the user's own
+# can do is not known: said, not refused, as the host takes a dark screen back.
+mk_child_dark() { # "pci pci ..."
+    local v="${HOST_KERNEL_VERSION:-$(uname -r)}"
+    if [ -n "${CHILD_KERNEL_PATH:-}" ] && ! cmp -s "${CHILD_KERNEL_PATH}" "$(mk_kernel_image "${v}")"; then
+        ! mk_kernel_dark none "$1" || mk_warn "the child runs your own kernel image ${CHILD_KERNEL_PATH} (CHILD_KERNEL_PATH): it can only light the screen if it was built with patches/0002"
+        return 1
+    fi
+    mk_kernel_dark "${v}" "$1"
+}
+mk_child_lit() { # "pci pci ..."
+    ! mk_child_dark "$1" || { mk_err "this kernel was built before graphics drivers could start in a child: the screen would stay dark. Build a new one: sudo bash ./install, then 'Change settings' and INSTALL. Until then, without the screen: sudo mkultra launch --console --no-devices"; return 1; }
 }
 # With a graphics card the child's messages also go to its screen.
 mk_child_consoles() { # "pci pci ..."
