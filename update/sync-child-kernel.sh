@@ -40,7 +40,7 @@ if [ "${MK_DRY_RUN:-0}" = 1 ]; then
 fi
 
 R=$(mktemp -d /run/mkultra-sync.XXXXXX)
-trap 'sync; if mountpoint -q "${R}"; then umount "${R}" || mk_err "could not unmount ${R} - do not launch the child until it is unmounted"; fi; rmdir "${R}" 2>/dev/null' EXIT
+trap 'sync; if mountpoint -q "${R}"; then umount "${R}" || { mk_err "could not unmount ${R} - do not launch the child until it is unmounted"; exit 1; }; fi; rmdir "${R}" 2>/dev/null' EXIT
 mk_child_mount "${CHILD_ROOT_DEVICE}" "${CHILD_ROOT_FS}" "${R}" || mk_die "mount failed"
 mk_step "Modules ${KVER}"
 # The child has run: its filesystem is untrusted. Resolve destinations the
@@ -51,6 +51,12 @@ FWDST="$(mk_child_path "${R}" /lib/firmware)" || mk_die "child /lib/firmware pat
 case "${MODDST}/" in "${R}"/*) ;; *) mk_die "internal: ${MODDST} is outside the child root" ;; esac
 case "${FWDST}/" in "${R}"/*) ;; *) mk_die "internal: ${FWDST} is outside the child root" ;; esac
 mkdir -p "${MODDST}" "${FWDST}" || mk_die "cannot create the module/firmware directories in the child"
+# NVIDIA's driver was compiled into the child for the kernel before, and is not
+# on this host: say so, or a launch would count on it for the screen
+if [ -n "${CHILD_NVIDIA_BUILT:-}" ]; then
+    nv="${CHILD_NVIDIA_BUILT}"; mk_config_set CHILD_NVIDIA_BUILT "" || mk_die "the settings could not be saved"
+    mk_warn "NVIDIA's own driver (${nv}) in the child does not work with this kernel. To compute on that card, install the child again: sudo bash ${MK_ROOT}/pre-install/install-child-kernel.sh (erases its system, /data stays)"
+fi
 # modules.dep & co. are copied from the host's depmod output; depmod is not
 # run against the untrusted tree.
 mk_run rsync -a --delete --exclude build --exclude source "/lib/modules/${KVER}/" "${MODDST}/" || mk_die "copying the modules failed (is the child root full?)"

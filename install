@@ -132,9 +132,11 @@ plan_kernel_use() { # keep the multikernel kernel there is? One that lacks optio
 }
 # will the child run on another kernel than the one it was made for?
 plan_kernel_changes() { ! plan_kernel_use || [ "${HOST_KERNEL_VERSION:-}" != "${DET_MK_KERNEL}" ]; }
-# kerf, the child's modules, the boot entries and the test belong to one kernel;
-# noted before that kernel changes, so that an interrupted run cannot skip them
-kernel_changes() { unmark kerf bootentries smoke; mark child-sync; }
+# The child's modules, the boot entries and the test belong to one kernel; noted
+# before that kernel changes, so that an interrupted run cannot skip them. kerf
+# too for one that is built here. What fits another one is not known: it keeps
+# the kerf there is, and the first test shows whether they work together.
+kernel_changes() { unmark bootentries smoke "$@"; mark child-sync; }
 plan_distro() { case "${CHILD_DISTRO:-auto}" in auto) case "${DET_DISTRO_FAMILY}" in arch|debian|fedora) echo "${DET_DISTRO_FAMILY}" ;; *) echo debian ;; esac ;; *) echo "${CHILD_DISTRO}" ;; esac; }
 # the image there is can be used: nothing to build
 plan_child_ready() {
@@ -331,7 +333,7 @@ step_kernel() {
     ui_yesno "$(T 3 'Start the build')" "Ready to build. This is the long step:\n\n- running-local: ~15-60 min\n- running: ~1-4 hours\n\nThe build output scrolls on screen; you can leave it running. If it fails, the error is the last lines shown and in ${MK_LOG_DIR}/install.log.\n\nStart now?" y || { mk_warn "kernel build postponed - run the installer again to continue"; exit 0; }
     local flags=(--src "${src}" --base "${base}" --track "${track}"); [ "${track}" != pinned ] || flags+=(--commit "${KERNEL_PINNED_COMMIT}"); [ "${menu}" = true ] && flags+=(--menuconfig)
     [ "${MK_DRY_RUN:-0}" = 1 ] && flags+=(--dry-run)
-    kernel_changes
+    kernel_changes kerf
     ui_run "Step 3 of ${TOTAL}: building the multikernel kernel" bash "${SRC_ROOT}/pre-install/build-multikernel.sh" "${flags[@]}" \
         || { ui_msg "$(T 3 'Kernel build failed')" "The build stopped (see the last lines above).\n\nCommon causes: a missing package (re-run the installer - step 2 is skipped once done, so install it by hand), out of disk space, or 'required options missing' (choose 'running' instead of 'running-local').\n\n${FAILHINT}"; exit 1; }
     if [ "${MK_DRY_RUN:-0}" != 1 ]; then
