@@ -498,6 +498,9 @@ mk_gpus_without_driver() { # "pci pci ..."
     for d in $1; do if mk_is_gpu "${d}" && [ -z "$(mk_gpu_driver "${d}")" ]; then out+="${d} "; fi; done
     echo "${out% }"
 }
+# A new kernel: also a child whose settings the installer may bring back (its
+# marks os-was-SYSTEM-VERSION) has the modules of the one before
+mk_child_was_outdated() { [ ! -f "${MK_STATE}/install.state" ] || sed -i 's/^\(os-was-[a-z]*\)-[0-9]*=done$/\1-0=done/' "${MK_STATE}/install.state"; }
 # A kernel without the driver ('running-local' leaves out what was not loaded)
 # gets it: the same configuration, built again on top of the last build.
 mk_kernel_add_gpu() { # PCI...
@@ -507,6 +510,7 @@ mk_kernel_add_gpu() { # PCI...
     bash "${MK_ROOT}/pre-install/build-multikernel.sh" --base running || { mk_err "the kernel could not be built"; return 1; }
     mk_load_config
     mk_config_set CHILD_BUILD_VERSION 0         # the child has the modules of the kernel before
+    mk_child_was_outdated
     [ ! -f "${MK_BOOT_ENV}" ] || mk_boot_entries_write || mk_warn "boot entries not refreshed: sudo mkultra boot-entries refresh"
     if [ -n "$(mk_gpus_without_driver "$*")" ]; then mk_err "the new kernel still has no driver for $*"; return 1; fi
     mk_ok "the kernel has the driver now. Restart, choose 'PROJ-MK-ULTRA - host only', and run: sudo mkultra launch"
@@ -1940,7 +1944,7 @@ mk_guard_start() { # NAME MARK
     [ -f "${MK_HANDOVER}" ] || { [ "${RESULTS_SAVE}" = true ] && mk_results_in_memory "$1"; } || return 0
     systemctl stop mkultra-guard.service 2>/dev/null
     systemctl reset-failed mkultra-guard.service 2>/dev/null
-    systemd-run --quiet --collect --unit=mkultra-guard --setenv=SUDO_USER="${SUDO_USER:-}" "${MK_ROOT}/bin/mkultra" _guard "$1" "$2" 2>/dev/null && return 0
+    systemd-run --quiet --collect --unit=mkultra-guard --setenv=SUDO_USER="${SUDO_USER:-}" "${MK_ROOT}/bin/mkultra" --conf "$(readlink -f "${MK_CONF}")" _guard "$1" "$2" 2>/dev/null && return 0
     [ ! -f "${MK_HANDOVER}" ] || mk_warn "nothing watches for the end of the child: give the screen back over SSH with: sudo mkultra stop ${1}"
 }
 mk_guard_run() { # NAME MARK
@@ -1953,8 +1957,8 @@ mk_guard_run() { # NAME MARK
                 mk_info "$1 is shutting down - saving the agent's results"
                 # the child waits a while for another try
                 for (( i=1; i<=3; i++ )); do
-                    # with the settings of now: who gets the results may have changed
-                    rc=0; ( mk_load_config; [ "${RESULTS_SAVE}" = true ] || exit 7; mk_results_save "$1" "$2" ) || rc=$?
+                    # with the settings of now, also when one was taken out: who gets the results may have changed
+                    rc=0; ( unset RESULTS_SAVE RESULTS_DIR RESULTS_USER FETCH_MAX_MB; mk_load_config; [ "${RESULTS_SAVE}" = true ] || exit 7; mk_results_save "$1" "$2" ) || rc=$?
                     [ "${rc}" = 1 ] && [ "${i}" -lt 3 ] && [ "$(mk_run_mark "$1")" = "$2" ] && [ "$(mk_instance_status "$1")" = active ] || break
                     mk_warn "that did not work - trying again"; sleep "${MK_GUARD_POLL:-2}"
                 done
@@ -1966,11 +1970,11 @@ mk_guard_run() { # NAME MARK
                 esac
                 save=""
             elif [ $(( SECONDS - since )) -gt 60 ]; then failed=0
-            # a child built before this, or one that does not answer
-            else failed=$(( failed + 1 )); [ "${failed}" -lt 10 ] || save=""; fi
+            # a child built before this, or one that does not answer now: less often
+            else failed=$(( failed + 1 )); fi
             watch=""
         fi
-        if [ -n "${save}" ] && [ -z "${watch}" ]; then
+        if [ -n "${save}" ] && [ -z "${watch}" ] && { [ "${failed}" -lt 10 ] || [ $(( SECONDS - since )) -ge "${MK_GUARD_RETRY:-30}" ]; }; then
             mk_py "${MK_ROOT}/lib/child-link.py" watch "${id}" 2>/dev/null & watch=$!; since="${SECONDS}"
         fi
         sleep "${MK_GUARD_POLL:-2}"

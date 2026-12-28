@@ -33,6 +33,7 @@ LINK_DIR = "/run/mkultra/link"
 WATCHED, TAKING, TAKEN = (f"{LINK_DIR}/{name}" for name in ("watched", "taking", "taken"))
 # between this program and 'sandbox.py hold': one name for each request
 HOLD, HELD = f"{LINK_DIR}/hold", "/run/mkultra/held"
+KEPT = "kept-"          # in front of a request whose copy is made
 HOLD_WAIT = 120         # an audit or a new session may be under way
 HOLD_KEPT = 420         # after the copy: the host waits up to 300 s for its other commands before it ends this child
 MAX_DEPTH = 200         # folders inside each other; one file descriptor each
@@ -178,16 +179,32 @@ def hold(conn):
             if time.monotonic() > until or select.select([conn], [], [], 0.1)[0]:
                 return
         with open(f"{HELD}/{name}", encoding="ascii") as src:
-            if src.read() != "held":
-                conn.sendall(b"N")
+            said = src.read()
+            if said != "held":
+                conn.sendall(b"B" if said == "broken" else b"N")
                 conn.recv(1)
                 return
         conn.sendall(b"H")
         if conn.recv(1) == b"k":
+            mark(f"{LINK_DIR}/{name}", True)
+            os.rename(f"{LINK_DIR}/{name}", f"{HOLD}/{KEPT}{name}")
             conn.sendall(b"k")
             time.sleep(HOLD_KEPT)
     finally:
+        mark(f"{HOLD}/{KEPT}{name}", False)
         mark(f"{HOLD}/{name}", False)
+
+
+def holds_left():
+    """By a broker that was started again. The host counts on what it was
+    promised: such a pause goes on for its time."""
+    for name in os.listdir(HOLD):
+        if name.startswith(KEPT):
+            later = threading.Timer(HOLD_KEPT, mark, (f"{HOLD}/{name}", False))
+            later.daemon = True
+            later.start()
+        else:
+            mark(f"{HOLD}/{name}", False)
 
 
 def send_results(conn):
@@ -388,8 +405,7 @@ def main():
     for left in (WATCHED, TAKING, TAKEN):       # by a broker that was started again
         mark(left, False)
     os.makedirs(HOLD, exist_ok=True)
-    for name in os.listdir(HOLD):
-        mark(f"{HOLD}/{name}", False)
+    holds_left()
     services = [(mkvsock.PORT_RESULTS, results), (mkvsock.PORT_STATUS, status), (mkvsock.PORT_ENDING, ending),
                 (mkvsock.PORT_HOLD, hold)]
     with open("/proc/cmdline", encoding="utf-8") as src:

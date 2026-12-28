@@ -306,11 +306,14 @@ def hold(cid):
         return None
     try:
         sock.settimeout(150)
-        if sock.recv(1) == b"H":
-            return sock
+        said = sock.recv(1)
     except OSError:
-        pass
+        said = b""
+    if said == b"H":
+        return sock
     sock.close()
+    if said == b"B":
+        raise Refused("the child's sandbox audit has failed")
     return None
 
 

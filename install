@@ -138,7 +138,11 @@ plan_child_ready() {
 # that one is installed
 plan_os_was() { local d v; for d in arch debian fedora; do for (( v=0; v<=MK_CHILD_BUILD_VERSION; v++ )); do ! done_step "os-was-${d}-${v}" || echo "${d} ${v}"; done; done; }
 plan_os_settled() { local was; was="$(plan_os_was)"; [ -z "${was}" ] || unmark "os-was-${was/ /-}"; }
+# choosing another system sets the version to 0: with any other one, a build
+# has replaced the child since (also one without this installer)
+plan_os_check() { [ "${CHILD_BUILD_VERSION:-0}" = 0 ] || plan_os_settled; }
 plan_os_back() { # the child there is stays: so do its settings
+    plan_os_check
     local was; was="$(plan_os_was)"; [ -n "${was}" ] || return 0
     set_conf CHILD_DISTRO "${was% *}"; set_conf CHILD_BUILD_VERSION "${was#* }"; plan_os_settled
 }
@@ -151,7 +155,7 @@ step_plan() {
     [ "${UNATTENDED}" = 0 ] || return 0
     [ "${ALL_SCREENS}" = 0 ] || { plan_all; return; }
     mk_detect_load
-    plan_defaults
+    plan_defaults; plan_os_check
     local pick text kernel devs where os guard note build
     local was ver
     while :; do
@@ -312,7 +316,7 @@ step_kernel() {
     if [ "${MK_DRY_RUN:-0}" != 1 ]; then
         local kv; kv=$(cat "${MK_STATE}/built-kernel" 2>/dev/null)
         [ -n "${kv}" ] && [ -d "/lib/modules/${kv}" ] || { ui_msg "$(T 3 'Kernel build failed')" "The build finished without recording an installed kernel version.\n\n${FAILHINT}"; exit 1; }
-        set_conf HOST_KERNEL_VERSION "${kv}"; set_conf CHILD_BUILD_VERSION 0
+        set_conf HOST_KERNEL_VERSION "${kv}"; set_conf CHILD_BUILD_VERSION 0; mk_child_was_outdated
         unmark kernel-build kernel-use
     fi
     ui_init
@@ -734,8 +738,10 @@ step_security() {
 
 # ========================================================== 10. finalize ===
 install_tree() {
-    # whoever installs gets the agent's results
-    [ -n "${RESULTS_USER}" ] || [ -z "${SUDO_USER:-}" ] || [ "${SUDO_USER}" = root ] || set_conf RESULTS_USER "${SUDO_USER}"
+    # whoever installs gets the agent's results. Only the first time: an empty
+    # RESULTS_USER after that was chosen (each stop has its own)
+    done_step results-user || [ -n "${RESULTS_USER}" ] || [ -z "${SUDO_USER:-}" ] || [ "${SUDO_USER}" = root ] || set_conf RESULTS_USER "${SUDO_USER}"
+    done_step results-user || mark results-user
     if [ "$(readlink -f "${SRC_ROOT}")" != "$(readlink -f "${MK_PREFIX}")" ]; then
         mk_info "installing files to ${MK_PREFIX}"
         mk_run mkdir -p "${MK_PREFIX}"

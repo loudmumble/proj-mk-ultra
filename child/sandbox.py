@@ -526,9 +526,11 @@ def hold():
             while names := set(os.listdir(HOLD)):
                 if names - answered:
                     # an agent with sudo has no sandbox to be stopped in
-                    held = config().get("sandbox") != "off" and freeze(stopped)
+                    # (no audit runs meanwhile: what the last one found still counts)
+                    broken = os.path.exists(BROKEN)
+                    held = not broken and config().get("sandbox") != "off" and freeze(stopped)
                     for name in names - answered:
-                        write(f"{HELD}/{name}.new", "held" if held else "no")
+                        write(f"{HELD}/{name}.new", "broken" if broken else "held" if held else "no")
                         os.rename(f"{HELD}/{name}.new", f"{HELD}/{name}")
                     answered |= names
                 time.sleep(0.1)
@@ -566,12 +568,13 @@ def end(start_wait=20, longest=900):
     last = time.monotonic() + longest
     idle = time.monotonic() + start_wait
     while time.monotonic() < min(idle, last):
-        if os.path.exists(f"{LINK_DIR}/taken"):
+        busy = os.path.exists(f"{LINK_DIR}/taking")     # also what a person fetches meanwhile
+        if os.path.exists(f"{LINK_DIR}/taken") and not busy:
             with open(f"{LINK_DIR}/taken", encoding="ascii") as src:
                 part = src.read() == "part"
             console("MKULTRA: the host has the results" + (", without some that could not be read" if part else ""))
             return
-        if os.path.exists(f"{LINK_DIR}/taking"):
+        if busy:
             idle = time.monotonic() + start_wait
         time.sleep(0.2)
     console("MKULTRA: the host did not save the results")

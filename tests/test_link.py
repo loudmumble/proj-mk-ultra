@@ -410,6 +410,17 @@ class ResultsOut(unittest.TestCase):
         self.assertEqual(os.listdir(kept), before)
         with unittest.mock.patch.dict(os.environ, {"MK_SAVE_RUN": f"{run_file} second"}):
             link.save(1, kept, 5)
+        # the host has its copy, but a person still fetches
+        with open(f"{run}/link/taking", "wb"):
+            pass
+        done = []
+        ending = threading.Thread(target=lambda: done.append(sandbox.end(start_wait=5)), daemon=True)
+        ending.start()
+        time.sleep(0.6)
+        self.assertEqual(done, [])
+        os.unlink(f"{run}/link/taking")
+        ending.join(5)
+        self.assertEqual((done, said[-1]), ([None], "MKULTRA: the host has the results"))
         os.unlink(f"{run}/link/taken")
         # one of two copies ends: the other one still holds up the shutdown
         ends = [socket.socketpair() for _ in range(2)]
@@ -452,7 +463,7 @@ class ResultsOut(unittest.TestCase):
         for module, names in ((broker, {"OUT_DIR": f"{run}/io/out", "ENDING": f"{run}/ending", "TAKING": f"{run}/link/taking",
                                         "TAKEN": f"{run}/link/taken", "LINK_DIR": f"{run}/link", "HOLD": f"{run}/link/hold",
                                         "HELD": f"{run}/held", "HOLD_KEPT": 2, "HOLD_WAIT": 5}),
-                              (sandbox, {"HOLD": f"{run}/link/hold", "HELD": f"{run}/held", "LOCK_FILE": f"{run}/lock",
+                              (sandbox, {"HOLD": f"{run}/link/hold", "HELD": f"{run}/held", "LOCK_FILE": f"{run}/lock", "BROKEN": f"{run}/broken",
                                          "sandboxed": group, "config": lambda: {}}),
                               (link, {"drop_root": lambda: None}), (link.resource, {"setrlimit": lambda *_: None})):
             for name, value in names.items():
@@ -500,6 +511,26 @@ class ResultsOut(unittest.TestCase):
             holder.start()                      # an agent with sudo cannot be held
             self.assertIsNone(link.hold(1))
             holder.join(10)
+            with open(f"{run}/broken", "wb"):   # an audit failed since the host last asked
+                pass
+            holder = threading.Thread(target=unit, daemon=True)
+            holder.start()
+            before = os.listdir(f"{self.tmp.name}/kept")
+            with self.assertRaises(link.Refused):
+                link.save(1, f"{self.tmp.name}/kept", 5, last=True)
+            holder.join(10)
+            self.assertEqual(os.listdir(f"{self.tmp.name}/kept"), before)
+
+    def test_a_pause_outlasts_the_broker(self):
+        hold = f"{self.tmp.name}/hold"
+        os.mkdir(hold)
+        for name in ("asked", "kept-promised"):
+            open(f"{hold}/{name}", "wb").close()
+        with unittest.mock.patch.multiple(broker, HOLD=hold, HOLD_KEPT=0.5):
+            broker.holds_left()
+            self.assertEqual(os.listdir(hold), ["kept-promised"])
+            time.sleep(1)
+            self.assertEqual(os.listdir(hold), [])
 
     @staticmethod
     def group_of(pid):

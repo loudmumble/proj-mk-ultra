@@ -1140,7 +1140,7 @@ rt_replaced() { MK_STOP_ONLY="agent|A"; mk_run_note run agent B; mk_instance_sto
 rt_same() { MK_STOP_ONLY="agent|A" mk_instance_stop agent >/dev/null; echo "$?:$(tr '\n' ' ' < "${MK_RUN}/calls")"; }
 rt_notes() { mk_run_note volatile agent A; mk_run_has volatile agent && echo yes; mk_run_note run agent B; mk_run_has volatile agent || echo no; }
 # the child shuts down: its results are saved once, by whom and where to
-rt_guard() { mk_load_config() { :; }; MK_GUARD_POLL=0.1; ( sleep 20; : > "${MK_RUN}/over" ) >/dev/null 2>&1 & MK_HANDOVER="${MK_RUN}/none"; CHILD_ROOT_MODE=ram; RESULTS_SAVE=true RESULTS_DIR="" RESULTS_USER=nobody SUDO_USER="" FETCH_MAX_MB=5; MK_STATE="${MK_RUN}"; n=0
+rt_guard() { mk_load_config() { RESULTS_SAVE=true RESULTS_DIR="" RESULTS_USER=nobody FETCH_MAX_MB=5; }; MK_GUARD_POLL=0.1; ( sleep 20; : > "${MK_RUN}/over" ) >/dev/null 2>&1 & MK_HANDOVER="${MK_RUN}/none"; CHILD_ROOT_MODE=ram; RESULTS_SAVE=true RESULTS_DIR="" RESULTS_USER=nobody SUDO_USER="" FETCH_MAX_MB=5; MK_STATE="${MK_RUN}"; n=0
     mk_instance_id() { echo 1; }; getent() { echo "nobody:x:1:1::${MK_RUN}/home:/"; }; mk_instance_status() { [ -f "${MK_RUN}/over" ] && echo loaded || echo active; }
     mk_py() { shift; echo "$1 ${3:-} ${SUDO_UID:-}" >> "${MK_RUN}/py"; case "$1" in watch) [ "$(grep -c watch "${MK_RUN}/py")" -gt 1 ] ;; save) : > "${MK_RUN}/over"; echo "/x/1"; echo "1 file(s)"; return "${code:-0}" ;; esac; }
     code="$1"; mk_guard_run agent A >/dev/null; echo "$?:$(grep save "${MK_RUN}/py" | sed "s#${MK_RUN}##"):$(cat "${MK_RUN}/last-results" 2>/dev/null)"; }
@@ -1172,6 +1172,13 @@ rt_late() { MK_GUARD_POLL=0.1; MK_HANDOVER="${MK_RUN}/none"; CHILD_ROOT_MODE=ram
     mk_load_config() { : > "${MK_RUN}/over"; RESULTS_USER=bob RESULTS_SAVE="${now}"; }; now="$1"; mk_guard_run agent A >/dev/null; cat "${MK_RUN}/n"; }
 eq "the settings at the end count: who gets them" "$(rt rt_late true)" "agent A bob"
 eq "the settings at the end count: turned off"    "$(rt rt_late false)" ""
+# a setting taken out of the file meanwhile, and a broker that is away for a while
+rt_gone() { mk_load_config() { : "${RESULTS_SAVE:=true}" "${RESULTS_USER:=}"; }; RESULTS_USER=ann; RESULTS_SAVE=true; MK_GUARD_POLL=0.05 MK_GUARD_RETRY=1 MK_HANDOVER="${MK_RUN}/none"; mk_instance_id() { echo 1; }; mk_results_in_memory() { :; }
+    mk_py() { echo x >> "${MK_RUN}/py"; [ "$(wc -l < "${MK_RUN}/py")" -gt 12 ]; }; mk_instance_status() { [ -f "${MK_RUN}/over" ] || [ "${SECONDS}" -gt "${until}" ] && echo loaded || echo active; }; until=$(( SECONDS + 15 ))
+    mk_results_save() { echo "to:${RESULTS_USER}" > "${MK_RUN}/n"; : > "${MK_RUN}/over"; }; mk_guard_run agent A >/dev/null; cat "${MK_RUN}/n"; }
+eq "a broker that was away is watched again, a recipient taken out gets nothing" "$(rt rt_gone)" "to:"
+rt_conf() { MK_CONF="${MK_RUN}/other.conf"; MK_HANDOVER="${MK_RUN}/h"; : > "${MK_HANDOVER}"; systemctl() { :; }; systemd-run() { echo "$*" > "${MK_RUN}/unit"; }; mk_have() { :; }; mk_guard_start agent A; sed "s#$(readlink -f "${MK_RUN}")#RUN#; s/.*bin.mkultra //" "${MK_RUN}/unit"; }
+eq "the guard uses the settings file of the launch" "$(rt rt_conf)" "--conf RUN/other.conf _guard agent A"
 eq "one that is refused is not"                  "$(rt rt_again 3)" 1
 rt_old() { mk_instance_status() { echo active; }; mk_child_status() { printf 'PASS 1 of 1\n  note  the work folder is in memory: x\n'; }; CHILD_ROOT_MODE=disk CHILD_BUILD_VERSION="$1" CHILD_AUDIT_WAIT=2; mk_child_wait_audit agent A 2>&1 | grep -c 'older version'; }
 eq "an older child on a disk that works in memory: said"  "$(rt rt_old 2)" 1
@@ -1326,9 +1333,17 @@ grep -q 'ERASES the child' "${IN}/osyes.out" && grep -q 'would.*debian' "${IN}/o
 grep -q 'ERASES the child' "${IN}/osno.out" && ! grep -q 'would.*debian' "${IN}/osno.out" && ok "installer: and not without a yes" || bad "installer: os on a disk, no" "$(tail -30 "${IN}/osno.out")"
 grep -q 'Step 1 of 12: What was detected' "${IN}/late.out" && grep -q 'Step 3 of 12' "${IN}/late.out" && ok "installer: --all-screens also counts for one that was begun" || bad "installer: late --all-screens" "$(tail "${IN}/late.out")"
 eq "installer: after a no the child's system is the old one again" "$(grep -o 'Child runs: *[a-z]*' "${IN}/osno.out" | tail -1 | awk '{print $3}')" arch
-osback() { ( eval "$(sed -n '/^plan_os_was()/p; /^plan_os_settled()/p; /^plan_os_back()/,/^}/p' "${ROOT}/install")"; M=" $1 "; done_step() { [[ "${M}" == *" $1 "* ]]; }; unmark() { M="${M/ $1 / }"; }; set_conf() { printf -v "$1" '%s' "$2"; }
-    CHILD_DISTRO=debian CHILD_BUILD_VERSION=0; plan_os_back; echo "${CHILD_DISTRO} ${CHILD_BUILD_VERSION}${M}" ); }
+osback() { ( eval "$(sed -n '/^plan_os_was()/p; /^plan_os_settled()/p; /^plan_os_check()/p; /^plan_os_back()/,/^}/p' "${ROOT}/install")"; M=" $1 "; done_step() { [[ "${M}" == *" $1 "* ]]; }; unmark() { M="${M/ $1 / }"; }; set_conf() { printf -v "$1" '%s' "$2"; }
+    CHILD_DISTRO=debian CHILD_BUILD_VERSION="${2:-0}"; plan_os_back; echo "${CHILD_DISTRO} ${CHILD_BUILD_VERSION}${M}" ); }
 eq "installer: the old system and its version come back" "$(osback os-was-arch-4)" "arch 4 "
+eq "installer: not after a build without the installer" "$(osback os-was-arch-4 4)" "debian 4 "
+printf 'os-was-arch-4=done\nplan=done\n' > "${W}/install.state"; ( MK_STATE="${W}"; mk_child_was_outdated )
+eq "installer: nor its version after a new kernel" "$(tr '\n' ' ' < "${W}/install.state")" "os-was-arch-0=done plan=done "
+resuser() { ( eval "$(sed -n '/^install_tree()/,/mark results-user/p' "${ROOT}/install"); }"; M="$2"; done_step() { [[ "${M}" == *" $1 "* ]]; }; mark() { M+=" $1 "; }; set_conf() { printf -v "$1" '%s' "$2"; }
+    RESULTS_USER="$1" SUDO_USER=ann; install_tree; echo "${RESULTS_USER}:${M// /}" ); }
+eq "installer: who installs gets the results"      "$(resuser '' '')" "ann:results-user"
+eq "installer: an update does not take them over"  "$(resuser '' ' results-user ')" ":results-user"
+eq "installer: nor replaces who was set"           "$(resuser bob '')" "bob:results-user"
 eq "installer: nothing to bring back" "$(osback plan)" "debian 0 plan "
 grep -q 'Keep the current child disk' "${IN}/osall.out" && grep -q 'pick}" = keep \]; then plan_os_back' "${ROOT}/install" && ! grep -q 'would install a minimal' "${IN}/osall.out" && ok "installer: keeping the disk keeps its system in the settings" || bad "installer: keep the disk" "$(tail -40 "${IN}/osall.out")"
 grep -q -- 'fedora' <<< "$(grep 'would' "${IN}/fed.out")" && ! grep -q 'would build.*debian' "${IN}/fed.out" && ok "installer: a missing tool does not lead to another system" || bad "installer: missing tool" "$(tail -30 "${IN}/fed.out")"
