@@ -1166,6 +1166,9 @@ eq "results: an account that is gone is not replaced by another" "$(rt rt_owner 
 rt_again() { mk_load_config() { RESULTS_SAVE="${2:-true}"; }; MK_GUARD_POLL=0.1; MK_HANDOVER="${MK_RUN}/none"; CHILD_ROOT_MODE=ram; RESULTS_SAVE=true; mk_instance_id() { echo 1; }; mk_results_in_memory() { :; }; mk_py() { :; }
     mk_instance_status() { [ -f "${MK_RUN}/over" ] && echo loaded || echo active; }; mk_results_save() { echo x >> "${MK_RUN}/n"; [ "$(wc -l < "${MK_RUN}/n")" -lt "${1:+$ok}" ] && return "${code}"; : > "${MK_RUN}/over"; return 0; }
     code="$1" ok=2; [ "$1" = 1 ] || { ok=9; ( sleep 1; : > "${MK_RUN}/over" ) & }; mk_guard_run agent A >/dev/null; wc -l < "${MK_RUN}/n"; }
+rt_slow() { MK_STATE="${MK_RUN}"; FETCH_MAX_MB=5 RESULTS_USER="" SUDO_USER="" RESULTS_DIR="" MK_SAVE_LONGEST=1; mk_instance_id() { echo 1; }; mkdir -p "${MK_RUN}/lib"; echo 'import time; time.sleep(8)' > "${MK_RUN}/lib/child-link.py"; MK_ROOT="${MK_RUN}"
+    local t="${SECONDS}"; mk_results_save agent A last 2>&1 | grep -c 'took too long'; [ $(( SECONDS - t )) -lt 5 ] && echo quick; }
+eq "a copy before a stop has an end" "$(rt rt_slow | tr '\n' ' ')" "1 quick "
 eq "a save that fails at the end is tried again" "$(rt rt_again 1)" 2
 rt_late() { MK_GUARD_POLL=0.1; MK_HANDOVER="${MK_RUN}/none"; CHILD_ROOT_MODE=ram; RESULTS_SAVE=true RESULTS_USER=ann; mk_instance_id() { echo 1; }; mk_results_in_memory() { :; }; mk_py() { :; }
     mk_instance_status() { [ -f "${MK_RUN}/over" ] && echo loaded || echo active; }; mk_results_save() { echo "$1 $2 ${RESULTS_USER}" >> "${MK_RUN}/n"; }
@@ -1268,6 +1271,8 @@ rm -f "${hold}"
 eq "image: no devices, this version"  "$(hfit ram 4 '' '')" fits
 eq "image: no devices, a disk"        "$(hfit disk 3 '' '')" fits
 hold="$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}").old"; mkdir -p "$(dirname "${hold}")"; : > "${hold}"
+eq "image: a disk with a screen, parts for it" "$(MK_SYSROOT="${H}"; hfit disk 2 '' 0000:01:00.0)" fits
+eq "image: a disk with a screen, none"         "$(MK_SYSROOT="${H}"; hfit disk 1 '' 0000:01:00.0)" rebuild
 eq "image: an interrupted build is made again" "$(hfit ram 4 '' '')" rebuild
 eq "image: that is no matter for a child on a disk" "$(hfit disk 4 '' '')" fits
 rm -f "${hold}"
@@ -1339,11 +1344,11 @@ eq "installer: the old system and its version come back" "$(osback os-was-arch-4
 eq "installer: not after a build without the installer" "$(osback os-was-arch-4 4)" "debian 4 "
 printf 'os-was-arch-4=done\nplan=done\n' > "${W}/install.state"; ( MK_STATE="${W}"; mk_child_was_outdated )
 eq "installer: nor its version after a new kernel" "$(tr '\n' ' ' < "${W}/install.state")" "os-was-arch-0=done plan=done "
-resuser() { ( eval "$(sed -n '/^install_tree()/,/mark results-user/p' "${ROOT}/install"); }"; M="$2"; done_step() { [[ "${M}" == *" $1 "* ]]; }; mark() { M+=" $1 "; }; set_conf() { printf -v "$1" '%s' "$2"; }
-    RESULTS_USER="$1" SUDO_USER=ann; install_tree; echo "${RESULTS_USER}:${M// /}" ); }
-eq "installer: who installs gets the results"      "$(resuser '' '')" "ann:results-user"
-eq "installer: an update does not take them over"  "$(resuser '' ' results-user ')" ":results-user"
-eq "installer: nor replaces who was set"           "$(resuser bob '')" "bob:results-user"
+resuser() { ( eval "$(sed -n '/^install_tree()/,/set_conf RESULTS_USER/p' "${ROOT}/install"); }"; MK_CONF="${W}/resuser.conf"; printf '%s\n' "$1" > "${MK_CONF}"; set_conf() { echo "$2"; }; SUDO_USER="$2"; install_tree ); }
+eq "installer: who installs gets the results"      "$(resuser 'CHILD_CPUS="1"' ann)" "ann"
+eq "installer: an update does not take them over"  "$(resuser 'RESULTS_USER=""' ann)" ""
+eq "installer: nor replaces who was set"           "$(resuser 'RESULTS_USER="bob"' ann)" ""
+eq "installer: root alone is nobody's account"     "$(resuser 'CHILD_CPUS="1"' root)" ""
 eq "installer: nothing to bring back" "$(osback plan)" "debian 0 plan "
 grep -q 'Keep the current child disk' "${IN}/osall.out" && grep -q 'pick}" = keep \]; then plan_os_back' "${ROOT}/install" && ! grep -q 'would install a minimal' "${IN}/osall.out" && ok "installer: keeping the disk keeps its system in the settings" || bad "installer: keep the disk" "$(tail -40 "${IN}/osall.out")"
 grep -q -- 'fedora' <<< "$(grep 'would' "${IN}/fed.out")" && ! grep -q 'would build.*debian' "${IN}/fed.out" && ok "installer: a missing tool does not lead to another system" || bad "installer: missing tool" "$(tail -30 "${IN}/fed.out")"

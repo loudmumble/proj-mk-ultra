@@ -97,9 +97,9 @@ sudo mkultra console                    # the agent works, and puts its results 
 sudo mkultra stop                       # they are now in ~/mkultra-results/<date and time>
 ```
 
-A child in memory is gone when it ends, so its results are saved first, by themselves: at `mkultra stop`, and when the child is shut down with Ctrl+Alt+Del. Each run gets a new folder, owned by `RESULTS_USER`, which the installer sets to who ran it; if that is empty, by who calls `sudo`. Nothing is made when `out` is empty.
+A child in memory is gone when it ends, so its results are saved first, by themselves: at `mkultra stop`, and when the child is shut down with Ctrl+Alt+Del. Each run gets a new folder, owned by `RESULTS_USER`, which the installer sets to who ran it; if that is empty, by who calls `sudo mkultra stop`, or, when the child shuts itself down, by who launched it. Nothing is made when `out` is empty.
 
-- `stop` pauses the agent for this copy, so nothing is written after it. If the child goes on running, so does the agent.
+- `stop` pauses the agent for this copy, so nothing is written after it. If the child goes on running, so does the agent. A copy that is not done after seven minutes is given up.
 - If the results cannot be saved, or not all of them, `stop` says so and asks before it ends the child. `sudo mkultra stop --discard` ends it without saving.
 - `sudo mkultra fetch NEWDIR` takes a copy while the child runs.
 - A child that crashes, that the watcher stops, or whose sandbox audit fails is not asked for its results.

@@ -738,10 +738,9 @@ step_security() {
 
 # ========================================================== 10. finalize ===
 install_tree() {
-    # whoever installs gets the agent's results. Only the first time: an empty
-    # RESULTS_USER after that was chosen (each stop has its own)
-    done_step results-user || [ -n "${RESULTS_USER}" ] || [ -z "${SUDO_USER:-}" ] || [ "${SUDO_USER}" = root ] || set_conf RESULTS_USER "${SUDO_USER}"
-    done_step results-user || mark results-user
+    # whoever installs gets the agent's results. An empty RESULTS_USER="" in the
+    # file was chosen (each stop has its own)
+    grep -q '^RESULTS_USER=' "${MK_CONF}" 2>/dev/null || [ -z "${SUDO_USER:-}" ] || [ "${SUDO_USER}" = root ] || set_conf RESULTS_USER "${SUDO_USER}"
     if [ "$(readlink -f "${SRC_ROOT}")" != "$(readlink -f "${MK_PREFIX}")" ]; then
         mk_info "installing files to ${MK_PREFIX}"
         mk_run mkdir -p "${MK_PREFIX}"

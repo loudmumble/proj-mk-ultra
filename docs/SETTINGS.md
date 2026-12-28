@@ -70,7 +70,7 @@ A change counts from the next launch. Keys marked **boot** are part of the boot 
 |---|---|---|
 | `RESULTS_SAVE` | `true` | save the agent's results on the host when a child in memory ends |
 | `RESULTS_DIR` | empty | where to; empty: `mkultra-results` in the home of `RESULTS_USER` |
-| `RESULTS_USER` | who installed | who gets them, whoever stops the child. The copy is made as this user. Empty: who calls `sudo`; without an ordinary user the copy goes to `/var/lib/mkultra/results`, made without root rights and open to root only (`RESULTS_DIR` is then not used) |
+| `RESULTS_USER` | who installed | who gets them, whoever stops the child. The copy is made as this user. Empty: who calls `sudo mkultra stop`, or who launched the child when it shuts itself down; without an ordinary user the copy goes to `/var/lib/mkultra/results`, made without root rights and open to root only (`RESULTS_DIR` is then not used) |
 | `FETCH_MAX_MB` | `1024` | most that is taken from the child in one copy |
 | `MODEL_ENDPOINT` | empty | set with `sudo mkultra endpoint set`, which checks it. Empty: none; `child`; `http://127.0.0.1:PORT` or `unix:/path` on this host. Nothing beyond this machine |
 | `MODEL_NAMES` | empty | the models the agent may use there |

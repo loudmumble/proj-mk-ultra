@@ -471,7 +471,7 @@ mk_child_image_misfit() { # "pci pci ..." -> the reason, and 0, when the child h
     fi
     if [ "${CHILD_BUILD_VERSION:-0}" -lt "${MK_CHILD_BUILD_VERSION}" ] 2>/dev/null; then
         # a child on a disk has all drivers; only the screen needs the new parts
-        [ "${CHILD_ROOT_MODE:-ram}" = ram ] || [ -n "$(mk_screens_in "$1")" ] || return 1
+        [ "${CHILD_ROOT_MODE:-ram}" = ram ] || { [ "${CHILD_BUILD_VERSION:-0}" -lt 2 ] && [ -n "$(mk_screens_in "$1")" ]; } || return 1
         echo "it was built by an older version, which lacks parts that this one needs"; return 0
     fi
     [ -n "${miss}" ] || return 1
@@ -1304,7 +1304,7 @@ mk_child_install_sandbox() { # ROOT ram|disk
 mk_py() { # SCRIPT ARGS... - with a python3 that is not influenced by the caller
     local p
     for p in /usr/bin/python3 "${MK_PREFIX}/venv/bin/python3" "$(command -v python3 2>/dev/null)"; do
-        [ -n "${p}" ] && [ -x "${p}" ] && { ${MK_PY_TIMEOUT:+timeout "${MK_PY_TIMEOUT}"} "${p}" -I -B "$@"; return; }
+        [ -n "${p}" ] && [ -x "${p}" ] && { ${MK_PY_TIMEOUT:+timeout --foreground "${MK_PY_TIMEOUT}"} "${p}" -I -B "$@"; return; }
     done
     mk_err "python3 is missing"; return 127
 }
@@ -1920,7 +1920,8 @@ mk_results_save() { # NAME MARK [last]
         uid=""; dir="${MK_STATE}/results"
     fi
     # child-link.py becomes that user before it writes anything
-    out="$(MK_SAVE_RUN="${MK_RUN}/run-$1 $2" SUDO_UID="${uid}" SUDO_GID="${gid}" mk_py "${MK_ROOT}/lib/child-link.py" save "${id}" "${dir}" "${FETCH_MAX_MB}" ${3:+last})" || rc=$?
+    # and no child holds up its own end: the units that stop one wait 600 s in all
+    out="$(MK_PY_TIMEOUT="${3:+${MK_SAVE_LONGEST:-420}}" MK_SAVE_RUN="${MK_RUN}/run-$1 $2" SUDO_UID="${uid}" SUDO_GID="${gid}" mk_py "${MK_ROOT}/lib/child-link.py" save "${id}" "${dir}" "${FETCH_MAX_MB}" ${3:+last})" || rc=$?
     folder="$(head -n 1 <<< "${out}")"
     case "${rc}" in
         5|6) [ -z "${folder}" ] || [ -n "${uid}" ] || rmdir "${folder}" 2>/dev/null     # an empty one
@@ -1931,6 +1932,7 @@ mk_results_save() { # NAME MARK [last]
              echo "${folder}" > "${MK_STATE}/last-results"
              return "${rc}" ;;
         3) return 3 ;;
+        124) mk_warn "the copy took too long and was given up; what had arrived is in ${dir}" ;;
     esac
     return 1
 }
