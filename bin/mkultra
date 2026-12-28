@@ -851,6 +851,8 @@ cmd_doctor() {
         [ -d "${MK_SYSFS}/instances" ] && d_ok "instances directory present (kerf's layout)" || d_fail "${MK_SYSFS}/instances is missing - this kernel's control interface differs from what mkultra expects" "send: sudo mkultra report"
         if [ -c /dev/mktty ]; then d_ok "/dev/mktty present (child console)"
         else d_warn "/dev/mktty is missing: the child can run but its console cannot be captured or attached (check: dmesg | grep -i mktty)"; fi
+        local lerr; if lerr="$(mk_vsock_link_ok 2>&1)"; then d_ok "sockets between host and child (audit, results, model)"
+        else d_fail "the host cannot connect to a child, so every launch would be stopped again: ${lerr#*✗ }" "send: sudo mkultra report"; fi
         if [ -d "/sys/bus/pci/drivers/${MK_LEASE_DRIVER}" ]; then d_ok "device lease driver ${MK_LEASE_DRIVER} registered"
         elif [ -n "$(mk_child_devices)" ]; then d_warn "driver ${MK_LEASE_DRIVER} is not registered: device handover may work differently on this kernel version"
         else mk_info "device lease driver ${MK_LEASE_DRIVER} not registered (irrelevant without devices)"; fi

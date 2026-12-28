@@ -1119,6 +1119,13 @@ printf '#!/bin/sh\n' > "${W}/ssbin/ss"
 ( PATH="${W}/ssbin:${PATH}"; mk_vsock_listeners_ok ) >/dev/null 2>&1 && ok "launch goes on without a vsock listener" || bad "vsock listener check"
 printf '#!/bin/sh\necho broken >&2; exit 1\n' > "${W}/ssbin/ss"
 ( PATH="${W}/ssbin:${PATH}"; mk_vsock_listeners_ok ) >/dev/null 2>&1 && bad "launch refused when ss fails" || ok "launch refused when ss fails"
+lk() { ( modprobe() { echo "loaded $1" >> "${W}/lk"; }; mk_py() { [ -z "$1" ] || { echo "  OSError: [Errno 19] No such device"; return "${LK}"; }; }; LK="$1"; : > "${W}/lk"; mk_vsock_link_ok 2>&1; echo "$?:$(cat "${W}/lk")" ) | tr '\n' ' '; }
+eq "link: its module is loaded first" "$(lk 0)" "0:loaded mk_transport "
+grep -q 'connection to a child (OSError: \[Errno 19\] No such device).*1:loaded' <<< "$(lk 1)" && ok "link: missing in this kernel, said before the launch" || bad "link missing" "$(lk 1)"
+why() { ( MK_LOG_DIR="${W}/why"; mkdir -p "${MK_LOG_DIR}"; echo "$2" > "${MK_LOG_DIR}/console-agent.log"; mk_instance_id() { echo 1; }; mk_py() { [ -z "${E}" ] && echo PENDING || { echo "  ${E}" >&2; return 1; }; }; E="$1"; mk_child_silent_why agent ); }
+eq "silent child: its audit runs on"   "$(why '' x)" "it answers, but its audit is not finished"
+eq "silent child: not reached"         "$(why 'OSError: x' y)" "the host cannot reach it: OSError: x"
+eq "silent child: it says it is fine"  "$(why 'OSError: x' 'MKULTRA-AUDIT-PASS 40 checks')" "its console says that the sandbox holds, but the host cannot reach it: OSError: x"
 wa() { ( mk_instance_status() { echo active; }; mk_instance_exists() { :; }; mk_child_status() { printf '%s\n' "${ANSWER}"; }; CHILD_SANDBOX="$1"; CHILD_AUDIT_WAIT=1; ANSWER="$2"; mk_child_wait_audit agent ) > "${W}/wa.out" 2>&1; echo $?; }
 eq "audit PASS is proof" "$(wa on 'PASS 3 of 3')" 0
 eq "audit FAIL is refused" "$(wa on 'FAIL 2 of 3')" 1

@@ -226,6 +226,7 @@ sudo update/update-multikernel.sh        # build, boot entries, the child's modu
 | The child ends right after the start | its sandbox audit failed; `sudo mkultra console --log` names the check |
 | The child boots with `profile test` only | the kernel has no signed modules or no lockdown: `sudo mkultra doctor` names it; build it again |
 | "ROOT NOT FOUND" in the child | it cannot see its disk; the lines around it list the disks it does see |
+| "has not reported a sandbox audit" | the message says why: whether the child was reached, and what its console says. `sudo mkultra doctor` tests the connection |
 | The agent entry does not start the child | `journalctl -u mkultra-launch`. After two failures it pauses: `sudo mkultra autolaunch --reset` |
 | "boot parameters not used" | a value typed or saved for that entry is not valid: `journalctl -u mkultra-launch` names it |
 | New entry missing in GRUB | `sudo mkultra boot-entries refresh` |

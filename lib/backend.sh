@@ -1333,6 +1333,24 @@ mk_vsock_listeners_ok() {
     return 1
 }
 
+# The multikernel part of the sockets can be a module, and nothing else loads it
+# when another program (one for virtual machines, say) was first to use them.
+mk_vsock_link_ok() {
+    local why
+    modprobe mk_transport 2>/dev/null
+    why="$(mk_py "${MK_ROOT}/lib/child-link.py" link 2>&1)" && return 0
+    mk_err "this kernel has no connection to a child (${why#"${why%%[! ]*}"}): the kernel module mk_transport is missing or does not load. Build the kernel again: sudo bash ${MK_ROOT}/install --reset, line 'kernel' of the page"
+    return 1
+}
+# Why a child that was started has not reported its audit
+mk_child_silent_why() { # NAME
+    local id why; id="$(mk_instance_id "$1")"
+    why="$(MK_PY_TIMEOUT=20 mk_py "${MK_ROOT}/lib/child-link.py" status "${id}" 2>&1 >/dev/null | tail -n 1)"
+    if [ -z "${why}" ]; then echo "it answers, but its audit is not finished"
+    elif tail -c 200000 "${MK_LOG_DIR}/console-$1.log" 2>/dev/null | grep -qa 'MKULTRA-AUDIT-PASS'; then echo "its console says that the sandbox holds, but the host cannot reach it: ${why#"${why%%[! ]*}"}"
+    else echo "the host cannot reach it: ${why#"${why%%[! ]*}"}"; fi
+}
+
 # mk_files_image DIR IMAGE - IMAGE plus the files of DIR, as a new private
 # file; prints its name, the number of files and their size in bytes.
 mk_files_image() {
@@ -1698,6 +1716,7 @@ mk_launch() {
                 mk_err "--files works with an in-memory child only (this one is '${CHILD_ROOT_MODE:-ram}')"; return 1
             fi
             mk_vsock_listeners_ok || return 1
+            [ -z "${CHILD_SANDBOX:-}" ] || [ "${MK_DRY_RUN:-0}" = 1 ] || mk_vsock_link_ok || return 1
             if [ "${CHILD_ROOT_MODE:-ram}" = ram ]; then
                 # the whole child OS as an initramfs (install-child-kernel.sh --ram)
                 initrd="${CHILD_INITRD_PATH:-$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}")}"
@@ -1875,7 +1894,7 @@ _mk_launch_start() {
             mk_err "${name} was stopped by another command while this launch was waiting for its audit"
             return 1
         elif [ "${proven}" != 0 ]; then
-            [ "${proven}" = 1 ] || mk_err "the child has not reported a sandbox audit within ${CHILD_AUDIT_WAIT:-120}s (more time: CHILD_AUDIT_WAIT in ${MK_CONF}). Look: sudo mkultra console --log ${name}"
+            [ "${proven}" = 1 ] || mk_err "the child has not reported a sandbox audit within ${CHILD_AUDIT_WAIT:-120}s: $(mk_child_silent_why "${name}") (more time: CHILD_AUDIT_WAIT in ${MK_CONF}). Look: sudo mkultra console --log ${name}"
             if mk_children_locked mk_run_undo "${name}" "${mark}"; then mk_err "the child was stopped: the agent is not run without a proven sandbox"
             else mk_err "the child has no proven sandbox and could NOT be stopped (see above) - try again: sudo mkultra stop ${name}"; fi
             return 1

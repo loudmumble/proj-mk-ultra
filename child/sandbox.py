@@ -131,6 +131,8 @@ def setup():
             subprocess.run(["mv", "-T", "--", f"{PACKED_FILES}/{name}", f"{IO}/in/{name}"], check=True)
         subprocess.run(["chown", "-hR", f"{uid}:{gid}", f"{IO}/in"], check=True)
         os.rmdir(PACKED_FILES)
+    # the link to the host, if it is a module and another one was loaded before it
+    subprocess.run(["modprobe", "-q", "mk_transport"], check=False)
     # no tunnel devices next to the loopback in a new network namespace
     write("/proc/sys/net/core/fb_tunnels_only_for_init_net", "2", missing_ok=True)
     # NVIDIA creates its device nodes from user space, which the agent cannot

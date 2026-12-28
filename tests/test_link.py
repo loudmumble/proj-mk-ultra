@@ -3,6 +3,8 @@
 relay, child broker. No child, no root and no network needed: the vsock link
 is replaced by socket pairs."""
 
+import contextlib
+import errno
 import gzip
 import http.server
 import importlib.util
@@ -520,6 +522,13 @@ class ResultsOut(unittest.TestCase):
                 link.save(1, f"{self.tmp.name}/kept", 5, last=True)
             holder.join(10)
             self.assertEqual(os.listdir(f"{self.tmp.name}/kept"), before)
+
+    def test_a_kernel_without_the_link_is_noticed(self):
+        for code, fine in ((errno.ENODEV, False), (errno.EHOSTDOWN, True), (errno.ETIMEDOUT, True)):
+            with unittest.mock.patch.object(mkvsock, "dial", side_effect=OSError(code, "x")), \
+                    contextlib.redirect_stderr(io.StringIO()) as said:
+                self.assertEqual(link.main(["link"]) == 0, fine)
+            self.assertEqual("OSError" in said.getvalue(), not fine)
 
     def test_a_pause_outlasts_the_broker(self):
         hold = f"{self.tmp.name}/hold"

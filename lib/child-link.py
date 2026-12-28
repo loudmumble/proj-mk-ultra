@@ -22,6 +22,7 @@ who names the folder, stay root.
 """
 
 import contextlib
+import errno
 import gzip
 import os
 import re
@@ -38,6 +39,7 @@ NOBODY = 65534
 IMAGE_DIR = "srv/mkultra-files"         # PACKED_FILES in child/sandbox.py
 MAX_ENTRIES = 200000
 STATUS_MAX = 16384
+NO_CHILD = 4094                         # as a child's number
 
 
 class Refused(Exception):
@@ -412,6 +414,17 @@ def watch(cid):
         raise EOFError("the connection ended")
 
 
+# ------------------------------------------------------------------- link ---
+def link():
+    """Can this kernel talk to a child at all? Asked of one that does not
+    exist: any other error than these comes from the transport itself."""
+    try:
+        mkvsock.dial(NO_CHILD, mkvsock.PORT_STATUS, 1).close()
+    except OSError as err:
+        if err.errno in (errno.ENODEV, errno.ENOPROTOOPT, errno.EAFNOSUPPORT):
+            raise
+
+
 # ----------------------------------------------------------------- status ---
 def status(cid):
     sock = mkvsock.dial(cid, mkvsock.PORT_STATUS)
@@ -445,10 +458,12 @@ def main(argv):
             save(int(argv[1]), argv[2], int(argv[3]), last=len(argv) == 5)
         elif len(argv) == 2 and argv[0] == "watch":
             watch(int(argv[1]))
+        elif argv == ["link"]:
+            link()
         elif len(argv) == 2 and argv[0] == "status":
             status(int(argv[1]))
         else:
-            print("usage: child-link.py pack DIR | fetch CID DEST MB | save CID DIR MB [last] | watch CID | status CID", file=sys.stderr)
+            print("usage: child-link.py pack DIR | fetch CID DEST MB | save CID DIR MB [last] | watch CID | status CID | link", file=sys.stderr)
             return 2
     except Nothing:
         return 5
