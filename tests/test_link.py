@@ -393,6 +393,29 @@ class ResultsOut(unittest.TestCase):
             raise OSError(28, "disk full")
 
         self.addCleanup(setattr, link, "unpack", link.unpack)
+        run_file = f"{self.tmp.name}/run-agent"
+        with open(run_file, "w", encoding="ascii") as out:
+            out.write("second\n")
+        before = os.listdir(kept)
+        with unittest.mock.patch.dict(os.environ, {"MK_SAVE_RUN": f"{run_file} first"}):
+            with self.assertRaises(link.Refused):   # a child started since
+                link.save(1, kept, 5)
+        self.assertEqual(os.listdir(kept), before)
+        with unittest.mock.patch.dict(os.environ, {"MK_SAVE_RUN": f"{run_file} second"}):
+            link.save(1, kept, 5)
+        os.unlink(f"{run}/link/taken")
+        # one of two copies ends: the other one still holds up the shutdown
+        ends = [socket.socketpair() for _ in range(2)]
+        for _, there in ends:
+            threading.Thread(target=broker.guarded, args=(broker.results, there), daemon=True).start()
+        while len(broker.TAKERS) < 2:
+            time.sleep(0.02)
+        for left, (here, _) in ((1, ends[0]), (0, ends[1])):
+            here.close()
+            while len(broker.TAKERS) > left:
+                time.sleep(0.02)
+            with broker.TAKERS_LOCK:
+                self.assertEqual(os.path.exists(f"{run}/link/taking"), left == 1)
         good, link.unpack = link.unpack, cannot
         with self.assertRaises(OSError):        # nor one that could not be stored
             link.save(1, kept, 5)

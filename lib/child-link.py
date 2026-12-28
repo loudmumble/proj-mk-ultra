@@ -8,7 +8,9 @@
                      prints its name, and tells the child that it is stored.
                      Exit code 5: there are no results, 3: refused.
                      With 'last' the agent is paused first, because the child
-                     is ended next; 6: copied, but it could not be paused
+                     is ended next; 6: copied, but it could not be paused.
+                     MK_SAVE_RUN="FILE MARK": only while FILE says MARK, so
+                     that it is not the results of a child started since
   watch CID          wait until the child shuts down and holds its results ready
   status CID         print what the child's sandbox audit reported last
 
@@ -312,11 +314,27 @@ def hold(cid):
     return None
 
 
+def same_run():
+    """Asked once the connections are made: the file changes before the next
+    child is started, so until then they lead to the one that was meant."""
+    path, _, mark = os.environ.get("MK_SAVE_RUN", "").partition(" ")
+    if not path:
+        return
+    try:
+        with open(path, encoding="utf-8") as src:
+            now = src.read().strip()
+    except FileNotFoundError:
+        now = ""
+    if now != mark:
+        raise Refused("another child runs by now - its results are not the ones to be saved")
+
+
 def save(cid, parent, limit_mib, last=False):
     """The copy the host keeps by itself. LAST: the child is ended after it, so
     the agent is paused first, and stays so if the copy is complete."""
     held = hold(cid) if last else None
     sock = mkvsock.dial(cid, mkvsock.PORT_RESULTS)
+    same_run()
     name = inside = None
     if os.geteuid() == 0 and (os.environ.get("SUDO_UID") or "0") == "0":
         inside, name = private_folder(parent)

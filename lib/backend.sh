@@ -1366,7 +1366,10 @@ mk_child_wait_audit() { # NAME [MARK of the run that is meant]
                 elif [ "${CHILD_SANDBOX:-}" = off ]; then mk_warn "sandbox: $(head -n 1 <<< "${text}")"
                 else mk_err "the child has no agent sandbox, but this host expects one (CHILD_SANDBOX=${CHILD_SANDBOX:-})"; return 1; fi
                 if mk_child_volatile_note "${text}"; then
-                    mk_warn "the child found no usable data partition: the agent's work is in memory and is gone at a stop, unless you fetch it"
+                    mk_warn "the child found no usable data partition: the agent's work is in memory and is gone at a stop. $([ "${RESULTS_SAVE}" = true ] && echo "'sudo mkultra stop' saves the results first" || echo "Take the results before: sudo mkultra fetch DIR")"
+                    # not a reason to erase its system and build it again unasked
+                    [ "${CHILD_ROOT_MODE:-ram}" = ram ] || [ "${CHILD_BUILD_VERSION:-0}" -ge "${MK_CHILD_BUILD_VERSION}" ] \
+                        || mk_warn "this child was built by an older version: when it shuts itself down, nothing is saved. End it with 'sudo mkultra stop', or build it again: sudo bash ${MK_ROOT}/pre-install/install-child-kernel.sh"
                     mk_run_note volatile "${name}" "${mark}"
                 else mk_run_note ondisk "${name}" "${mark}"; fi
                 return 0 ;;
@@ -1902,7 +1905,7 @@ mk_results_in_memory() { # NAME
 # LAST: the child is ended next, so the agent is paused first.
 # 0 saved or nothing there, 4 saved but not all of it, 6 saved, but the agent
 # was not paused, 3 refused, 1 not saved
-mk_results_save() { # NAME [last]
+mk_results_save() { # NAME MARK [last]
     local id out user="${RESULTS_USER:-}" uid="" gid="" dir="${RESULTS_DIR:-}" rc=0 folder
     id="$(mk_instance_id "$1")"; [[ "${id}" =~ ^[0-9]+$ ]] && [[ "${FETCH_MAX_MB}" =~ ^[1-9][0-9]{0,6}$ ]] || return 1
     user="${user:-${SUDO_USER:-}}"
@@ -1913,7 +1916,7 @@ mk_results_save() { # NAME [last]
         uid=""; dir="${MK_STATE}/results"
     fi
     # child-link.py becomes that user before it writes anything
-    out="$(SUDO_UID="${uid}" SUDO_GID="${gid}" mk_py "${MK_ROOT}/lib/child-link.py" save "${id}" "${dir}" "${FETCH_MAX_MB}" ${2:+last})" || rc=$?
+    out="$(MK_SAVE_RUN="${MK_RUN}/run-$1 $2" SUDO_UID="${uid}" SUDO_GID="${gid}" mk_py "${MK_ROOT}/lib/child-link.py" save "${id}" "${dir}" "${FETCH_MAX_MB}" ${3:+last})" || rc=$?
     folder="$(head -n 1 <<< "${out}")"
     case "${rc}" in
         5|6) [ -z "${folder}" ] || [ -n "${uid}" ] || rmdir "${folder}" 2>/dev/null     # an empty one
@@ -1950,12 +1953,14 @@ mk_guard_run() { # NAME MARK
                 mk_info "$1 is shutting down - saving the agent's results"
                 # the child waits a while for another try
                 for (( i=1; i<=3; i++ )); do
-                    rc=0; mk_results_save "$1" || rc=$?
+                    # with the settings of now: who gets the results may have changed
+                    rc=0; ( mk_load_config; [ "${RESULTS_SAVE}" = true ] || exit 7; mk_results_save "$1" "$2" ) || rc=$?
                     [ "${rc}" = 1 ] && [ "${i}" -lt 3 ] && [ "$(mk_run_mark "$1")" = "$2" ] && [ "$(mk_instance_status "$1")" = active ] || break
                     mk_warn "that did not work - trying again"; sleep "${MK_GUARD_POLL:-2}"
                 done
                 case "${rc}" in
                     0) ;;
+                    7) mk_info "not saved: RESULTS_SAVE was turned off" ;;
                     4) mk_err "some of the agent's results could not be read (see above)" ;;
                     *) mk_err "the agent's results could not be saved" ;;
                 esac

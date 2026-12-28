@@ -34,7 +34,7 @@ WATCHED, TAKING, TAKEN = (f"{LINK_DIR}/{name}" for name in ("watched", "taking",
 # between this program and 'sandbox.py hold': one name for each request
 HOLD, HELD = f"{LINK_DIR}/hold", "/run/mkultra/held"
 HOLD_WAIT = 120         # an audit or a new session may be under way
-HOLD_KEPT = 120         # after the copy, for the host to end this child
+HOLD_KEPT = 420         # after the copy: the host waits up to 300 s for its other commands before it ends this child
 MAX_DEPTH = 200         # folders inside each other; one file descriptor each
 
 
@@ -109,18 +109,27 @@ class Windowed:
         self._block(text.encode("utf-8", "replace")[:mkvsock.WINDOW])
 
 
+TAKERS = []
+TAKERS_LOCK = threading.Lock()
+
+
 def results(conn):
     """The child may end once the host says that the copy is on its disk.
     Only the copy it keeps by itself says so, not one that a person fetches."""
     ending = os.path.exists(ENDING)
-    mark(TAKING, True)
+    with TAKERS_LOCK:
+        TAKERS.append(conn)
+        mark(TAKING, True)
     try:
         send_results(conn)
         said = conn.recv(1)
         if ending and said in (b"a", b"p"):     # all, or all but what could not be read
             mark(TAKEN, True, "all" if said == b"a" else "part")
     finally:
-        mark(TAKING, False)
+        with TAKERS_LOCK:
+            TAKERS.remove(conn)
+            if not TAKERS:
+                mark(TAKING, False)
 
 
 def mark(path, there, text=""):

@@ -97,7 +97,7 @@ sudo mkultra console                    # the agent works, and puts its results 
 sudo mkultra stop                       # they are now in ~/mkultra-results/<date and time>
 ```
 
-A child in memory is gone when it ends, so its results are saved first, by themselves: at `mkultra stop`, and when the child is shut down with Ctrl+Alt+Del. Each run gets a new folder, owned by the user who installed (`RESULTS_USER`). Nothing is made when `out` is empty.
+A child in memory is gone when it ends, so its results are saved first, by themselves: at `mkultra stop`, and when the child is shut down with Ctrl+Alt+Del. Each run gets a new folder, owned by `RESULTS_USER`, which the installer sets to who ran it; if that is empty, by who calls `sudo`. Nothing is made when `out` is empty.
 
 - `stop` pauses the agent for this copy, so nothing is written after it. If the child goes on running, so does the agent.
 - If the results cannot be saved, or not all of them, `stop` says so and asks before it ends the child. `sudo mkultra stop --discard` ends it without saving.
@@ -105,7 +105,7 @@ A child in memory is gone when it ends, so its results are saved first, by thems
 - A child that crashes, or that the watcher stops, is not asked for its results.
 - `RESULTS_DIR` and `RESULTS_SAVE` change the place or turn it off.
 
-The copy is made as that user, not as root. It takes plain files, folders and links that stay inside the folder, drops setuid bits, and stops at `FETCH_MAX_MB` (1024). If a file changed or could not be read during the copy, it says so. **The contents are the agent's: look before you run anything.** Links in what you bring with `--files` are copied as links, never followed.
+The copy is made as that user, never as root. Without an ordinary user it goes to `/var/lib/mkultra/results`, which only root can open, and is made as `nobody`. It takes plain files, folders and links that stay inside the folder, drops setuid bits, and stops at `FETCH_MAX_MB` (1024). If a file changed or could not be read during the copy, it says so. **The contents are the agent's: look before you run anything.** Links in what you bring with `--files` are copied as links, never followed.
 
 ### A local model
 

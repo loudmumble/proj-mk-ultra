@@ -1140,7 +1140,7 @@ rt_replaced() { MK_STOP_ONLY="agent|A"; mk_run_note run agent B; mk_instance_sto
 rt_same() { MK_STOP_ONLY="agent|A" mk_instance_stop agent >/dev/null; echo "$?:$(tr '\n' ' ' < "${MK_RUN}/calls")"; }
 rt_notes() { mk_run_note volatile agent A; mk_run_has volatile agent && echo yes; mk_run_note run agent B; mk_run_has volatile agent || echo no; }
 # the child shuts down: its results are saved once, by whom and where to
-rt_guard() { MK_GUARD_POLL=0.1; ( sleep 20; : > "${MK_RUN}/over" ) >/dev/null 2>&1 & MK_HANDOVER="${MK_RUN}/none"; CHILD_ROOT_MODE=ram; RESULTS_SAVE=true RESULTS_DIR="" RESULTS_USER=nobody SUDO_USER="" FETCH_MAX_MB=5; MK_STATE="${MK_RUN}"; n=0
+rt_guard() { mk_load_config() { :; }; MK_GUARD_POLL=0.1; ( sleep 20; : > "${MK_RUN}/over" ) >/dev/null 2>&1 & MK_HANDOVER="${MK_RUN}/none"; CHILD_ROOT_MODE=ram; RESULTS_SAVE=true RESULTS_DIR="" RESULTS_USER=nobody SUDO_USER="" FETCH_MAX_MB=5; MK_STATE="${MK_RUN}"; n=0
     mk_instance_id() { echo 1; }; getent() { echo "nobody:x:1:1::${MK_RUN}/home:/"; }; mk_instance_status() { [ -f "${MK_RUN}/over" ] && echo loaded || echo active; }
     mk_py() { shift; echo "$1 ${3:-} ${SUDO_UID:-}" >> "${MK_RUN}/py"; case "$1" in watch) [ "$(grep -c watch "${MK_RUN}/py")" -gt 1 ] ;; save) : > "${MK_RUN}/over"; echo "/x/1"; echo "1 file(s)"; return "${code:-0}" ;; esac; }
     code="$1"; mk_guard_run agent A >/dev/null; echo "$?:$(grep save "${MK_RUN}/py" | sed "s#${MK_RUN}##"):$(cat "${MK_RUN}/last-results" 2>/dev/null)"; }
@@ -1158,16 +1158,24 @@ eq "the proof of a successor is not the proof of this launch" "$(rt rt_swapped)"
 # who gets the results: 'to CID DIR MB [last]' as which user
 rt_owner() { MK_STATE="${MK_RUN}/state"; mkdir -p "${MK_STATE}"; FETCH_MAX_MB=5; RESULTS_USER="$1" SUDO_USER="$2" RESULTS_DIR="$3"; mk_instance_id() { echo 1; }
     id() { case "$2" in ann) echo 1001 ;; bob) echo 1002 ;; root) echo 0 ;; *) return 1 ;; esac; }; getent() { echo "$2:x:1:1::/home/$2:/"; }
-    mk_py() { echo "$2 $4 ${SUDO_UID:-none}${6:+ $6}" >> "${MK_RUN}/py"; return 5; }; mk_results_save agent last >/dev/null; echo "$?:$(sed "s#${MK_RUN}##" "${MK_RUN}/py")"; }
+    mk_py() { echo "$2 $4 ${SUDO_UID:-none}${6:+ $6}" >> "${MK_RUN}/py"; return 5; }; mk_results_save agent A last >/dev/null; echo "$?:$(sed "s#${MK_RUN}##" "${MK_RUN}/py")"; }
 eq "results: RESULTS_USER comes before who calls sudo" "$(rt rt_owner ann bob '')" "0:save /home/ann/mkultra-results 1001 last"
 eq "results: else who calls sudo"              "$(rt rt_owner '' bob '')" "0:save /home/bob/mkultra-results 1002 last"
 eq "results: root alone, not as root"          "$(rt rt_owner '' root /home/x)" "0:save /state/results none last"
 eq "results: an account that is gone is not replaced by another" "$(rt rt_owner carl bob /home/x)" "0:save /state/results none last"
-rt_again() { MK_GUARD_POLL=0.1; MK_HANDOVER="${MK_RUN}/none"; CHILD_ROOT_MODE=ram; RESULTS_SAVE=true; mk_instance_id() { echo 1; }; mk_results_in_memory() { :; }; mk_py() { :; }
+rt_again() { mk_load_config() { RESULTS_SAVE="${2:-true}"; }; MK_GUARD_POLL=0.1; MK_HANDOVER="${MK_RUN}/none"; CHILD_ROOT_MODE=ram; RESULTS_SAVE=true; mk_instance_id() { echo 1; }; mk_results_in_memory() { :; }; mk_py() { :; }
     mk_instance_status() { [ -f "${MK_RUN}/over" ] && echo loaded || echo active; }; mk_results_save() { echo x >> "${MK_RUN}/n"; [ "$(wc -l < "${MK_RUN}/n")" -lt "${1:+$ok}" ] && return "${code}"; : > "${MK_RUN}/over"; return 0; }
     code="$1" ok=2; [ "$1" = 1 ] || { ok=9; ( sleep 1; : > "${MK_RUN}/over" ) & }; mk_guard_run agent A >/dev/null; wc -l < "${MK_RUN}/n"; }
 eq "a save that fails at the end is tried again" "$(rt rt_again 1)" 2
+rt_late() { MK_GUARD_POLL=0.1; MK_HANDOVER="${MK_RUN}/none"; CHILD_ROOT_MODE=ram; RESULTS_SAVE=true RESULTS_USER=ann; mk_instance_id() { echo 1; }; mk_results_in_memory() { :; }; mk_py() { :; }
+    mk_instance_status() { [ -f "${MK_RUN}/over" ] && echo loaded || echo active; }; mk_results_save() { echo "$1 $2 ${RESULTS_USER}" >> "${MK_RUN}/n"; }
+    mk_load_config() { : > "${MK_RUN}/over"; RESULTS_USER=bob RESULTS_SAVE="${now}"; }; now="$1"; mk_guard_run agent A >/dev/null; cat "${MK_RUN}/n"; }
+eq "the settings at the end count: who gets them" "$(rt rt_late true)" "agent A bob"
+eq "the settings at the end count: turned off"    "$(rt rt_late false)" ""
 eq "one that is refused is not"                  "$(rt rt_again 3)" 1
+rt_old() { mk_instance_status() { echo active; }; mk_child_status() { printf 'PASS 1 of 1\n  note  the work folder is in memory: x\n'; }; CHILD_ROOT_MODE=disk CHILD_BUILD_VERSION="$1" CHILD_AUDIT_WAIT=2; mk_child_wait_audit agent A 2>&1 | grep -c 'older version'; }
+eq "an older child on a disk that works in memory: said"  "$(rt rt_old 2)" 1
+eq "a current one: not"                                   "$(rt rt_old "${MK_CHILD_BUILD_VERSION}")" 0
 rt_undo() { mk_instance_stop() { return "${stuck}"; }; : > "${MK_RUN}/active-instance"; stuck=1; mk_run_undo agent A; echo "$?:$(ls "${MK_RUN}" | grep -c active-instance)"; stuck=0; mk_run_undo agent A; echo "$?:$(ls "${MK_RUN}" | grep -c active-instance)"; }
 rt_left() { : > "${MK_RUN}/relay.env"; systemctl() { [ "$1" = is-active ]; }; MODEL_ENDPOINT="" MODEL_NAMES=""; mk_relay_left_over && echo left; rm "${MK_RUN}/relay.env"; mk_relay_left_over || echo none; }
 rt_conf() { local i; MK_CONF="${MK_RUN}/c/x.conf"; mkdir "${MK_RUN}/c"; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do mk_config_set_many "KEY_${i}" "${i}" & done; wait; grep -c '^KEY_' "${MK_CONF}"; }
