@@ -276,7 +276,7 @@ How the [SUSPICIOUS Framework](https://github.com/loudmumble/cbpi-sus-pub) is pu
 | The same UID on both sides of a soft boundary | another kernel, and in it a user range picked at each start (`--private-users=pick`): the agent's UID exists nowhere else |
 | Privilege escalation | no capabilities, no new privileges, a system call filter; the child's kernel is locked down and takes signed modules only |
 | Persistence after a compromise | a child in memory is unpacked anew at each start. On a disk it persists: build it again after a compromise |
-| Host changes that go unnoticed | the watcher checks the host's taint every few seconds and stops the child on a violation (`AUTO_DESTROY_ON_DETECTION`). It checks the boot files every minute; a change there only raises an alert |
+| Host changes that go unnoticed | the watcher checks the host's taint every few seconds and stops the child on a violation, unless `AUTO_DESTROY_ON_DETECTION` (default `true`) is `false`. It checks the boot files every minute; a change there only raises an alert |
 
 ### Without the hardware at risk
 
