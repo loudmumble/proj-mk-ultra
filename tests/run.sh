@@ -1122,10 +1122,15 @@ printf '#!/bin/sh\necho broken >&2; exit 1\n' > "${W}/ssbin/ss"
 lk() { ( modprobe() { echo "loaded $1" >> "${W}/lk"; }; mk_py() { [ -z "$1" ] || { echo "  OSError: [Errno 19] No such device"; return "${LK}"; }; }; LK="$1"; : > "${W}/lk"; mk_vsock_link_ok 2>&1; echo "$?:$(cat "${W}/lk")" ) | tr '\n' ' '; }
 eq "link: its module is loaded first" "$(lk 0)" "0:loaded mk_transport "
 grep -q 'connection to a child (OSError: \[Errno 19\] No such device).*1:loaded' <<< "$(lk 1)" && ok "link: missing in this kernel, said before the launch" || bad "link missing" "$(lk 1)"
-why() { ( MK_LOG_DIR="${W}/why"; mkdir -p "${MK_LOG_DIR}"; echo "$2" > "${MK_LOG_DIR}/console-agent.log"; mk_instance_id() { echo 1; }; mk_py() { [ -z "${E}" ] && echo PENDING || { echo "  ${E}" >&2; return 1; }; }; E="$1"; mk_child_silent_why agent ); }
-eq "silent child: its audit runs on"   "$(why '' x)" "it answers, but its audit is not finished"
-eq "silent child: not reached"         "$(why 'OSError: x' y)" "the host cannot reach it: OSError: x"
-eq "silent child: it says it is fine"  "$(why 'OSError: x' 'MKULTRA-AUDIT-PASS 40 checks')" "its console says that the sandbox holds, but the host cannot reach it: OSError: x"
+why() { ( MK_LOG_DIR="${W}/why"; mkdir -p "${MK_LOG_DIR}"; printf '%b' "$3" > "${MK_LOG_DIR}/console-agent.log"; mk_child_silent_why agent "$1" "$2" ); }
+w_h='===== 2026-01-01 console of agent =====\n'; w_p='MKULTRA-AUDIT-PASS 40 checks\n'
+eq "silent child: its audit runs on"   "$(why 0 PENDING x)" "it answers, but its audit is not finished"
+eq "silent child: a slow answer"       "$(why 124 '' x)" "the host cannot reach it: its answer did not end in time"
+eq "silent child: not reached"         "$(why 1 $'a\n  OSError: x' y)" "the host cannot reach it: OSError: x"
+eq "silent child: it says it is fine"  "$(why 1 'OSError: x' "${w_h}${w_p}more\n")" "its console says that the sandbox holds, but the host cannot reach it: OSError: x"
+eq "silent child: an earlier run was fine" "$(why 1 'OSError: x' "${w_h}${w_p}${w_h}boot\n")" "the host cannot reach it: OSError: x"
+wy() { ( mk_instance_status() { echo active; }; mk_instance_exists() { :; }; mk_instance_id() { echo 1; }; MK_LOG_DIR="${W}/none"; mk_py() { echo "  OSError: y" >&2; return 1; }; CHILD_SANDBOX=on CHILD_AUDIT_WAIT=1; mk_child_wait_audit agent >/dev/null 2>&1; echo "$?:${MK_AUDIT_WHY}" ); }
+eq "silent child: the wait keeps the last error" "$(wy)" "2:the host cannot reach it: OSError: y"
 wa() { ( mk_instance_status() { echo active; }; mk_instance_exists() { :; }; mk_child_status() { printf '%s\n' "${ANSWER}"; }; CHILD_SANDBOX="$1"; CHILD_AUDIT_WAIT=1; ANSWER="$2"; mk_child_wait_audit agent ) > "${W}/wa.out" 2>&1; echo $?; }
 eq "audit PASS is proof" "$(wa on 'PASS 3 of 3')" 0
 eq "audit FAIL is refused" "$(wa on 'FAIL 2 of 3')" 1
