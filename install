@@ -136,6 +136,10 @@ plan_kernel_changes() { ! plan_kernel_use || [ "${HOST_KERNEL_VERSION:-}" != "${
 # before that kernel changes, so that an interrupted run cannot skip them. kerf
 # too for one that is built here. What fits another one is not known: it keeps
 # the kerf there is, and the first test shows whether they work together.
+kernel_origin_unknown() { # what the last build noted is about another kernel
+    [ "${MK_DRY_RUN:-0}" = 1 ] || rm -f "${MK_STATE}/kernel-source.env"
+    set_conf KERNEL_BUILT_COMMIT ""; set_conf KERNEL_BUILT_DATE ""
+}
 kernel_changes() { unmark bootentries smoke "$@"; mark child-sync; }
 plan_distro() { case "${CHILD_DISTRO:-auto}" in auto) case "${DET_DISTRO_FAMILY}" in arch|debian|fedora) echo "${DET_DISTRO_FAMILY}" ;; *) echo debian ;; esac ;; *) echo "${CHILD_DISTRO}" ;; esac; }
 # the image there is can be used: nothing to build
@@ -323,7 +327,7 @@ step_kernel() {
     plan_kernel_version
     _ui_auto || kernel_ask
     if plan_kernel_use; then
-        ! plan_kernel_changes || kernel_changes
+        if plan_kernel_changes; then kernel_changes; [ -z "${HOST_KERNEL_VERSION:-}" ] || kernel_origin_unknown; fi
         set_conf HOST_KERNEL_VERSION "${DET_MK_KERNEL}"
         # an existing kernel: its source date is unknown unless we built it
         [ -f "${MK_STATE}/kernel-source.env" ] || set_conf KERNEL_TRACK latest
