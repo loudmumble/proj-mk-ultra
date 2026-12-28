@@ -357,7 +357,9 @@ step_kernel() {
     if [ "${MK_DRY_RUN:-0}" != 1 ]; then
         local kv; kv=$(cat "${MK_STATE}/built-kernel" 2>/dev/null)
         [ -n "${kv}" ] && [ -d "/lib/modules/${kv}" ] || { ui_msg "$(T 3 'Kernel build failed')" "The build finished without recording an installed kernel version.\n\n${FAILHINT}"; exit 1; }
-        set_conf HOST_KERNEL_VERSION "${kv}"; set_conf CHILD_BUILD_VERSION 0; mk_child_was_outdated
+        set_conf HOST_KERNEL_VERSION "${kv}"
+        # a child on a disk keeps its system, and child_sync brings it the new modules
+        [ "${CHILD_ROOT_MODE}" = disk ] || { set_conf CHILD_BUILD_VERSION 0; mk_child_was_outdated; }
         unmark kernel-build kernel-use
     fi
     ui_init

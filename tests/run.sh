@@ -1279,6 +1279,7 @@ eq "image: built for these"         "$(hfit ram "${MK_CHILD_BUILD_VERSION}" '000
 hold="$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}")"; mkdir -p "$(dirname "${hold}")"
 eq "image: no devices, no image"      "$(hfit ram 3 '' '')" fits
 : > "${hold}"
+eq "image: before the graphics parts, without and with a graphics card" "$(MK_SYSROOT="${H}"; hfit ram 4 '' '') $(MK_SYSROOT="${H}"; hfit ram 4 0000:01:00.0 0000:01:00.0)" "fits rebuild"
 eq "image: no devices, an older version" "$(hfit ram 3 '' '')" rebuild
 rm -f "${hold}"
 eq "image: no devices, this version"  "$(hfit ram "${MK_CHILD_BUILD_VERSION}" '' '')" fits
@@ -1323,9 +1324,10 @@ prelate() { ( _R="${H}"; MK_SYSROOT="${H}"; MK_CONF="${W}/pl.conf"; MK_STATE="${
     set_conf() { printf -v "$1" '%s' "$2"; }; mark() { M+="$1 "; }; unmark() { local u; for u in "$@"; do M="${M/ ${u} / }"; done; }; done_step() { [[ "${M}" == *" $1 "* ]]; }
     ui_run() { local v=7.1-late o=ACPI_WMI=m; [[ "$*" != *"--track pinned"* ]] || { v=7.0-pin; o=MULTIKERNEL_DISPLAY=y; }; [ "${v}" = 7.0-pin ] || [[ "$*" != *--need-screen* ]] || return 1; mkdir -p "${H}/lib/modules/${v}"; echo "CONFIG_${o}" > "${H}/lib/modules/${v}/config"; echo "${v}" > "${MK_STATE}/built-kernel"; echo "built ${v}$(grep -o ' --need-screen' <<< "$*")"; }
     eval "$(sed -n '/^plan_devices()/,/^}/p; /^step_kernel()/,/^}/p; /^kernel_recheck()/,/^}/p' "${ROOT}/install" | sed 's#\[ -d "/lib/modules/\${kv}" \]#true#')"
-    step_kernel; CHILD_DEVICES="$1"; kernel_recheck; echo "with ${HOST_KERNEL_VERSION}" ) 2>&1 | xargs; }
+    CHILD_ROOT_MODE="${2:-ram}" CHILD_BUILD_VERSION=4; step_kernel; CHILD_DEVICES="$1"; kernel_recheck; echo "with ${HOST_KERNEL_VERSION}${2:+ child ${CHILD_BUILD_VERSION}}" ) 2>&1 | xargs; }
 eq "installer: a latest kernel built before the card was chosen is not kept" "$(prelate 01:00.0)" "built 7.1-late built 7.0-pin --need-screen kerf with 7.0-pin"
 eq "installer: it is kept when no card is chosen"                            "$(prelate '')" "built 7.1-late with 7.1-late"
+eq "installer: a new kernel makes the image in memory outdated, not a system on a disk" "$(prelate '' ram | sed 's/.*child //') $(prelate '' disk | sed 's/.*child //')" "0 4"
 eq "installer: not for a kernel that can, no card, or in a dry run" "$(precheck 01:00.0 CONFIG_MULTIKERNEL_DISPLAY=y) $(precheck '' CONFIG_ACPI_WMI=m) $(precheck 01:00.0 CONFIG_ACPI_WMI=m 1)" "rc 0 rc 0 rc 0"
 eval "$(printf 'nvirq() { %s; }' "$(sed -n "/sed -i '.*nv_treat_missing_irq/s/\"\${src}.*//p" "${ROOT}/pre-install/install-child-kernel.sh") \"\$1\"")"
 printf 'static NvBool nv_treat_missing_irq_as_error(void)\n{\n#if defined(X)\n    return (nv_get_hypervisor_type() != OS_HYPERVISOR_HYPERV);\n#else\n    return NV_TRUE;\n#endif\n}\n\nstatic int other(void)\n{\n    return 1;\n}\n' > "${W}/nv-pci.c"; nvirq "${W}/nv-pci.c"

@@ -473,6 +473,11 @@ mk_child_image_misfit() { # "pci pci ..." -> the reason, and 0, when the child h
     if [ "${CHILD_BUILD_VERSION:-0}" -lt "${MK_CHILD_BUILD_VERSION}" ] 2>/dev/null; then
         # a child on a disk has all drivers; only the screen needs the new parts
         [ "${CHILD_ROOT_MODE:-ram}" = ram ] || { [ "${CHILD_BUILD_VERSION:-0}" -lt 2 ] && [ -n "$(mk_screens_in "$1")" ]; } || return 1
+        # 5 is about graphics cards only: without one, version 4 is as good
+        if [ "${CHILD_BUILD_VERSION:-0}" = 4 ] && [ -z "${miss}" ]; then
+            for d in $1; do ! mk_is_gpu "${d}" || miss=gpu; done
+            [ -n "${miss}" ] || return 1
+        fi
         echo "it was built by an older version, which lacks parts that this one needs"; return 0
     fi
     [ -n "${miss}" ] || return 1
