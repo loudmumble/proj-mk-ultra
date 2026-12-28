@@ -455,7 +455,8 @@ mk_child_wait_screen() { # NAME MARK
 # 2: with screen.py, the drivers of the handed-over devices, NVIDIA's display module
 # 4: waits at its end until the host has stored the results, and pauses the
 #    agent for the last copy before a stop
-MK_CHILD_BUILD_VERSION=4
+# 5: NVIDIA's driver starts without an interrupt line
+MK_CHILD_BUILD_VERSION=5
 mk_child_image_misfit() { # "pci pci ..." -> the reason, and 0, when the child has to be built again for them
     local d miss=""
     case "${CHILD_ROOT_MODE:-ram}" in initramfs) return 1 ;; esac
@@ -1787,6 +1788,16 @@ mk_launch_devices() {
     fi
     echo "${devs}"
 }
+# Does a child of this kernel leave these graphics cards dark? Without
+# patches/0002 no driver for Intel, AMD or NVIDIA starts in a child.
+mk_kernel_dark() { # KVER "pci pci ..."
+    local d
+    for d in $2; do
+        mk_is_gpu "${d}" || continue
+        case "$(cat "$(_mk_dev "${d}")/vendor" 2>/dev/null)" in 0x8086|0x1002|0x10de) ! mk_kconfig_screen "$1"; return ;; esac
+    done
+    return 1
+}
 # Refuse to give away the screen to a child that has no driver for it.
 mk_child_can_show() { # "pci pci ..."
     local d
@@ -1795,6 +1806,7 @@ mk_child_can_show() { # "pci pci ..."
         mk_err "neither the kernel nor the child has a driver for graphics card ${d}: the screen would stay dark"
         return 1
     done
+    ! mk_kernel_dark "${HOST_KERNEL_VERSION:-$(uname -r)}" "$1" || { mk_err "this kernel was built before graphics drivers could start in a child: the screen would stay dark. Build a new one: sudo bash ./install, then 'Change settings' and INSTALL. Until then, without the screen: sudo mkultra launch --console --no-devices"; return 1; }
 }
 # With a graphics card the child's messages also go to its screen.
 mk_child_consoles() { # "pci pci ..."

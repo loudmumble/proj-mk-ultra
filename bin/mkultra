@@ -917,6 +917,7 @@ cmd_doctor() {
             if [ -n "$(mk_screens_in "${devs}")" ]; then
                 why="$(mk_gpus_without_driver "$(mk_screens_in "${devs}")")"
                 [ -z "${why}" ] || d_fail "the kernel has no driver for graphics card ${why}" "sudo mkultra launch  (offers to add it; needs a restart)"
+                ! mk_kernel_dark "${kv}" "$(mk_screens_in "${devs}")" || d_fail "this kernel was built before graphics drivers could start in a child: the screen would stay dark, so the launch refuses" "build a new one: sudo bash ${MK_ROOT}/install, then 'Change settings' and INSTALL. Until then: sudo mkultra launch --console --no-devices"
                 if mk_keyboard_in "${devs}"; then d_ok "the child takes over the screen and the keyboard; Ctrl+Alt+Del in the child gives them back"
                 else d_warn "the child takes over the screen, but the keyboard stays with the host: nobody could type into the child"; fi
             fi

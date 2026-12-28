@@ -114,7 +114,10 @@ apply_patches() {
             # upstream the code they touch has changed (often because the
             # limit they lift was fixed upstream); the build is still valid.
             mk_warn "skipped (does not apply to current upstream): $(basename "${p}")"
-            mk_info "  it only matters for very large pools; if 'mkultra pool probe' tops out low, build with --track pinned"
+            case "${p}" in
+                */0002-*) mk_info "  without it a child cannot take over a screen; for that, build with --track pinned" ;;
+                *) mk_info "  it only matters for very large pools; if 'mkultra pool probe' tops out low, build with --track pinned" ;;
+            esac
         else
             mk_die "patch does not apply at ${COMMIT}: $(basename "${p}")"
         fi
@@ -192,6 +195,7 @@ verify_flags() {
     # these warn instead of stopping the build.
     grep -qE '^CONFIG_MKTTY=(y|m)$' .config || mk_warn "CONFIG_MKTTY not set in this tree (child console / 'mkultra console' may be unavailable)"
     grep -qx 'CONFIG_SECURITY_LOCKDOWN_LSM=y' .config || mk_warn "CONFIG_SECURITY_LOCKDOWN_LSM not set - the child cannot be locked down (root in the child could load kernel code)"
+    grep -qx 'CONFIG_MULTIKERNEL_DISPLAY=y' .config || mk_warn "patches/0002 is not in this tree - graphics drivers cannot start in a child, so it cannot take over a screen"
     grep -qx 'CONFIG_MODULE_SIG_ALL=y' .config || mk_warn "CONFIG_MODULE_SIG_ALL not set - module signatures cannot be enforced in the child"
     grep -E '^CONFIG_(MULTIKERNEL|MK)[A-Z_]*=' .config | sed 's/^/    /' || true
     grep -qE '^CONFIG_(INTEL|AMD)_IOMMU=y$' .config || missing+=" CONFIG_INTEL_IOMMU|CONFIG_AMD_IOMMU"
