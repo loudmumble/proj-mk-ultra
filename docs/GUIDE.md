@@ -226,6 +226,7 @@ sudo update/update-multikernel.sh        # build, boot entries, the child's modu
 | The child ends right after the start | its sandbox audit failed; `sudo mkultra console --log` names the check |
 | The child boots with `profile test` only | the kernel has no signed modules or no lockdown: `sudo mkultra doctor` names it; build it again |
 | "ROOT NOT FOUND" in the child | it cannot see its disk; the lines around it list the disks it does see |
+| "has not reported a sandbox audit" | the message says why: whether the child was reached, and what its console says. `sudo mkultra doctor` tests the connection |
 | The agent entry does not start the child | `journalctl -u mkultra-launch`. After two failures it pauses: `sudo mkultra autolaunch --reset` |
 | "boot parameters not used" | a value typed or saved for that entry is not valid: `journalctl -u mkultra-launch` names it |
 | New entry missing in GRUB | `sudo mkultra boot-entries refresh` |
@@ -261,7 +262,7 @@ The entry "isolated agent" does this in `mkultra-launch.service`, before the des
 
 ### The kernel
 
-`pre-install/build-multikernel.sh` checks out the pinned commit (`v7.0-mk6`, with kerf 0.6.0), applies `patches/`, starts from the configuration of the running kernel, merges `config/multikernel-proj-mk-ultra.fragment` and the drivers a child disk may need, checks that every required option survived, builds, and installs to `/boot` and `/lib/modules`. One patch raises `MK_CTRL_PGTABLE_PAGES`: without it a pool above about 64 GB fails. `--menuconfig --config-only` shows the configuration without building. `KERNEL_TRACK=latest` builds upstream's newest and is not tested here; upstream has since renamed the child's console.
+`pre-install/build-multikernel.sh` checks out the pinned commit (`v7.0-mk6`, with kerf 0.6.0), applies `patches/`, starts from the configuration of the running kernel, merges `config/multikernel-proj-mk-ultra.fragment` and the drivers a child disk may need, checks that every required option survived, builds, and installs to `/boot` and `/lib/modules`. One patch raises `MK_CTRL_PGTABLE_PAGES`: without it a pool above about 64 GB fails. `--menuconfig --config-only` shows the configuration without building. `KERNEL_TRACK=latest` builds upstream's newest and is not tested here; upstream has since renamed the child's console. A kernel built before 23 December 2026 may lack the connection to the child (`CONFIG_MULTIKERNEL_VSOCKETS`); `mkultra doctor` says so, and the installer then builds the pinned version in its place.
 
 Modules are signed during the build. `MODULE_SIGNING_ENFORCE=true` makes the host's PROJ-MK-ULTRA entries refuse unsigned ones; with Secure Boot, `prevention/enroll-mok.sh` enrolls the key (for modules, not for the kernel image).
 

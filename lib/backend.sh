@@ -1333,6 +1333,29 @@ mk_vsock_listeners_ok() {
     return 1
 }
 
+# The multikernel part of the sockets can be a module, and nothing else loads it
+# when another program (one for virtual machines, say) was first to use them.
+mk_vsock_link_ok() {
+    local why
+    modprobe mk_transport 2>/dev/null
+    why="$(mk_py "${MK_ROOT}/lib/child-link.py" link 2>&1)" && return 0
+    mk_err "this kernel has no connection to a child (${why#"${why%%[! ]*}"}): the kernel module mk_transport is missing or does not load. A new kernel is needed: sudo bash ${MK_ROOT}/install, then 'Change settings' and INSTALL"
+    return 1
+}
+# Why a child that was started has not reported its audit, from the last answer
+# of the wait: a stop must not have to wait for one more
+mk_child_silent_why() { # NAME EXIT-STATUS ERROR of the last query
+    local why="${3##*$'\n'}"; why="${why#"${why%%[! ]*}"}"
+    case "$2" in
+        0) echo "it answers, but its audit is not finished"; return 0 ;;
+        124) why="its answer did not end in time" ;;
+    esac
+    # only what this run printed: the log keeps the earlier ones, each under its header
+    if LC_ALL=C awk '/^===== .* console of /{p=0; next} /MKULTRA-AUDIT-PASS/{p=1} END{exit !p}' "${MK_LOG_DIR}/console-$1.log" 2>/dev/null; then
+        echo "its console says that the sandbox holds, but the host cannot reach it: ${why:-no answer}"
+    else echo "the host cannot reach it: ${why:-no answer}"; fi
+}
+
 # mk_files_image DIR IMAGE - IMAGE plus the files of DIR, as a new private
 # file; prints its name, the number of files and their size in bytes.
 mk_files_image() {
@@ -1351,19 +1374,23 @@ mk_files_image() {
 mk_child_status() { # NAME - the child's last audit result, as text it chose
     local id; id="$(mk_instance_id "$1")"
     [[ "${id}" =~ ^[0-9]+$ ]] || return 1
-    MK_PY_TIMEOUT=20 mk_py "${MK_ROOT}/lib/child-link.py" status "${id}" 2>/dev/null
+    if [ -n "${MK_STATUS_ERRORS:-}" ]; then MK_PY_TIMEOUT=20 mk_py "${MK_ROOT}/lib/child-link.py" status "${id}" 2>&1
+    else MK_PY_TIMEOUT=20 mk_py "${MK_ROOT}/lib/child-link.py" status "${id}" 2>/dev/null; fi
 }
 
 # After a start: 0 the sandbox is proven (or was never wanted), 1 it failed,
-# 2 no answer in time, 3 another command stopped it, or put another child in its place
+# 2 no answer in time (MK_AUDIT_WHY says why), 3 another command stopped it, or put another child in its place
 mk_child_wait_audit() { # NAME [MARK of the run that is meant]
-    local name="$1" end text="" mark="${2:-}"
+    local name="$1" end text="" mark="${2:-}" rc
+    MK_AUDIT_WHY="it was not asked"
     [ -n "${mark}" ] || mark="$(mk_run_mark "${name}")"
     end=$(( $(date +%s) + ${CHILD_AUDIT_WAIT:-120} ))
     mk_info "waiting for the child to prove its sandbox (up to ${CHILD_AUDIT_WAIT:-120}s)"
     while [ "$(date +%s)" -lt "${end}" ] && [ "$(mk_instance_status "${name}")" = active ]; do
-        text="$(mk_child_status "${name}")"
+        rc=0; text="$(MK_STATUS_ERRORS=1 mk_child_status "${name}")" || rc=$?
         [ "$(mk_run_mark "${name}")" = "${mark}" ] || return 3
+        MK_AUDIT_WHY="${rc} ${text}"
+        [ "${rc}" = 0 ] || text=""
         case "${text}" in
             PASS*|OFF*)
                 if [ "${text:0:4}" = PASS ]; then mk_ok "sandbox audit in the child: $(head -n 1 <<< "${text}")"
@@ -1381,6 +1408,7 @@ mk_child_wait_audit() { # NAME [MARK of the run that is meant]
         esac
         sleep 2
     done
+    [[ ! "${MK_AUDIT_WHY}" =~ ^[0-9]+\  ]] || MK_AUDIT_WHY="$(mk_child_silent_why "${name}" "${MK_AUDIT_WHY%% *}" "${MK_AUDIT_WHY#* }")"
     # locked: another command may be in the middle of stopping it
     mk_children_locked mk_instance_exists "${name}" && [ "$(mk_run_mark "${name}")" = "${mark}" ] || return 3
     return 2
@@ -1692,6 +1720,8 @@ mk_launch() {
             mk_launch_validate "${cpus}" "${mem}" || return 1
             devs="$(mk_launch_devices)" || return 1
             [ -z "$(mk_screens_in "${devs}")" ] || mk_child_can_show "${devs}" || return 1
+            # before a child is built again for a host that cannot reach it
+            if [ "${MK_DRY_RUN:-0}" != 1 ] && { [ -n "${CHILD_SANDBOX:-}" ] || mk_child_image_misfit "${devs}" >/dev/null; }; then mk_vsock_link_ok || return 1; fi
             mk_child_image_ready "${devs}" || return 1
             kernel=$(mk_child_kernel) || { mk_err "no multikernel kernel image found (HOST_KERNEL_VERSION=${HOST_KERNEL_VERSION:-unset})"; return 1; }
             if [ -n "${MK_LAUNCH_FILES:-}" ] && [ "${CHILD_ROOT_MODE:-ram}" != ram ]; then
@@ -1875,7 +1905,7 @@ _mk_launch_start() {
             mk_err "${name} was stopped by another command while this launch was waiting for its audit"
             return 1
         elif [ "${proven}" != 0 ]; then
-            [ "${proven}" = 1 ] || mk_err "the child has not reported a sandbox audit within ${CHILD_AUDIT_WAIT:-120}s (more time: CHILD_AUDIT_WAIT in ${MK_CONF}). Look: sudo mkultra console --log ${name}"
+            [ "${proven}" = 1 ] || mk_err "the child has not reported a sandbox audit within ${CHILD_AUDIT_WAIT:-120}s: ${MK_AUDIT_WHY} (more time: CHILD_AUDIT_WAIT in ${MK_CONF}). Look: sudo mkultra console --log ${name}"
             if mk_children_locked mk_run_undo "${name}" "${mark}"; then mk_err "the child was stopped: the agent is not run without a proven sandbox"
             else mk_err "the child has no proven sandbox and could NOT be stopped (see above) - try again: sudo mkultra stop ${name}"; fi
             return 1

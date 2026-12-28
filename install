@@ -125,8 +125,10 @@ welcome_long() {
 plan_step() { # STEP-FUNCTION - its own questions; Cancel comes back to the page
     if [ "${MK_DRY_RUN:-0}" = 1 ]; then "$1"; else ( "$1" ); mk_load_config; mk_detect_load; fi
 }
+# an installed one that cannot reach a child is of no use, whatever was chosen
+plan_kernel_linkless() { [ -n "${DET_MK_KERNEL}" ] && [[ "${DET_MK_CONFIG_MISSING}" == *VSOCKETS* ]]; }
 plan_kernel_use() { # keep the multikernel kernel there is? One that lacks options only when chosen before
-    [ -n "${DET_MK_KERNEL}" ] && ! done_step kernel-build && { [ -z "${DET_MK_CONFIG_MISSING}" ] || [ "${HOST_KERNEL_VERSION:-}" = "${DET_MK_KERNEL}" ] || done_step kernel-use; }
+    [ -n "${DET_MK_KERNEL}" ] && ! done_step kernel-build && ! plan_kernel_linkless && { [ -z "${DET_MK_CONFIG_MISSING}" ] || [ "${HOST_KERNEL_VERSION:-}" = "${DET_MK_KERNEL}" ] || done_step kernel-use; }
 }
 plan_distro() { case "${CHILD_DISTRO:-auto}" in auto) case "${DET_DISTRO_FAMILY}" in arch|debian|fedora) echo "${DET_DISTRO_FAMILY}" ;; *) echo debian ;; esac ;; *) echo "${CHILD_DISTRO}" ;; esac; }
 # the image there is can be used: nothing to build
@@ -146,7 +148,17 @@ plan_os_back() { # the child there is stays: so do its settings
     local was; was="$(plan_os_was)"; [ -n "${was}" ] || return 0
     set_conf CHILD_DISTRO "${was% *}"; set_conf CHILD_BUILD_VERSION "${was#* }"; plan_os_settled
 }
+# Settings saved before 2026-12-23 name a kernel version this is no longer
+# tested with, or "latest". Not changed: what was chosen for this build.
+plan_kernel_version() {
+    local old=0
+    if [ "${KERNEL_PINNED_COMMIT}" = 4bc24ec0b394 ]; then
+        old=1; set_conf KERNEL_PINNED_COMMIT "$(unset KERNEL_PINNED_COMMIT; mk_config_defaults; echo "${KERNEL_PINNED_COMMIT}")"
+    fi
+    plan_kernel_use || done_step kernel-build || [ "${KERNEL_TRACK}" = pinned ] || { [ "${old}" = 0 ] && ! plan_kernel_linkless; } || set_conf KERNEL_TRACK pinned
+}
 plan_defaults() {
+    plan_kernel_version
     grep -q '^KERNEL_BASE_CONFIG=' "${MK_CONF}" 2>/dev/null || set_conf KERNEL_BASE_CONFIG running-local
     [ -n "${CHILD_CPUS}" ] && [ -n "${CHILD_MEMORY}" ] && valid_cpus "${CHILD_CPUS}" && return 0
     set_conf CHILD_CPUS "${REC_CHILD_CPUS}"; set_conf CHILD_MEMORY "${REC_CHILD_MEMORY}"; set_conf MOVABLECORE "${REC_MOVABLECORE}"
@@ -170,6 +182,7 @@ step_plan() {
         guard="child locked down, watcher stops it on a violation"
         { [ "${CHILD_LOCKDOWN}" != none ] && [ "${AUTO_DESTROY_ON_DETECTION}" = true ] && [ "${WATCHER_ENABLE}" = true ]; } || guard="relaxed (lockdown ${CHILD_LOCKDOWN}, automatic stop ${AUTO_DESTROY_ON_DETECTION})"
         note=""
+        ! plan_kernel_linkless || note+="\n- The installed kernel ${DET_MK_KERNEL} was built without the connection to the child, so no launch can work with it. A new one is built."
         [ "${DET_IOMMU_ACTIVE}" = yes ] || note+="\n- The IOMMU is off now. The new boot entries switch it on; if devices are refused later, enable VT-d / AMD-Vi in the firmware."
         plan_kernel_use || [ -z "${DET_BUILD_FREE_MIB}" ] || [ "${DET_BUILD_FREE_MIB}" -ge 12000 ] || note+="\n- Only $(( DET_BUILD_FREE_MIB / 1000 )) GB are free for the kernel build, which needs about 12. Choose another folder under 'kernel', or free some space."
         text="An isolated agent gets a Linux kernel of its own beside this one, with CPUs and memory taken from this machine. These settings fit what the scan found: ${DET_CPU_COUNT} CPUs, about ${DET_MEM_PHYS_GIB} GB of memory.\n\nYour normal boot entries stay as they are. It takes ${build} and needs internet; then one restart.${note}"
@@ -272,7 +285,7 @@ step_packages() {
 # ============================================================= 3. kernel ===
 kernel_ask() {
     local choice=build src base menu need free track
-    if [ -n "${DET_MK_KERNEL}" ]; then
+    if [ -n "${DET_MK_KERNEL}" ] && ! plan_kernel_linkless; then
         choice=$(ui_menu "$(T 3 'Multikernel kernel')" "A multikernel kernel is already installed: ${DET_MK_KERNEL}${DET_MK_CONFIG_MISSING:+\n\nWARNING - its config lacks: ${DET_MK_CONFIG_MISSING}\nRebuilding is recommended.}" \
             use "Use ${DET_MK_KERNEL}" build "Build a fresh one from source") || ui_cancelled
     fi
@@ -300,6 +313,7 @@ kernel_ask() {
 }
 step_kernel() {
     mk_detect_all; mk_detect_load
+    plan_kernel_version
     _ui_auto || kernel_ask
     if plan_kernel_use; then
         set_conf HOST_KERNEL_VERSION "${DET_MK_KERNEL}"
@@ -309,7 +323,7 @@ step_kernel() {
     fi
     local src="${KERNEL_SRC}" base="${KERNEL_BASE_CONFIG}" track="${KERNEL_TRACK}" menu="${KERNEL_MENUCONFIG}"
     ui_yesno "$(T 3 'Start the build')" "Ready to build. This is the long step:\n\n- running-local: ~15-60 min\n- running: ~1-4 hours\n\nThe build output scrolls on screen; you can leave it running. If it fails, the error is the last lines shown and in ${MK_LOG_DIR}/install.log.\n\nStart now?" y || { mk_warn "kernel build postponed - run the installer again to continue"; exit 0; }
-    local flags=(--src "${src}" --base "${base}" --track "${track}"); [ "${menu}" = true ] && flags+=(--menuconfig)
+    local flags=(--src "${src}" --base "${base}" --track "${track}"); [ "${track}" != pinned ] || flags+=(--commit "${KERNEL_PINNED_COMMIT}"); [ "${menu}" = true ] && flags+=(--menuconfig)
     [ "${MK_DRY_RUN:-0}" = 1 ] && flags+=(--dry-run)
     ui_run "Step 3 of ${TOTAL}: building the multikernel kernel" bash "${SRC_ROOT}/pre-install/build-multikernel.sh" "${flags[@]}" \
         || { ui_msg "$(T 3 'Kernel build failed')" "The build stopped (see the last lines above).\n\nCommon causes: a missing package (re-run the installer - step 2 is skipped once done, so install it by hand), out of disk space, or 'required options missing' (choose 'running' instead of 'running-local').\n\n${FAILHINT}"; exit 1; }
@@ -319,6 +333,7 @@ step_kernel() {
         set_conf HOST_KERNEL_VERSION "${kv}"; set_conf CHILD_BUILD_VERSION 0; mk_child_was_outdated
         unmark kernel-build kernel-use
     fi
+    unmark kerf bootentries smoke       # they belong to the kernel that was built
     ui_init
     [ "${DET_SECUREBOOT}" = enabled ] && ui_msg "$(T 3 'Secure Boot reminder')" "Secure Boot is on: the new kernel image is NOT signed and will be refused at boot. Turn Secure Boot off in the firmware setup, or sign /boot/vmlinuz-${HOST_KERNEL_VERSION:-<version>} yourself before rebooting."
     mark kernel
@@ -848,7 +863,7 @@ step_bootentries() {
 # ======================================================= 12. smoke test ===
 step_smoke() {
     mk_detect_all; mk_detect_load
-    if [ "${DET_RUNNING_IS_MK}" != yes ]; then
+    if [ "${DET_RUNNING_IS_MK}" != yes ] || [ "${HOST_KERNEL_VERSION:-${DET_RUNNING_KERNEL}}" != "${DET_RUNNING_KERNEL}" ]; then
         local key="the menu appears automatically"
         [ "${DET_BOOT_MENU}" = hidden ] && key="hold Space (systemd-boot) or Shift/Esc (GRUB) during start-up to get the menu"
         if [ "${UNATTENDED}" = 1 ]; then
@@ -904,7 +919,9 @@ if done_step finalize && [ "${MK_DRY_RUN:-0}" != 1 ] && [ "$(readlink -f "${SRC_
 fi
 
 if [ -z "${MK_INSTALL_ONLY:-}" ] && done_step done; then
-    act=$(ui_menu "PROJ-MK-ULTRA is installed" "What would you like to do?" \
+    mk_detect_all >/dev/null 2>&1 || true; mk_detect_load
+    note=""; ! plan_kernel_linkless || note="The installed kernel ${DET_MK_KERNEL} was built without the connection to the child, so no launch can work with it. Choose 'Change settings', then INSTALL: that builds a new one.\n\n"
+    act=$(ui_menu "PROJ-MK-ULTRA is installed" "${note}What would you like to do?" \
         status "Show status" reconfigure "Change settings" \
         bootentries "Rewrite boot entries" smoke "Run the smoke test again" quit "Exit") || exit 0
     case "${act}" in

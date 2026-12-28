@@ -1119,6 +1119,18 @@ printf '#!/bin/sh\n' > "${W}/ssbin/ss"
 ( PATH="${W}/ssbin:${PATH}"; mk_vsock_listeners_ok ) >/dev/null 2>&1 && ok "launch goes on without a vsock listener" || bad "vsock listener check"
 printf '#!/bin/sh\necho broken >&2; exit 1\n' > "${W}/ssbin/ss"
 ( PATH="${W}/ssbin:${PATH}"; mk_vsock_listeners_ok ) >/dev/null 2>&1 && bad "launch refused when ss fails" || ok "launch refused when ss fails"
+lk() { ( modprobe() { echo "loaded $1" >> "${W}/lk"; }; mk_py() { [ -z "$1" ] || { echo "  OSError: [Errno 19] No such device"; return "${LK}"; }; }; LK="$1"; : > "${W}/lk"; mk_vsock_link_ok 2>&1; echo "$?:$(cat "${W}/lk")" ) | tr '\n' ' '; }
+eq "link: its module is loaded first" "$(lk 0)" "0:loaded mk_transport "
+grep -q 'connection to a child (OSError: \[Errno 19\] No such device).*1:loaded' <<< "$(lk 1)" && ok "link: missing in this kernel, said before the launch" || bad "link missing" "$(lk 1)"
+why() { ( MK_LOG_DIR="${W}/why"; mkdir -p "${MK_LOG_DIR}"; printf '%b' "$3" > "${MK_LOG_DIR}/console-agent.log"; mk_child_silent_why agent "$1" "$2" ); }
+w_h='===== 2026-01-01 console of agent =====\n'; w_p='MKULTRA-AUDIT-PASS 40 checks\n'
+eq "silent child: its audit runs on"   "$(why 0 PENDING x)" "it answers, but its audit is not finished"
+eq "silent child: a slow answer"       "$(why 124 '' x)" "the host cannot reach it: its answer did not end in time"
+eq "silent child: not reached"         "$(why 1 $'a\n  OSError: x' y)" "the host cannot reach it: OSError: x"
+eq "silent child: it says it is fine"  "$(why 1 'OSError: x' "${w_h}${w_p}more\n")" "its console says that the sandbox holds, but the host cannot reach it: OSError: x"
+eq "silent child: an earlier run was fine" "$(why 1 'OSError: x' "${w_h}${w_p}${w_h}boot\n")" "the host cannot reach it: OSError: x"
+wy() { ( mk_instance_status() { echo active; }; mk_instance_exists() { :; }; mk_instance_id() { echo 1; }; MK_LOG_DIR="${W}/none"; mk_py() { echo "  OSError: y" >&2; return 1; }; CHILD_SANDBOX=on CHILD_AUDIT_WAIT=1; mk_child_wait_audit agent >/dev/null 2>&1; echo "$?:${MK_AUDIT_WHY}" ); }
+eq "silent child: the wait keeps the last error" "$(wy)" "2:the host cannot reach it: OSError: y"
 wa() { ( mk_instance_status() { echo active; }; mk_instance_exists() { :; }; mk_child_status() { printf '%s\n' "${ANSWER}"; }; CHILD_SANDBOX="$1"; CHILD_AUDIT_WAIT=1; ANSWER="$2"; mk_child_wait_audit agent ) > "${W}/wa.out" 2>&1; echo $?; }
 eq "audit PASS is proof" "$(wa on 'PASS 3 of 3')" 0
 eq "audit FAIL is refused" "$(wa on 'FAIL 2 of 3')" 1
@@ -1319,7 +1331,7 @@ IN="${W}/inst"; mkdir -p "${IN}"; bash "${ROOT}/tests/make-fixture.sh" "${IN}/fx
 inst() { # NAME ARGS... : answers on stdin, one per line
     local n="$1"; shift; cat > "${IN}/${n}.in"
     local fd=7; [[ " $* " == *" --yes "* ]] && fd=""
-    UI_FD="${fd}" MK_SYSROOT="${IN}/fx" MK_STATE="${IN}/${n}/state" MK_ETC="${IN}/${n}/etc" MK_LOG_DIR="${IN}/${n}/log" MK_RUN="${IN}/${n}/run" MKULTRA_CONF="${IN}/${n}/etc/mkultra.conf" \
+    UI_FD="${fd}" MK_SYSROOT="${FX:-${IN}/fx}" MK_STATE="${IN}/${n}/state" MK_ETC="${IN}/${n}/etc" MK_LOG_DIR="${IN}/${n}/log" MK_RUN="${IN}/${n}/run" MKULTRA_CONF="${IN}/${n}/etc/mkultra.conf" \
         bash "${ROOT}/install" --dry-run --plain "$@" 7< "${IN}/${n}.in" > "${IN}/${n}.out" 2>&1; echo "rc $?" >> "${IN}/${n}.out"
 }
 asked() { grep -c 'choice \[\|Password for\|Continue?\|to continue\|to select' "${IN}/$1.out"; }
@@ -1328,6 +1340,11 @@ for n in osyes osno osall; do mkdir -p "${IN}/${n}/etc"; printf 'CHILD_ROOT_MODE
 mkdir -p "${IN}/fed/etc"; sed 's/"disk"/"ram"/; s/"arch"/"fedora"/; /DISK\|DEVICE/d' "${IN}/osno/etc/mkultra.conf" > "${IN}/fed/etc/mkultra.conf"; chmod 644 "${IN}/fed/etc/mkultra.conf"
 mkdir -p "${IN}/late/state"; printf 'plan=done\npackages=done\n' > "${IN}/late/state/install.state"
 printf '5\n1\n1\ny\nsecret-pw\nsecret-pw\n' | inst osyes & printf '5\n1\n1\nn\n' | inst osno & { printf '5\n1\n9\n'; yes '' | head -40; } | inst osall & printf '1\nsecret-pw\nsecret-pw\n' | inst fed & printf '' | inst late --all-screens &
+# installed before 2026-12-23: a kernel that cannot reach a child, and that time's settings
+cp -a "${IN}/fx" "${IN}/fx-old"; echo CONFIG_MULTIKERNEL=y > "${IN}/fx-old/lib/modules/6.18.0-mkultra/config"
+mkdir -p "${IN}/old/etc" "${IN}/old/state"; printf 'KERNEL_TRACK="latest"\nKERNEL_PINNED_COMMIT="4bc24ec0b394"\nHOST_KERNEL_VERSION="6.18.0-mkultra"\n' > "${IN}/old/etc/mkultra.conf"; chmod 644 "${IN}/old/etc/mkultra.conf"
+printf '%s=done\n' welcome plan packages kernel-use kernel kerf resources devices disk childos security finalize bootentries smoke done > "${IN}/old/state/install.state"
+printf '2\n1\nsecret-pw\nsecret-pw\n' | FX="${IN}/fx-old" inst old &
 printf '1\nsecret-pw\nsecret-pw\n' | inst one & printf '2\n3\n1-3\n8G\n\n4\n2\n1\n' | inst change & printf '' | inst auto --yes & printf '9\n' | inst all & printf '6\n1\n1\nsecret-pw\nsecret-pw\n' | inst keepk & wait
 while read -r m f; do chmod "${m}" "${f}"; done <<< "${modes}"
 eq "installer: the page and the password, nothing else is asked" "$(asked one) $(tail -1 "${IN}/one.out")" "2 rc 0"
@@ -1355,6 +1372,10 @@ grep -q -- 'fedora' <<< "$(grep 'would' "${IN}/fed.out")" && ! grep -q 'would bu
 eq "installer: --yes asks nothing" "$(asked auto) $(tail -1 "${IN}/auto.out")" "0 rc 0"
 grep -q 'Step 1 of 12: What was detected' "${IN}/all.out" && ok "installer: every screen on request" || bad "installer: all screens" "$(tail "${IN}/all.out")"
 grep -q 'use the one that is installed (6.18.0-mkultra)' "${IN}/keepk.out" && ! grep -q 'building the multikernel kernel' "${IN}/keepk.out" && ok "installer: keeps an installed kernel when told to" || bad "installer: keep kernel" "$(tail -40 "${IN}/keepk.out")"
+
+[ "$(grep -c 'was built without the connection' "${IN}/old.out")" -ge 2 ] && grep -q 'pinned: af74898a6646' "${IN}/old.out" && ! grep -q 'use the one that is installed' "${IN}/old.out" && ok "installer: replaces a kernel that cannot reach a child, by the tested version" || bad "installer: old kernel" "$(tail -40 "${IN}/old.out")"
+kl() { ( _R="${W}/kl"; mkdir -p "${_R}/lib/modules/$1"; printf '%s\n' "${@:2}" > "${_R}/lib/modules/$1/config"; mk_kconfig_link "$1" && echo yes || echo no ); }
+eq "kernel config: link built in, as modules, missing" "$(kl 1 CONFIG_VSOCKETS=y CONFIG_MULTIKERNEL_VSOCKETS=y) $(kl 2 CONFIG_VSOCKETS=m CONFIG_MULTIKERNEL_VSOCKETS=m) $(kl 3 '# CONFIG_VSOCKETS is not set')" "yes yes no"
 
 echo "== sudo mkultra: the next step =="
 sed -n '/^cmd_next() {/,/^}/p' "${ROOT}/bin/mkultra" > "${W}/next.sh"

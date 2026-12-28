@@ -40,8 +40,8 @@ def new_socket():
     return sock
 
 
-def dial(cid, port, timeout=5.0):
-    """Connect to a port of the child from a reserved port of our own."""
+def reserved_socket():
+    """A socket bound to a reserved port of our own."""
     # not 1001-1023: the broker's ports, and kerf exec's
     ports = random.sample(range(600, 1000), 50)
     sock = new_socket()
@@ -55,6 +55,16 @@ def dial(cid, port, timeout=5.0):
                     raise
         else:
             raise OSError(errno.EADDRINUSE, "no free reserved vsock port")
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def dial(cid, port, timeout=5.0):
+    """Connect to a port of the child from a reserved port of our own."""
+    sock = reserved_socket()
+    try:
         sock.settimeout(timeout)
         sock.connect((cid, port))
         return sock

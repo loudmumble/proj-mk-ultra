@@ -83,7 +83,7 @@ fetch_source() {
         if [ -n "$(git -C "${SRC}" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
             mk_die "${SRC} has local modifications - commit/stash them or use --src elsewhere"
         fi
-        mk_run git -C "${SRC}" fetch --quiet origin || mk_warn "fetch failed - using the existing tree"
+        mk_run git -C "${SRC}" fetch --quiet --tags --force origin || mk_warn "fetch failed - using the existing tree"
         mk_run git -C "${SRC}" remote set-head origin --auto >/dev/null 2>&1 || true
     else
         mkdir -p "$(dirname "${SRC}")"
