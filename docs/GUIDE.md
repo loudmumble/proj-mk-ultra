@@ -97,14 +97,15 @@ sudo mkultra console                    # the agent works, and puts its results 
 sudo mkultra stop                       # they are now in ~/mkultra-results/<date and time>
 ```
 
-A child in memory is gone when it ends, so its results are saved first, by themselves: at `mkultra stop`, and when the child is shut down with Ctrl+Alt+Del. Each run gets a new folder, owned by you. Nothing is made when `out` is empty.
+A child in memory is gone when it ends, so its results are saved first, by themselves: at `mkultra stop`, and when the child is shut down with Ctrl+Alt+Del. Each run gets a new folder, owned by the user who installed (`RESULTS_USER`). Nothing is made when `out` is empty.
 
-- If the results cannot be saved, `stop` says so and asks before it ends the child. `sudo mkultra stop --discard` ends it without saving.
+- `stop` pauses the agent for this copy, so nothing is written after it. If the child goes on running, so does the agent.
+- If the results cannot be saved, or not all of them, `stop` says so and asks before it ends the child. `sudo mkultra stop --discard` ends it without saving.
 - `sudo mkultra fetch NEWDIR` takes a copy while the child runs.
 - A child that crashes, or that the watcher stops, is not asked for its results.
 - `RESULTS_DIR` and `RESULTS_SAVE` change the place or turn it off.
 
-The copy is made as you, not as root. It takes plain files, folders and links that stay inside the folder, drops setuid bits, and stops at `FETCH_MAX_MB` (1024). If a file changed or could not be read during the copy, it says so. **The contents are the agent's: look before you run anything.** Links in what you bring with `--files` are copied as links, never followed.
+The copy is made as that user, not as root. It takes plain files, folders and links that stay inside the folder, drops setuid bits, and stops at `FETCH_MAX_MB` (1024). If a file changed or could not be read during the copy, it says so. **The contents are the agent's: look before you run anything.** Links in what you bring with `--files` are copied as links, never followed.
 
 ### A local model
 
@@ -275,7 +276,7 @@ How the [SUSPICIOUS Framework](https://github.com/loudmumble/cbpi-sus-pub) is pu
 | The same UID on both sides of a soft boundary | another kernel, and in it a user range picked at each start (`--private-users=pick`): the agent's UID exists nowhere else |
 | Privilege escalation | no capabilities, no new privileges, a system call filter; the child's kernel is locked down and takes signed modules only |
 | Persistence after a compromise | a child in memory is unpacked anew at each start. On a disk it persists: build it again after a compromise |
-| Host changes that go unnoticed | the watcher checks the host's taint and boot files every few seconds, and stops the child on a violation |
+| Host changes that go unnoticed | the watcher checks the host's taint every few seconds and stops the child on a violation (`AUTO_DESTROY_ON_DETECTION`). It checks the boot files every minute; a change there only raises an alert |
 
 ### Without the hardware at risk
 

@@ -429,7 +429,7 @@ mk_restart_offer() {
     mk_is_tty && [ "${MK_DRY_RUN:-0}" != 1 ] && mk_confirm "Restart now? (save your work first)" n || return 1
     mk_boot_oneshot_host
     [ "${MK_ONESHOT}" = 1 ] || { mk_warn "choose 'PROJ-MK-ULTRA - host only' in the boot menu yourself (hold Space for systemd-boot, Shift or Esc for GRUB)"; sleep 5; }
-    systemctl reboot
+    systemctl reboot || { mk_err "the restart could not be started"; return 1; }
     exit 0
 }
 

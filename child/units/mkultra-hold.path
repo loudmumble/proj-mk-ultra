@@ -1,0 +1,10 @@
+[Unit]
+Description=PROJ-MK-ULTRA: the host asks to pause the agent for its last copy
+# no After=mkultra-setup.service: a path unit comes before basic.target, which
+# that one waits for, and systemd would drop one of the two
+
+[Path]
+DirectoryNotEmpty=/run/mkultra/link/hold
+
+[Install]
+WantedBy=multi-user.target

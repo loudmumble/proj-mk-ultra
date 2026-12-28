@@ -54,10 +54,10 @@ chmod 0755 "${MK_ETC}" "${MK_STATE}"; chmod 0750 "${MK_LOG_DIR}"
 export MK_DRY_RUN MKULTRA_CONF 2>/dev/null || true
 mk_log INFO "installer started (ui=${MK_UI:-auto}, dry-run=${MK_DRY_RUN:-0})"
 [ "${RESET}" = 1 ] && rm -f "${STATE_FILE}"
-DRY_DONE=" "       # --dry-run notes nothing on disk, only for this run
-done_step() { [[ "${DRY_DONE}" == *" $1 "* ]] || grep -qx "$1=done" "${STATE_FILE}" 2>/dev/null; }
-mark()      { [ "${MK_DRY_RUN:-0}" = 1 ] && DRY_DONE+="$1 " || echo "$1=done" >> "${STATE_FILE}"; }
-unmark()    { local u; for u in $*; do DRY_DONE="${DRY_DONE// $u / }"; done; [ "${MK_DRY_RUN:-0}" = 1 ] || [ ! -f "${STATE_FILE}" ] || sed -i "/^\($(sed 's/ /\\|/g' <<< "$*")\)=done\$/d" "${STATE_FILE}"; }   # STEP...
+DRY_DONE=" "; DRY_UNDONE=" "       # --dry-run notes nothing on disk, only for this run
+done_step() { [[ "${DRY_UNDONE}" != *" $1 "* ]] || return 1; [[ "${DRY_DONE}" == *" $1 "* ]] || grep -qx "$1=done" "${STATE_FILE}" 2>/dev/null; }
+mark()      { DRY_UNDONE="${DRY_UNDONE// $1 / }"; [ "${MK_DRY_RUN:-0}" = 1 ] && DRY_DONE+="$1 " || echo "$1=done" >> "${STATE_FILE}"; }
+unmark()    { local u; for u in $*; do DRY_DONE="${DRY_DONE// $u / }"; [ "${MK_DRY_RUN:-0}" != 1 ] || DRY_UNDONE+="$u "; done; [ "${MK_DRY_RUN:-0}" = 1 ] || [ ! -f "${STATE_FILE}" ] || sed -i "/^\($(sed 's/ /\\|/g' <<< "$*")\)=done\$/d" "${STATE_FILE}"; }   # STEP...
 
 ui_init
 [ "${UNATTENDED}" = 1 ] && MK_UI=plain
@@ -134,6 +134,8 @@ plan_child_ready() {
     [ "${CHILD_ROOT_MODE}" = ram ] && [ -f "$(mk_ramroot_path "${HOST_KERNEL_VERSION:-none}")" ] \
         && [ "${CHILD_BUILD_VERSION}" -ge "${MK_CHILD_BUILD_VERSION}" ] && ! mk_child_image_misfit "${CHILD_DEVICES}" >/dev/null
 }
+# the system the child had before another one was chosen, until that is installed
+plan_os_was() { local d; for d in arch debian fedora; do ! done_step "os-was-${d}" || echo "${d}"; done; }
 plan_defaults() {
     grep -q '^KERNEL_BASE_CONFIG=' "${MK_CONF}" 2>/dev/null || set_conf KERNEL_BASE_CONFIG running-local
     [ -n "${CHILD_CPUS}" ] && [ -n "${CHILD_MEMORY}" ] && valid_cpus "${CHILD_CPUS}" && return 0
@@ -145,6 +147,7 @@ step_plan() {
     mk_detect_load
     plan_defaults
     local pick text kernel devs where os guard note build
+    local was
     while :; do
         if plan_kernel_use; then kernel="use the one that is installed (${DET_MK_KERNEL})"; build="10-30 minutes"
         else
@@ -171,11 +174,19 @@ step_plan() {
             scan "Show what the scan found" \
             all "Answer every question on its own screen instead") || ui_cancelled
         case "${pick}" in
-            install) break ;;
+            install)
+                # another system for the disk there is: that replaces what is on it
+                was="$(plan_os_was)"
+                if [ "${CHILD_ROOT_MODE}" = disk ] && [ -n "${CHILD_ROOT_DEVICE:-}" ] && { ! done_step disk || done_step childos; } && [ -n "${was}" ] && [ "${was}" != "$(plan_distro)" ]; then
+                    ui_yesno "Replace the child's system" "The child's disk holds ${was}. Installing $(plan_distro) ERASES the child's system on it (${CHILD_ROOT_DEVICE}), with the agent's home folder. The data partition (/data) stays.\n\nReplace it?" n || continue
+                    unmark childos; mark disk; CHILDOS_SKIP=0
+                fi
+                break ;;
             cpu) plan_step step_resources ;;
             devices) plan_step step_devices ;;
             place) unmark disk childos; plan_step step_disk ;;
-            os) plan_step childos_ask ;;
+            os) was="$(plan_distro)"; plan_step childos_ask
+                [ -n "$(plan_os_was)" ] || [ "${was}" = "$(plan_distro)" ] || mark "os-was-${was}" ;;
             kernel) plan_step kernel_ask ;;
             guard) plan_step step_security ;;
             scan) ui_text "What was detected" "${MK_STATE}/detect-report.txt" ;;
@@ -205,7 +216,7 @@ plan_all() {
 PWFILE="${MK_RUN}/install.password"
 plan_password() {
     local pw
-    ! plan_kernel_use || ! mk_ramroot_password >/dev/null 2>&1 || return 0      # the build keeps that one
+    [ "${CHILD_ROOT_MODE}" != ram ] || ! plan_kernel_use || ! mk_ramroot_password >/dev/null 2>&1 || return 0      # the build keeps that one
     [ "${PW_ASKED:-0}" = 0 ] || return 0; PW_ASKED=1
     pw=$(ui_password "Password for the child" "You log in to the child as 'agent' with this password. It is stored only as a hash in the child's system; 'root' is locked there.") || return 1
     [ "${MK_DRY_RUN:-0}" != 1 ] || return 0
@@ -662,6 +673,7 @@ step_childos() {
     ui_run "Step 8 of ${TOTAL}: installing the child OS (${d})" bash "${SRC_ROOT}/pre-install/install-child-kernel.sh" --distro "${d}" ${ramarg[@]+"${ramarg[@]}"} "${pwarg[@]}" $([ "${MK_DRY_RUN:-0}" = 1 ] && echo --dry-run) \
         || { rm -f "${pwf}"; ui_msg "$(T 8 'Child OS install failed')" "See the output above.\n\nCommon causes: no internet, mirror problems (Kali: http.kali.org reachable?), missing debootstrap/arch-install-scripts.\n\n${FAILHINT}"; exit 1; }
     rm -f "${pwf}" "${PWFILE}"
+    unmark os-was-arch os-was-debian os-was-fedora
     ui_init
     mark childos
 }
@@ -885,7 +897,9 @@ if [ -z "${MK_INSTALL_ONLY:-}" ] && done_step done; then
 fi
 
 if [ "${UNATTENDED}" = 0 ] && done_step plan; then
-    if done_step all-screens; then ALL_SCREENS=1; else UI_AUTO=1; fi
+    if done_step all-screens; then ALL_SCREENS=1
+    elif [ "${ALL_SCREENS}" = 1 ]; then unmark plan         # asked for now: the questions come after all
+    else UI_AUTO=1; fi
 fi
 STEPS="${MK_INSTALL_ONLY:-welcome plan packages kernel kerf resources devices disk childos security finalize bootentries smoke}"
 for s in ${STEPS}; do

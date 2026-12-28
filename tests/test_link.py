@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
@@ -92,6 +93,18 @@ class ConsoleFilter(unittest.TestCase):
                           ({"SUDO_UID": "0", "SUDO_GID": "0"}, "(65534, 65534, 65534) (65534, 65534, 65534) []")):
             got = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True).stdout
             self.assertEqual(got.strip(), want)
+
+
+    @unittest.skipUnless(os.geteuid() == 0, "needs root")
+    def test_results_are_written_as_their_owner(self):
+        code = "import importlib.util as u,os,sys;sys.path.insert(0,%r);s=u.spec_from_file_location('l',%r);m=u.module_from_spec(s);" \
+               "s.loader.exec_module(m);sys.argv=['l','save'];m.drop_root();print(os.getresuid(),os.getresgid())" \
+               % (os.path.join(ROOT, "child"), os.path.join(ROOT, "lib/child-link.py"))
+        for env, want in (({"SUDO_UID": "1234", "SUDO_GID": "0"}, "(1234, 1234, 1234) (0, 0, 0)"),
+                          ({"SUDO_UID": "", "SUDO_GID": ""}, "(65534, 65534, 65534) (65534, 65534, 65534)"),
+                          ({"SUDO_UID": "1234", "SUDO_GID": ""}, ""), ({"SUDO_UID": "-5", "SUDO_GID": "5"}, "")):
+            done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(done.stdout.strip(), want, done.stderr)
 
 
 class FilesIn(unittest.TestCase):
@@ -304,6 +317,7 @@ class ResultsOut(unittest.TestCase):
         with self.assertRaises(ConnectionResetError):
             mkvsock.Drain(Broken(), 100).read(10, 5)
 
+    @unittest.mock.patch.dict(os.environ, {"SUDO_UID": "1234", "SUDO_GID": "1234"})
     def test_the_child_waits_until_the_host_has_the_results(self):
         run = f"{self.tmp.name}/run"
         os.makedirs(f"{run}/io/out")
@@ -311,8 +325,10 @@ class ResultsOut(unittest.TestCase):
         with open(f"{run}/io/out/r", "wb") as out:
             out.write(b"result")
         for module, names in ((broker, {"OUT_DIR": f"{run}/io/out", "ENDING": f"{run}/ending", "WATCHED": f"{run}/link/watched",
-                                        "TAKING": f"{run}/link/taking", "TAKEN": f"{run}/link/taken"}),
+                                        "TAKING": f"{run}/link/taking", "TAKEN": f"{run}/link/taken", "LINK_DIR": f"{run}/link",
+                                        "HOLD": f"{run}/link/hold", "HELD": f"{run}/held"}),
                               (sandbox, {"IO": f"{run}/io", "ENDING": f"{run}/ending", "LINK_DIR": f"{run}/link",
+                                         "HOLD": f"{run}/link/hold", "HELD": f"{run}/held", "LOCK_FILE": f"{run}/lock",
                                          "work_in_memory": lambda: True, "sandboxed": lambda: [], "console": lambda text: said.append(text)})):
             for name, value in names.items():
                 self.addCleanup(setattr, module, name, getattr(module, name))
@@ -324,7 +340,8 @@ class ResultsOut(unittest.TestCase):
 
         def dial(_, port):
             here, there = socket.socketpair()
-            handler = {mkvsock.PORT_ENDING: broker.ending, mkvsock.PORT_RESULTS: broker.results}[port]
+            handler = {mkvsock.PORT_ENDING: broker.ending, mkvsock.PORT_RESULTS: broker.results,
+                       mkvsock.PORT_HOLD: broker.hold}[port]
             threading.Thread(target=broker.guarded, args=(handler, there), daemon=True).start()
             return here
 
@@ -335,9 +352,14 @@ class ResultsOut(unittest.TestCase):
         link.resource.setrlimit = lambda *_: None
         kept = f"{self.tmp.name}/home/kept"
 
+        failed = []
+
         def host():
-            link.watch(1)
-            link.save(1, kept, 5)
+            try:
+                link.watch(1)
+                link.save(1, kept, 5)
+            except BaseException as err:  # noqa: BLE001 - told to the test below
+                failed.append(err)
 
         waiting = threading.Thread(target=host, daemon=True)
         waiting.start()
@@ -345,6 +367,8 @@ class ResultsOut(unittest.TestCase):
             time.sleep(0.05)
         sandbox.end()
         waiting.join(20)
+        self.assertFalse(waiting.is_alive())
+        self.assertEqual(failed, [])
         self.assertEqual(said[-1], "MKULTRA: the host has the results")
         folder, = os.listdir(kept)
         with open(f"{kept}/{folder}/r", "rb") as src:
@@ -358,8 +382,109 @@ class ResultsOut(unittest.TestCase):
         with open(f"{run}/link/watched", "wb"):
             pass
         os.unlink(f"{run}/link/taken")
-        sandbox.end(start_wait=0.5)
-        self.assertEqual(said[-1], "MKULTRA: the host did not take the results")
+        fetched = threading.Thread(target=link.fetch, args=(1, f"{self.tmp.name}/fetched", 5), daemon=True)
+        fetched.start()                         # what a person fetches meanwhile is not the host's own copy
+        sandbox.end(start_wait=1)
+        fetched.join(10)
+        self.assertEqual(os.listdir(f"{self.tmp.name}/fetched"), ["r"])
+        self.assertEqual(said[-1], "MKULTRA: the host did not save the results")
+
+        def cannot(*_):
+            raise OSError(28, "disk full")
+
+        self.addCleanup(setattr, link, "unpack", link.unpack)
+        good, link.unpack = link.unpack, cannot
+        with self.assertRaises(OSError):        # nor one that could not be stored
+            link.save(1, kept, 5)
+        self.assertFalse(os.path.exists(f"{run}/link/taken"))
+        link.unpack = good
+        self.addCleanup(setattr, broker, "add_folder", broker.add_folder)
+        broker.add_folder = lambda tar, top, prefix, depth, missed, read: missed.append("r")
+        with self.assertRaises(link.Incomplete):
+            link.save(1, kept, 5)
+        sandbox.end(start_wait=1)
+        self.assertEqual(said[-1], "MKULTRA: the host has the results, without some that could not be read")
+
+    def test_the_agent_is_paused_for_the_last_copy(self):
+        run = f"{self.tmp.name}/run"
+        for folder in ("io/out", "link/hold"):
+            os.makedirs(f"{run}/{folder}")
+        # an agent that writes all the time, with a program it started
+        agent = subprocess.Popen([sys.executable, "-c", "import os,sys,time\nos.fork()\nn=0\nwhile True:\n n+=1\n "
+                                  "open(sys.argv[1]+str(os.getpid()),'w').write(str(n))\n time.sleep(0.001)", f"{run}/io/out/r"],
+                                 start_new_session=True)
+        self.addCleanup(agent.wait)
+        self.addCleanup(os.killpg, agent.pid, 9)
+
+        def group():
+            return [pid for pid in sandbox.processes() if self.group_of(pid) == agent.pid]
+
+        for module, names in ((broker, {"OUT_DIR": f"{run}/io/out", "ENDING": f"{run}/ending", "TAKING": f"{run}/link/taking",
+                                        "TAKEN": f"{run}/link/taken", "LINK_DIR": f"{run}/link", "HOLD": f"{run}/link/hold",
+                                        "HELD": f"{run}/held", "HOLD_KEPT": 2, "HOLD_WAIT": 5}),
+                              (sandbox, {"HOLD": f"{run}/link/hold", "HELD": f"{run}/held", "LOCK_FILE": f"{run}/lock",
+                                         "sandboxed": group, "config": lambda: {}}),
+                              (link, {"drop_root": lambda: None}), (link.resource, {"setrlimit": lambda *_: None})):
+            for name, value in names.items():
+                self.addCleanup(setattr, module, name, getattr(module, name))
+                setattr(module, name, value)
+        self.addCleanup(setattr, mkvsock, "dial", mkvsock.dial)
+
+        def dial(_, port):
+            here, there = socket.socketpair()
+            handler = {mkvsock.PORT_RESULTS: broker.results, mkvsock.PORT_HOLD: broker.hold}[port]
+            threading.Thread(target=broker.guarded, args=(handler, there), daemon=True).start()
+            return here
+
+        mkvsock.dial = dial
+
+        def contents():
+            return {name: open(f"{run}/io/out/{name}", encoding="ascii").read() for name in os.listdir(f"{run}/io/out")}
+
+        while len(os.listdir(f"{run}/io/out")) < 2:
+            time.sleep(0.05)
+
+        def unit():                             # mkultra-hold.path
+            while not os.listdir(f"{run}/link/hold"):
+                time.sleep(0.02)
+            sandbox.hold()
+
+        holder = threading.Thread(target=unit, daemon=True)
+        holder.start()
+        with unittest.mock.patch.dict(os.environ, {"SUDO_UID": "1234", "SUDO_GID": "1234"}):
+            link.save(1, f"{self.tmp.name}/kept", 5, last=True)
+            time.sleep(0.3)
+            folder, = os.listdir(f"{self.tmp.name}/kept")
+            copy = {name: open(f"{self.tmp.name}/kept/{folder}/{name}", encoding="ascii").read() for name in contents()}
+            self.assertEqual(copy, contents())  # still what was copied
+            holder.join(10)                     # the child was not ended: the agent goes on
+            self.assertFalse(holder.is_alive())
+            time.sleep(0.3)
+            self.assertNotEqual(copy, contents())
+            broker.HOLD_WAIT = 0.3              # nothing answers
+            with self.assertRaises((link.Moving, link.Incomplete)):
+                link.save(1, f"{self.tmp.name}/kept", 5, last=True)
+            sandbox.config = lambda: {"sandbox": "off"}
+            broker.HOLD_WAIT = 5
+            holder = threading.Thread(target=unit, daemon=True)
+            holder.start()                      # an agent with sudo cannot be held
+            self.assertIsNone(link.hold(1))
+            holder.join(10)
+
+    @staticmethod
+    def group_of(pid):
+        try:
+            return os.getpgid(pid)
+        except OSError:
+            return 0
+
+    @unittest.skipUnless(os.geteuid() == 0, "needs root")
+    def test_without_a_user_nobody_unpacks_for_root(self):
+        parent = f"{self.tmp.name}/results"
+        fd, name = link.private_folder(parent)
+        os.close(fd)
+        self.assertEqual((os.stat(parent).st_uid, os.stat(parent).st_mode & 0o777), (0, 0o700))
+        self.assertEqual((os.stat(name).st_uid, os.stat(name).st_mode & 0o777), (65534, 0o700))
 
     def test_broker_to_host_over_the_limit(self):
         with self.assertRaises(link.Refused):

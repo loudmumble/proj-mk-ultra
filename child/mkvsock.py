@@ -24,6 +24,7 @@ PORT_RESULTS = 1001
 PORT_MODEL = 1002
 PORT_STATUS = 1003
 PORT_ENDING = 1004
+PORT_HOLD = 1005
 
 CHUNK = 3900            # one message of the transport carries just under 4 KiB
 WINDOW = 65536          # most a sender may have unacknowledged

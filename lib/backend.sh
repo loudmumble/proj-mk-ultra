@@ -453,8 +453,9 @@ mk_child_wait_screen() { # NAME MARK
 
 # ---------------------------------------- does the child image fit? ---
 # 2: with screen.py, the drivers of the handed-over devices, NVIDIA's display module
-# 3: waits at its end until the host has saved the results
-MK_CHILD_BUILD_VERSION=3
+# 4: waits at its end until the host has stored the results, and pauses the
+#    agent for the last copy before a stop
+MK_CHILD_BUILD_VERSION=4
 mk_child_image_misfit() { # "pci pci ..." -> the reason, and 0, when the child has to be built again for them
     local d miss=""
     case "${CHILD_ROOT_MODE:-ram}" in initramfs) return 1 ;; esac
@@ -462,7 +463,8 @@ mk_child_image_misfit() { # "pci pci ..." -> the reason, and 0, when the child h
     if [ "${CHILD_ROOT_MODE:-ram}" = ram ] && [ -f "$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}").old" ]; then
         echo "its last build was interrupted before its settings were saved"; return 0
     fi
-    [ -n "$1" ] || return 1
+    # without an image the launch says how to build one
+    [ -n "$1" ] || [ "${CHILD_ROOT_MODE:-ram}" != ram ] || [ -f "$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}")" ] || return 1
     if [ "${CHILD_ROOT_MODE:-ram}" = ram ]; then
         # /dev/disk names and the like were resolved by the caller
         for d in $1; do case " ${CHILD_BUILT_FOR:-} " in *" ${d} "*) ;; *) miss+="${d} " ;; esac; done
@@ -470,7 +472,7 @@ mk_child_image_misfit() { # "pci pci ..." -> the reason, and 0, when the child h
     if [ "${CHILD_BUILD_VERSION:-0}" -lt "${MK_CHILD_BUILD_VERSION}" ] 2>/dev/null; then
         # a child on a disk has all drivers; only the screen needs the new parts
         [ "${CHILD_ROOT_MODE:-ram}" = ram ] || [ -n "$(mk_screens_in "$1")" ] || return 1
-        echo "it was built by an older version, which did not prepare a child for its own screen and devices"; return 0
+        echo "it was built by an older version, which lacks parts that this one needs"; return 0
     fi
     [ -n "${miss}" ] || return 1
     echo "it has no drivers for ${miss% }"
@@ -1255,6 +1257,7 @@ mk_child_install_sandbox() { # ROOT ram|disk
     for u in "${src}"/units/*; do
         f="$(basename "${u}")"; want=multi-user; [[ "${f}" == *.timer ]] && want=timers
         install -m 0644 "${u}" "${r}/etc/systemd/system/${f}" || return 1
+        grep -q '^\[Install\]' "${u}" || continue
         ln -sfn "../${f}" "${r}/etc/systemd/system/${want}.target.wants/${f}" || return 1
     done
     if [ "${state}" = on ]; then
@@ -1894,21 +1897,33 @@ mk_results_in_memory() { # NAME
     local rc=0; mk_work_volatile "$1" || rc=$?
     [ "${rc}" != 1 ]
 }
-# 0 saved or nothing there, 4 saved but not all of it, 1 not saved
-mk_results_save() { # NAME
-    local id out user="${SUDO_USER:-}" uid="" gid="" dir="${RESULTS_DIR:-}" rc=0
+# To RESULTS_USER, else to who called sudo. Without either they are unpacked as
+# 'nobody' into a folder that only root can open: never as root.
+# LAST: the child is ended next, so the agent is paused first.
+# 0 saved or nothing there, 4 saved but not all of it, 6 saved, but the agent
+# was not paused, 3 refused, 1 not saved
+mk_results_save() { # NAME [last]
+    local id out user="${RESULTS_USER:-}" uid="" gid="" dir="${RESULTS_DIR:-}" rc=0 folder
     id="$(mk_instance_id "$1")"; [[ "${id}" =~ ^[0-9]+$ ]] && [[ "${FETCH_MAX_MB}" =~ ^[1-9][0-9]{0,6}$ ]] || return 1
-    [ -n "${user}" ] && [ "${user}" != root ] || user="${RESULTS_USER:-}"
+    user="${user:-${SUDO_USER:-}}"
     if [ -n "${user}" ] && uid="$(id -u "${user}" 2>/dev/null)" && [ "${uid}" != 0 ]; then
         gid="$(id -g "${user}")"; dir="${dir:-$(getent passwd "${user}" | cut -d: -f6)/mkultra-results}"
-    else uid=""; dir="${dir:-${MK_STATE}/results}"; fi
+    else
+        [ -z "${RESULTS_USER:-}${dir}" ] || mk_warn "RESULTS_USER='${RESULTS_USER:-}' is no ordinary user of this host - the results go to ${MK_STATE}/results"
+        uid=""; dir="${MK_STATE}/results"
+    fi
     # child-link.py becomes that user before it writes anything
-    out="$(SUDO_UID="${uid}" SUDO_GID="${gid}" mk_py "${MK_ROOT}/lib/child-link.py" save "${id}" "${dir}" "${FETCH_MAX_MB}")" || rc=$?
+    out="$(SUDO_UID="${uid}" SUDO_GID="${gid}" mk_py "${MK_ROOT}/lib/child-link.py" save "${id}" "${dir}" "${FETCH_MAX_MB}" ${2:+last})" || rc=$?
+    folder="$(head -n 1 <<< "${out}")"
     case "${rc}" in
-        5) mk_info "the agent left no results"; return 0 ;;
-        0|4) mk_ok "the agent's results are in $(head -n 1 <<< "${out}") ($(tail -n 1 <<< "${out}")). They were made by the agent: look at them before you run or open anything"
-             echo "$(head -n 1 <<< "${out}")" > "${MK_STATE}/last-results"
+        5|6) [ -z "${folder}" ] || [ -n "${uid}" ] || rmdir "${folder}" 2>/dev/null     # an empty one
+             if [ -z "${folder}" ] || [ ! -d "${folder}" ]; then mk_info "the agent left no results"; [ "${rc}" = 6 ] || rc=0; return "${rc}"; fi ;;
+    esac
+    case "${rc}" in
+        0|4|6) mk_ok "the agent's results are in ${folder} ($(tail -n 1 <<< "${out}")). They were made by the agent: look at them before you run or open anything"
+             echo "${folder}" > "${MK_STATE}/last-results"
              return "${rc}" ;;
+        3) return 3 ;;
     esac
     return 1
 }
@@ -1926,14 +1941,24 @@ mk_guard_start() { # NAME MARK
     [ ! -f "${MK_HANDOVER}" ] || mk_warn "nothing watches for the end of the child: give the screen back over SSH with: sudo mkultra stop ${1}"
 }
 mk_guard_run() { # NAME MARK
-    local i id save="" watch="" since=0 failed=0
+    local i id rc save="" watch="" since=0 failed=0
     [ "${RESULTS_SAVE}" = true ] && mk_results_in_memory "$1" && save=1
     id="$(mk_instance_id "$1")"
     while [ "$(mk_run_mark "$1")" = "$2" ] && [ "$(mk_instance_status "$1")" = active ]; do
         if [ -n "${watch}" ] && ! kill -0 "${watch}" 2>/dev/null; then
             if wait "${watch}"; then
                 mk_info "$1 is shutting down - saving the agent's results"
-                mk_results_save "$1" || mk_err "not all of the agent's results could be saved"
+                # the child waits a while for another try
+                for (( i=1; i<=3; i++ )); do
+                    rc=0; mk_results_save "$1" || rc=$?
+                    [ "${rc}" = 1 ] && [ "${i}" -lt 3 ] && [ "$(mk_run_mark "$1")" = "$2" ] && [ "$(mk_instance_status "$1")" = active ] || break
+                    mk_warn "that did not work - trying again"; sleep "${MK_GUARD_POLL:-2}"
+                done
+                case "${rc}" in
+                    0) ;;
+                    4) mk_err "some of the agent's results could not be read (see above)" ;;
+                    *) mk_err "the agent's results could not be saved" ;;
+                esac
                 save=""
             elif [ $(( SECONDS - since )) -gt 60 ]; then failed=0
             # a child built before this, or one that does not answer

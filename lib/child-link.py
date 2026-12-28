@@ -5,15 +5,21 @@
                      image that becomes the agent's work folder 'in'
   fetch CID DEST MB  copy the agent's folder 'out' into the new folder DEST
   save CID DIR MB    the same into a new folder of DIR, named after the time;
-                     prints its name, exit code 5 if there are no results
+                     prints its name, and tells the child that it is stored.
+                     Exit code 5: there are no results, 3: refused.
+                     With 'last' the agent is paused first, because the child
+                     is ended next; 6: copied, but it could not be paused
   watch CID          wait until the child shuts down and holds its results ready
   status CID         print what the child's sandbox audit reported last
 
 Everything that comes from the child is hostile. This program is started as
 root only because a connection must come from a reserved port; it becomes the
-user behind sudo before it reads a byte (of the child, or of DIR).
+user behind sudo before it reads a byte (of the child, or of DIR). 'save'
+without such a user becomes 'nobody'. Only 'fetch' and 'pack' by root itself,
+who names the folder, stay root.
 """
 
+import contextlib
 import gzip
 import os
 import re
@@ -44,17 +50,23 @@ class Nothing(Exception):
     pass
 
 
+class Moving(Exception):
+    pass
+
+
 def drop_root():
     """For good: to the user behind sudo, else to nobody."""
     if os.geteuid() != 0:
         return
-    try:
-        uid, gid = int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"])
-    except (KeyError, ValueError):
-        uid = gid = 0
-    if uid <= 0 or gid <= 0:
+    uid, gid = os.environ.get("SUDO_UID") or "0", os.environ.get("SUDO_GID") or ""
+    if uid == "0":
+        gid = "0"
+    if not (uid.isascii() and uid.isdigit() and gid.isascii() and gid.isdigit()):
+        raise Refused("cannot tell whose files these are (SUDO_UID, SUDO_GID)")
+    uid, gid = int(uid), int(gid)
+    if uid == 0:
         # started by root itself, without sudo: then root's own folders are meant
-        if sys.argv[1] in ("fetch", "save", "pack"):
+        if sys.argv[1] in ("fetch", "pack"):
             return
         uid = gid = NOBODY
     os.setgroups(os.getgrouplist(user_name(uid), gid) if uid != NOBODY else [])
@@ -272,41 +284,102 @@ def new_folder(parent):
     raise Refused(f"no free name in {show(parent)}")
 
 
-def save(cid, parent, limit_mib):
-    dest = fetch(cid, parent, limit_mib, into=True)
-    if not os.listdir(dest):
+def private_folder(parent):
+    """Without a user to give them to: a folder that only root can reach, for
+    'nobody', who unpacks in there. Returns its open descriptor and its name."""
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    os.chmod(parent, 0o700)
+    dest = new_folder(parent)
+    os.mkdir(dest, 0o700)
+    fd = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    os.fchown(fd, NOBODY, NOBODY)
+    return fd, dest
+
+
+def hold(cid):
+    """The agent stands still until this connection ends. None: it does not."""
+    try:
+        sock = mkvsock.dial(cid, mkvsock.PORT_HOLD)
+    except OSError:                             # a child built before this
+        return None
+    try:
+        sock.settimeout(150)
+        if sock.recv(1) == b"H":
+            return sock
+    except OSError:
+        pass
+    sock.close()
+    return None
+
+
+def save(cid, parent, limit_mib, last=False):
+    """The copy the host keeps by itself. LAST: the child is ended after it, so
+    the agent is paused first, and stays so if the copy is complete."""
+    held = hold(cid) if last else None
+    sock = mkvsock.dial(cid, mkvsock.PORT_RESULTS)
+    name = inside = None
+    if os.geteuid() == 0 and (os.environ.get("SUDO_UID") or "0") == "0":
+        inside, name = private_folder(parent)
+    drop_root()
+    if inside is not None:
+        os.fchdir(inside)
+        dest, there = ".", True
+    else:
+        dest, there = new_folder(parent), False
+        name = dest
+    receive(sock, dest, limit_mib, there, name)
+    empty = not os.listdir(dest)
+    if empty and not there:                     # the other one is the caller's to remove
         os.rmdir(dest)
+    if last and not (held and stay(held)):
+        raise Moving
+    if empty:
         raise Nothing
 
 
-def fetch(cid, dest, limit_mib, into=False):
-    limit = limit_mib << 20
+def stay(held):
+    """The agent stays paused while the host ends the child."""
+    try:
+        held.sendall(b"k")
+        return held.recv(1) == b"k"
+    except OSError:
+        return False
+
+
+def fetch(cid, dest, limit_mib):
     sock = mkvsock.dial(cid, mkvsock.PORT_RESULTS)
     drop_root()
-    if into:
-        dest = new_folder(dest)
+    receive(sock, dest, limit_mib)
+
+
+def receive(sock, dest, limit_mib, there=False, name=None):
+    limit = limit_mib << 20
     resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
     drain = mkvsock.Drain(sock, 2 * mkvsock.WINDOW)
-    os.mkdir(dest, 0o700)
+    if not there:
+        os.mkdir(dest, 0o700)
     try:
         # archive overhead: a header per file on top of the contents
         stream = Blocks(drain, sock, limit + (limit >> 2) + (1 << 20))
         with tarfile.open(fileobj=stream, mode="r|") as tar:
             files, total, skipped = unpack(tar, dest, limit)
         missed = stream.missed()
+        if name:                                # the child does not end before it hears this
+            with contextlib.suppress(OSError, mkvsock.Overflow):
+                mkvsock.send_all(sock, b"p" if missed else b"a")
+                drain.read(1, 10)
     except Exception:
-        print(f"  what had arrived until then is in {show(dest)}", file=sys.stderr)
+        print(f"  what had arrived until then is in {show(name or dest)}", file=sys.stderr)
         raise
     finally:
         drain.close()
-    if into:
-        print(dest)
+    if name:
+        print(name)
     print(f"{files} file(s), {total} bytes" + (f", {skipped} left out" if skipped else ""))
     for line in missed[:20]:
         print(f"  not complete: {show(line)}", file=sys.stderr)
     if missed:
         raise Incomplete(f"{len(missed)} result(s) could not be read or changed meanwhile")
-    return dest
 
 
 # ------------------------------------------------------------------ watch ---
@@ -347,22 +420,28 @@ def main(argv):
             print(f"{count} {total}", file=sys.stderr)
         elif len(argv) == 4 and argv[0] == "fetch":
             fetch(int(argv[1]), argv[2], int(argv[3]))
-        elif len(argv) == 4 and argv[0] == "save":
-            save(int(argv[1]), argv[2], int(argv[3]))
+        elif argv[:1] == ["save"] and (len(argv) == 4 or argv[4:] == ["last"]):
+            save(int(argv[1]), argv[2], int(argv[3]), last=len(argv) == 5)
         elif len(argv) == 2 and argv[0] == "watch":
             watch(int(argv[1]))
         elif len(argv) == 2 and argv[0] == "status":
             status(int(argv[1]))
         else:
-            print("usage: child-link.py pack DIR | fetch CID DEST MB | save CID DIR MB | watch CID | status CID", file=sys.stderr)
+            print("usage: child-link.py pack DIR | fetch CID DEST MB | save CID DIR MB [last] | watch CID | status CID", file=sys.stderr)
             return 2
     except Nothing:
         return 5
+    except Moving:
+        print("  the agent could not be paused for the copy", file=sys.stderr)
+        return 6
     except Incomplete as err:
         print(f"  {err}", file=sys.stderr)
         return 4
-    except (Refused, mkvsock.Overflow, EOFError, OSError, MemoryError, tarfile.TarError) as err:
-        print(f"  {type(err).__name__}: {err}" if not isinstance(err, Refused) else f"  refused: {err}", file=sys.stderr)
+    except Refused as err:
+        print(f"  refused: {err}", file=sys.stderr)
+        return 3 if argv[0] == "save" else 1
+    except (mkvsock.Overflow, EOFError, OSError, MemoryError, tarfile.TarError) as err:
+        print(f"  {type(err).__name__}: {err}", file=sys.stderr)
         return 1
     return 0
 
