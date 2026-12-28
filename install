@@ -130,6 +130,17 @@ plan_kernel_linkless() { [ -n "${DET_MK_KERNEL}" ] && [[ "${DET_MK_CONFIG_MISSIN
 plan_kernel_use() { # keep the multikernel kernel there is? One that lacks options only when chosen before
     [ -n "${DET_MK_KERNEL}" ] && ! done_step kernel-build && ! plan_kernel_linkless && { [ -z "${DET_MK_CONFIG_MISSING}" ] || [ "${HOST_KERNEL_VERSION:-}" = "${DET_MK_KERNEL}" ] || done_step kernel-use; }
 }
+# will the child run on another kernel than the one it was made for?
+plan_kernel_changes() { ! plan_kernel_use || [ "${HOST_KERNEL_VERSION:-}" != "${DET_MK_KERNEL}" ]; }
+# The child's modules, the boot entries and the test belong to one kernel; noted
+# before that kernel changes, so that an interrupted run cannot skip them. kerf
+# too for one that is built here. What fits another one is not known: it keeps
+# the kerf there is, and the first test shows whether they work together.
+kernel_origin_unknown() { # what the last build noted is about another kernel
+    [ "${MK_DRY_RUN:-0}" = 1 ] || rm -f "${MK_STATE}/kernel-source.env"
+    set_conf KERNEL_BUILT_COMMIT ""; set_conf KERNEL_BUILT_DATE ""
+}
+kernel_changes() { unmark bootentries smoke "$@"; mark child-sync; }
 plan_distro() { case "${CHILD_DISTRO:-auto}" in auto) case "${DET_DISTRO_FAMILY}" in arch|debian|fedora) echo "${DET_DISTRO_FAMILY}" ;; *) echo debian ;; esac ;; *) echo "${CHILD_DISTRO}" ;; esac; }
 # the image there is can be used: nothing to build
 plan_child_ready() {
@@ -221,7 +232,7 @@ step_plan() {
     if [ "${CHILD_ROOT_MODE}" = disk ] && [ -z "${CHILD_ROOT_DEVICE:-}" ]; then set_conf CHILD_ROOT_MODE ram; fi
     case "${CHILD_ROOT_MODE}" in
         disk) done_step disk || mark childos ;;     # the disk there is stays as it is
-        ram) if ! plan_child_ready; then unmark childos; plan_password || ui_cancelled; fi ;;
+        ram) if plan_kernel_changes || ! plan_child_ready; then unmark childos; plan_password || ui_cancelled; fi ;;
         *) mark childos ;;
     esac
     if [ "${CHILD_ROOT_MODE}" = disk ] && ! done_step childos; then plan_password || ui_cancelled; fi
@@ -240,7 +251,7 @@ plan_all() {
 PWFILE="${MK_RUN}/install.password"
 plan_password() {
     local pw
-    [ "${CHILD_ROOT_MODE}" != ram ] || ! plan_kernel_use || ! mk_ramroot_password >/dev/null 2>&1 || return 0      # the build keeps that one
+    [ "${CHILD_ROOT_MODE}" != ram ] || plan_kernel_changes || ! mk_ramroot_password >/dev/null 2>&1 || return 0      # the build keeps that one
     [ "${PW_ASKED:-0}" = 0 ] || return 0; PW_ASKED=1
     pw=$(ui_password "Password for the child" "You log in to the child as 'agent' with this password. It is stored only as a hash in the child's system; 'root' is locked there.") || return 1
     [ "${MK_DRY_RUN:-0}" != 1 ] || return 0
@@ -316,6 +327,7 @@ step_kernel() {
     plan_kernel_version
     _ui_auto || kernel_ask
     if plan_kernel_use; then
+        if plan_kernel_changes; then kernel_changes; [ -z "${HOST_KERNEL_VERSION:-}" ] || kernel_origin_unknown; fi
         set_conf HOST_KERNEL_VERSION "${DET_MK_KERNEL}"
         # an existing kernel: its source date is unknown unless we built it
         [ -f "${MK_STATE}/kernel-source.env" ] || set_conf KERNEL_TRACK latest
@@ -325,6 +337,7 @@ step_kernel() {
     ui_yesno "$(T 3 'Start the build')" "Ready to build. This is the long step:\n\n- running-local: ~15-60 min\n- running: ~1-4 hours\n\nThe build output scrolls on screen; you can leave it running. If it fails, the error is the last lines shown and in ${MK_LOG_DIR}/install.log.\n\nStart now?" y || { mk_warn "kernel build postponed - run the installer again to continue"; exit 0; }
     local flags=(--src "${src}" --base "${base}" --track "${track}"); [ "${track}" != pinned ] || flags+=(--commit "${KERNEL_PINNED_COMMIT}"); [ "${menu}" = true ] && flags+=(--menuconfig)
     [ "${MK_DRY_RUN:-0}" = 1 ] && flags+=(--dry-run)
+    kernel_changes kerf
     ui_run "Step 3 of ${TOTAL}: building the multikernel kernel" bash "${SRC_ROOT}/pre-install/build-multikernel.sh" "${flags[@]}" \
         || { ui_msg "$(T 3 'Kernel build failed')" "The build stopped (see the last lines above).\n\nCommon causes: a missing package (re-run the installer - step 2 is skipped once done, so install it by hand), out of disk space, or 'required options missing' (choose 'running' instead of 'running-local').\n\n${FAILHINT}"; exit 1; }
     if [ "${MK_DRY_RUN:-0}" != 1 ]; then
@@ -333,7 +346,6 @@ step_kernel() {
         set_conf HOST_KERNEL_VERSION "${kv}"; set_conf CHILD_BUILD_VERSION 0; mk_child_was_outdated
         unmark kernel-build kernel-use
     fi
-    unmark kerf bootentries smoke       # they belong to the kernel that was built
     ui_init
     [ "${DET_SECUREBOOT}" = enabled ] && ui_msg "$(T 3 'Secure Boot reminder')" "Secure Boot is on: the new kernel image is NOT signed and will be refused at boot. Turn Secure Boot off in the firmware setup, or sign /boot/vmlinuz-${HOST_KERNEL_VERSION:-<version>} yourself before rebooting."
     mark kernel
@@ -709,6 +721,7 @@ step_childos() {
     rm -f "${pwf}" "${PWFILE}"
     plan_os_settled
     ui_init
+    unmark child-sync       # just installed, with this kernel's modules
     mark childos
 }
 
@@ -825,12 +838,22 @@ step_finalize() {
 }
 
 # ======================================================== 11. boot menu ===
+# a child on a disk that stays needs the modules of a new kernel
+child_sync() {
+    done_step child-sync || return 0
+    if [ "${CHILD_ROOT_MODE}" = disk ] && [ -n "${CHILD_ROOT_DEVICE:-}" ]; then
+        if [ "${MK_DRY_RUN:-0}" = 1 ]; then echo "  [dry-run] copy the modules of the new kernel to the child's disk"
+        else bash "${SRC_ROOT}/update/sync-child-kernel.sh" || { ui_msg "The child's disk" "The new kernel's modules could not be copied to the child's disk (see above), and the child may not start without them. Nothing on it was erased.\n\nIf the child is running, end it with: sudo mkultra stop --all --release\nThen run the installer again: it goes on from here."; exit 1; }; fi
+    fi
+    unmark child-sync
+}
 step_bootentries() {
     mk_load_config; mk_detect_all; mk_detect_load
     if [ -z "${HOST_KERNEL_VERSION}" ]; then
         [ "${MK_DRY_RUN:-0}" = 1 ] && { mk_info "[dry-run] boot entries would be written once the kernel is built"; return 0; }
         mk_die "HOST_KERNEL_VERSION unset - the kernel step (3) is not complete; run: sudo bash ./install --reset"
     fi
+    child_sync
     BOOT_CMDLINE_BASE="${BOOT_CMDLINE_BASE:-${DET_CMDLINE_BASE}}"
     set_conf BOOT_CMDLINE_BASE "${BOOT_CMDLINE_BASE}"
     local prev; prev=$(mktemp)

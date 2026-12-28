@@ -524,14 +524,14 @@ class ResultsOut(unittest.TestCase):
             self.assertEqual(os.listdir(f"{self.tmp.name}/kept"), before)
 
     def test_a_kernel_without_the_link_is_noticed(self):
-        for code, fine in ((errno.ENODEV, False), (errno.EHOSTDOWN, True), (errno.ETIMEDOUT, True)):
+        for code, fine in ((errno.ENODEV, False), (errno.EACCES, False), (errno.EPERM, False), (errno.EHOSTDOWN, True), (errno.ETIMEDOUT, True)):
             sock = unittest.mock.MagicMock()
             sock.__enter__.return_value = sock
             sock.connect.side_effect = OSError(code, "x")
             with unittest.mock.patch.object(mkvsock, "reserved_socket", return_value=sock), \
                     contextlib.redirect_stderr(io.StringIO()) as said:
                 self.assertEqual(link.main(["link"]) == 0, fine)
-            self.assertEqual("OSError" in said.getvalue(), not fine)
+            self.assertEqual(bool(said.getvalue()), not fine)
         # a socket that cannot even be made or bound proves nothing
         for code in (errno.EPERM, errno.EADDRINUSE):
             with unittest.mock.patch.object(mkvsock, "reserved_socket", side_effect=OSError(code, "x")), \

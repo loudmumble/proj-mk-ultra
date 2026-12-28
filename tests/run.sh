@@ -1344,6 +1344,10 @@ printf '5\n1\n1\ny\nsecret-pw\nsecret-pw\n' | inst osyes & printf '5\n1\n1\nn\n'
 cp -a "${IN}/fx" "${IN}/fx-old"; echo CONFIG_MULTIKERNEL=y > "${IN}/fx-old/lib/modules/6.18.0-mkultra/config"
 mkdir -p "${IN}/old/etc" "${IN}/old/state"; printf 'KERNEL_TRACK="latest"\nKERNEL_PINNED_COMMIT="4bc24ec0b394"\nHOST_KERNEL_VERSION="6.18.0-mkultra"\n' > "${IN}/old/etc/mkultra.conf"; chmod 644 "${IN}/old/etc/mkultra.conf"
 printf '%s=done\n' welcome plan packages kernel-use kernel kerf resources devices disk childos security finalize bootentries smoke done > "${IN}/old/state/install.state"
+cp -a "${IN}/fx-old" "${IN}/fx-other"; mkdir -p "${IN}/fx-other/lib/modules/6.18.1-mkultra" "${IN}/other/etc" "${IN}/other/state"
+printf 'CONFIG_%s\n' MULTIKERNEL=y MKTTY=y MEMORY_HOTPLUG=y MEMORY_HOTREMOVE=y CONTIG_ALLOC=y KEXEC_FILE=y SECURITY_LOCKDOWN_LSM=y MODULE_SIG_ALL=y VSOCKETS=y MULTIKERNEL_VSOCKETS=y > "${IN}/fx-other/lib/modules/6.18.1-mkultra/config"
+cp "${IN}/old/state/install.state" "${IN}/other/state/"; { cat "${IN}/old/etc/mkultra.conf" "${IN}/osno/etc/mkultra.conf"; echo 'CHILD_BUILD_VERSION="4"'; } > "${IN}/other/etc/mkultra.conf"; chmod 644 "${IN}/other/etc/mkultra.conf"
+printf '2\n1\n' | FX="${IN}/fx-other" inst other &
 printf '2\n1\nsecret-pw\nsecret-pw\n' | FX="${IN}/fx-old" inst old &
 printf '1\nsecret-pw\nsecret-pw\n' | inst one & printf '2\n3\n1-3\n8G\n\n4\n2\n1\n' | inst change & printf '' | inst auto --yes & printf '9\n' | inst all & printf '6\n1\n1\nsecret-pw\nsecret-pw\n' | inst keepk & wait
 while read -r m f; do chmod "${m}" "${f}"; done <<< "${modes}"
@@ -1374,6 +1378,12 @@ grep -q 'Step 1 of 12: What was detected' "${IN}/all.out" && ok "installer: ever
 grep -q 'use the one that is installed (6.18.0-mkultra)' "${IN}/keepk.out" && ! grep -q 'building the multikernel kernel' "${IN}/keepk.out" && ok "installer: keeps an installed kernel when told to" || bad "installer: keep kernel" "$(tail -40 "${IN}/keepk.out")"
 
 [ "$(grep -c 'was built without the connection' "${IN}/old.out")" -ge 2 ] && grep -q 'pinned: af74898a6646' "${IN}/old.out" && ! grep -q 'use the one that is installed' "${IN}/old.out" && ok "installer: replaces a kernel that cannot reach a child, by the tested version" || bad "installer: old kernel" "$(tail -40 "${IN}/old.out")"
+grep -q 'Step 4 of 12: kerf' "${IN}/old.out" && grep -q 'One restart is left' "${IN}/old.out" && ok "installer: kerf, restart and test again for the new kernel" || bad "installer: after a new kernel" "$(tail -40 "${IN}/old.out")"
+grep -q 'use the one that is installed (6.18.1-mkultra)' "${IN}/other.out" && ! grep -q 'Step 4 of 12: kerf' "${IN}/other.out" && grep -q 'One restart is left' "${IN}/other.out" && grep -q 'modules of the new kernel to the child' "${IN}/other.out" && ok "installer: the same when another installed kernel takes over, and a kept disk child gets its modules" || bad "installer: another kernel" "$(tail -60 "${IN}/other.out")"
+ko() { ( eval "$(sed -n '/^kernel_origin_unknown()/,/^}/p; /^step_kernel()/,/^}/p' "${ROOT}/install")"; MK_STATE="${W}/ko"; mkdir -p "${MK_STATE}"; echo x > "${MK_STATE}/kernel-source.env"; MK_DRY_RUN=0 KERNEL_BUILT_COMMIT=c KERNEL_BUILT_DATE=d DET_MK_KERNEL=new HOST_KERNEL_VERSION="$1"
+    for f in mk_detect_all mk_detect_load plan_kernel_version _ui_auto plan_kernel_use kernel_changes mark; do eval "${f}() { :; }"; done; plan_kernel_changes() { [ "${HOST_KERNEL_VERSION}" != new ]; }; set_conf() { printf -v "$1" '%s' "$2"; }
+    step_kernel; echo "${HOST_KERNEL_VERSION}:${KERNEL_BUILT_COMMIT}${KERNEL_BUILT_DATE}:$(ls "${MK_STATE}")" ); }
+eq "installer: another kernel does not get the kerf of the last build" "$(ko old) $(ko new)" "new:: new:cd:kernel-source.env"
 kl() { ( _R="${W}/kl"; mkdir -p "${_R}/lib/modules/$1"; printf '%s\n' "${@:2}" > "${_R}/lib/modules/$1/config"; mk_kconfig_link "$1" && echo yes || echo no ); }
 eq "kernel config: link built in, as modules, missing" "$(kl 1 CONFIG_VSOCKETS=y CONFIG_MULTIKERNEL_VSOCKETS=y) $(kl 2 CONFIG_VSOCKETS=m CONFIG_MULTIKERNEL_VSOCKETS=m) $(kl 3 '# CONFIG_VSOCKETS is not set')" "yes yes no"
 
