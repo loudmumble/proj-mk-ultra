@@ -171,6 +171,10 @@ _detect_kernel() {
     _det DET_MK_KERNELS "${found% }"
     local best=""
     if [ "${running_mk}" = yes ]; then best="${running}"; else best="$(echo "${found}" | tr ' ' '\n' | awk 'NF' | sort -V | tail -1)"; fi
+    # one that cannot reach a child is only taken when there is no other
+    if [ -n "${best}" ] && ! mk_kconfig_link "${best}"; then
+        for v in $(echo "${found}" | tr ' ' '\n' | sort -V); do ! mk_kconfig_link "${v}" || best="${v}"; done
+    fi
     _det DET_MK_KERNEL "${best}"
     _det DET_MK_VMLINUZ "$( [ -n "${best}" ] && mk_kernel_image "${best}")"
     _det DET_MK_INITRD "$( [ -n "${best}" ] && mk_kernel_initrd "${best}")"
@@ -185,11 +189,15 @@ _detect_kernel() {
             mk_kconfig_has "${best}" "${o}" || missing+="${o%%=*} "
         done
     fi
+    [ -z "${best}" ] || mk_kconfig_link "${best}" || missing+="CONFIG_MULTIKERNEL_VSOCKETS "
     _det DET_MK_CONFIG_MISSING "${missing% }"
     _det DET_TAINT "$(cat "${_R}/proc/sys/kernel/tainted" 2>/dev/null || echo unknown)"
 }
 
 # mk_kconfig_has KVER CONFIG_X=y - checks every place a kernel config lives
+# Can this kernel reach a child (its audit, results and model)? Kernels built
+# before 2026-12-23 may lack that part.
+mk_kconfig_link() { mk_kconfig_has "$1" 'CONFIG_VSOCKETS=[ym]' && mk_kconfig_has "$1" 'CONFIG_MULTIKERNEL_VSOCKETS=[ym]'; } # KVER
 mk_kconfig_has() {
     local v="$1" opt="$2" f
     for f in "${_R}/boot/config-${v}" "${_R}/lib/modules/${v}/config" "${_R}/lib/modules/${v}/build/.config"; do

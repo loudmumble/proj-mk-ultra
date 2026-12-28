@@ -1331,7 +1331,7 @@ IN="${W}/inst"; mkdir -p "${IN}"; bash "${ROOT}/tests/make-fixture.sh" "${IN}/fx
 inst() { # NAME ARGS... : answers on stdin, one per line
     local n="$1"; shift; cat > "${IN}/${n}.in"
     local fd=7; [[ " $* " == *" --yes "* ]] && fd=""
-    UI_FD="${fd}" MK_SYSROOT="${IN}/fx" MK_STATE="${IN}/${n}/state" MK_ETC="${IN}/${n}/etc" MK_LOG_DIR="${IN}/${n}/log" MK_RUN="${IN}/${n}/run" MKULTRA_CONF="${IN}/${n}/etc/mkultra.conf" \
+    UI_FD="${fd}" MK_SYSROOT="${FX:-${IN}/fx}" MK_STATE="${IN}/${n}/state" MK_ETC="${IN}/${n}/etc" MK_LOG_DIR="${IN}/${n}/log" MK_RUN="${IN}/${n}/run" MKULTRA_CONF="${IN}/${n}/etc/mkultra.conf" \
         bash "${ROOT}/install" --dry-run --plain "$@" 7< "${IN}/${n}.in" > "${IN}/${n}.out" 2>&1; echo "rc $?" >> "${IN}/${n}.out"
 }
 asked() { grep -c 'choice \[\|Password for\|Continue?\|to continue\|to select' "${IN}/$1.out"; }
@@ -1340,6 +1340,11 @@ for n in osyes osno osall; do mkdir -p "${IN}/${n}/etc"; printf 'CHILD_ROOT_MODE
 mkdir -p "${IN}/fed/etc"; sed 's/"disk"/"ram"/; s/"arch"/"fedora"/; /DISK\|DEVICE/d' "${IN}/osno/etc/mkultra.conf" > "${IN}/fed/etc/mkultra.conf"; chmod 644 "${IN}/fed/etc/mkultra.conf"
 mkdir -p "${IN}/late/state"; printf 'plan=done\npackages=done\n' > "${IN}/late/state/install.state"
 printf '5\n1\n1\ny\nsecret-pw\nsecret-pw\n' | inst osyes & printf '5\n1\n1\nn\n' | inst osno & { printf '5\n1\n9\n'; yes '' | head -40; } | inst osall & printf '1\nsecret-pw\nsecret-pw\n' | inst fed & printf '' | inst late --all-screens &
+# installed before 2026-12-23: a kernel that cannot reach a child, and that time's settings
+cp -a "${IN}/fx" "${IN}/fx-old"; echo CONFIG_MULTIKERNEL=y > "${IN}/fx-old/lib/modules/6.18.0-mkultra/config"
+mkdir -p "${IN}/old/etc" "${IN}/old/state"; printf 'KERNEL_TRACK="latest"\nKERNEL_PINNED_COMMIT="4bc24ec0b394"\nHOST_KERNEL_VERSION="6.18.0-mkultra"\n' > "${IN}/old/etc/mkultra.conf"; chmod 644 "${IN}/old/etc/mkultra.conf"
+printf '%s=done\n' welcome plan packages kernel-use kernel kerf resources devices disk childos security finalize bootentries smoke done > "${IN}/old/state/install.state"
+printf '2\n1\nsecret-pw\nsecret-pw\n' | FX="${IN}/fx-old" inst old &
 printf '1\nsecret-pw\nsecret-pw\n' | inst one & printf '2\n3\n1-3\n8G\n\n4\n2\n1\n' | inst change & printf '' | inst auto --yes & printf '9\n' | inst all & printf '6\n1\n1\nsecret-pw\nsecret-pw\n' | inst keepk & wait
 while read -r m f; do chmod "${m}" "${f}"; done <<< "${modes}"
 eq "installer: the page and the password, nothing else is asked" "$(asked one) $(tail -1 "${IN}/one.out")" "2 rc 0"
@@ -1367,6 +1372,10 @@ grep -q -- 'fedora' <<< "$(grep 'would' "${IN}/fed.out")" && ! grep -q 'would bu
 eq "installer: --yes asks nothing" "$(asked auto) $(tail -1 "${IN}/auto.out")" "0 rc 0"
 grep -q 'Step 1 of 12: What was detected' "${IN}/all.out" && ok "installer: every screen on request" || bad "installer: all screens" "$(tail "${IN}/all.out")"
 grep -q 'use the one that is installed (6.18.0-mkultra)' "${IN}/keepk.out" && ! grep -q 'building the multikernel kernel' "${IN}/keepk.out" && ok "installer: keeps an installed kernel when told to" || bad "installer: keep kernel" "$(tail -40 "${IN}/keepk.out")"
+
+[ "$(grep -c 'was built without the connection' "${IN}/old.out")" -ge 2 ] && grep -q 'pinned: af74898a6646' "${IN}/old.out" && ! grep -q 'use the one that is installed' "${IN}/old.out" && ok "installer: replaces a kernel that cannot reach a child, by the tested version" || bad "installer: old kernel" "$(tail -40 "${IN}/old.out")"
+kl() { ( _R="${W}/kl"; mkdir -p "${_R}/lib/modules/$1"; printf '%s\n' "${@:2}" > "${_R}/lib/modules/$1/config"; mk_kconfig_link "$1" && echo yes || echo no ); }
+eq "kernel config: link built in, as modules, missing" "$(kl 1 CONFIG_VSOCKETS=y CONFIG_MULTIKERNEL_VSOCKETS=y) $(kl 2 CONFIG_VSOCKETS=m CONFIG_MULTIKERNEL_VSOCKETS=m) $(kl 3 '# CONFIG_VSOCKETS is not set')" "yes yes no"
 
 echo "== sudo mkultra: the next step =="
 sed -n '/^cmd_next() {/,/^}/p' "${ROOT}/bin/mkultra" > "${W}/next.sh"

@@ -810,6 +810,8 @@ cmd_doctor() {
     else d_fail "multikernel kernel not installed (HOST_KERNEL_VERSION='${kv}')" "build it: sudo bash ./install  (step 3)"; fi
     if [ -n "${kv}" ]; then
         local o
+        if mk_kconfig_link "${kv}"; then d_ok "kernel config CONFIG_MULTIKERNEL_VSOCKETS"
+        else d_fail "this kernel was built without the connection to the child: no launch can work" "build a new one: sudo bash ${MK_ROOT}/install, then 'Change settings' and INSTALL"; fi
         for o in CONFIG_MULTIKERNEL=y CONFIG_KEXEC_FILE=y CONFIG_MKTTY=y; do
             mk_kconfig_has "${kv}" "${o}" && d_ok "kernel config ${o}" || d_fail "kernel config lacks ${o%%=*}" "rebuild the kernel (installer step 3, 'Build')"
         done

@@ -1339,7 +1339,7 @@ mk_vsock_link_ok() {
     local why
     modprobe mk_transport 2>/dev/null
     why="$(mk_py "${MK_ROOT}/lib/child-link.py" link 2>&1)" && return 0
-    mk_err "this kernel has no connection to a child (${why#"${why%%[! ]*}"}): the kernel module mk_transport is missing or does not load. Build the kernel again: sudo bash ${MK_ROOT}/install --reset, line 'kernel' of the page"
+    mk_err "this kernel has no connection to a child (${why#"${why%%[! ]*}"}): the kernel module mk_transport is missing or does not load. A new kernel is needed: sudo bash ${MK_ROOT}/install, then 'Change settings' and INSTALL"
     return 1
 }
 # Why a child that was started has not reported its audit, from the last answer
