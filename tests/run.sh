@@ -1009,7 +1009,7 @@ grep -q 'chmod 0700 "${SRC}/certs"' "${ROOT}/pre-install/build-multikernel.sh" &
 grep -qF 'find "${MK_PREFIX}" ! -type l -exec chmod go-w {} +' "${ROOT}/install" && ok "install_tree fixes go-w on venv/kerf-src for mk_tree_trusted" || bad "venv permissions" ""
 grep -q 'add|remove' "${ROOT}/lib/bootloader.sh" && ok "kernel-install hook gated on add|remove" || bad "kernel-install hook" ""
 grep -q -- '--sparse' "${ROOT}/response/preserve-data.sh" && ok "preserve-data uses tar --sparse" || bad "preserve-data sparse" ""
-grep -q 'start --help' "${ROOT}/lib/backend.sh" && grep -q 'start --console "${name}"' "${ROOT}/lib/backend.sh" && ok "mk_instance_start checks kerf start --console support and falls back to kerf console" || bad "kerf start --console fallback" ""
+grep -q 'start --help' "${ROOT}/lib/backend.sh" && grep -q -- '--attach' "${ROOT}/lib/backend.sh" && grep -q 'start "${flag}" "${name}"' "${ROOT}/lib/backend.sh" && ok "mk_instance_start prefers kerf start --attach (0.6.0+) and falls back to --console / kerf console" || bad "kerf start attach/console fallback" ""
 ( MK_STATE="${W}/nodet"; REC_CHILD_DISK_TIED=""; mk_detect_report >/dev/null ) && ( MK_STATE="${W}/nodet"; REC_CHILD_DISK_TIED="nvme1n1"; mk_detect_report | grep -q 'Not usable.*nvme1n1' ) \
     && ok "mk_detect_report renders cleanly with and without tied disks" || bad "mk_detect_report heredoc" ""
 
@@ -1279,7 +1279,7 @@ eq "image: built for these"         "$(hfit ram "${MK_CHILD_BUILD_VERSION}" '000
 hold="$(mk_ramroot_path "${HOST_KERNEL_VERSION:-$(uname -r)}")"; mkdir -p "$(dirname "${hold}")"
 eq "image: no devices, no image"      "$(hfit ram 3 '' '')" fits
 : > "${hold}"
-eq "image: before the graphics parts, without and with a graphics card" "$(MK_SYSROOT="${H}"; hfit ram 4 '' '') $(MK_SYSROOT="${H}"; hfit ram 4 0000:01:00.0 0000:01:00.0)" "fits rebuild"
+eq "image: older version rebuilds with or without a graphics card" "$(MK_SYSROOT="${H}"; hfit ram 4 '' '') $(MK_SYSROOT="${H}"; hfit ram 5 0000:01:00.0 0000:01:00.0)" "rebuild rebuild"
 eq "image: no devices, an older version" "$(hfit ram 3 '' '')" rebuild
 rm -f "${hold}"
 eq "image: no devices, this version"  "$(hfit ram "${MK_CHILD_BUILD_VERSION}" '' '')" fits
@@ -1319,7 +1319,7 @@ eq "installer: also when the card is named by its short address" "$(pdark 01:00.
 precheck() { ( _R="${H}"; MK_SYSROOT="${H}"; HOST_KERNEL_VERSION=7.0-t; CHILD_DEVICES="$1"; echo "$2" > "${H}/lib/modules/7.0-t/config"; MK_DRY_RUN="${3:-0}"; T() { :; }; ui_msg() { :; }; unmark() { echo "un$1"; }; done_step() { [ "$1" = kernel ]; }; step_kernel() { echo kernel; HOST_KERNEL_VERSION=7.1-new; }; step_kerf() { echo kerf; }
     eval "$(sed -n '/^plan_devices()/,/^}/p; /^kernel_recheck()/,/^}/p' "${ROOT}/install")"; kernel_recheck; echo "rc $?" ) | xargs; }
 eq "installer: a card chosen after the kernel brings the kernel step back" "$(precheck 01:00.0 CONFIG_ACPI_WMI=m)" "unkernel kernel kerf rc 0"
-prelate() { ( _R="${H}"; MK_SYSROOT="${H}"; MK_CONF="${W}/pl.conf"; MK_STATE="${W}/pl"; SRC_ROOT="${W}/pl"; TOTAL=12; mkdir -p "${W}/pl/pre-install" "${W}/pl/etc"; HOST_KERNEL_VERSION="" DET_MK_KERNEL="" CHILD_DEVICES="" KERNEL_TRACK=latest KERNEL_SRC=/s KERNEL_BASE_CONFIG=running KERNEL_MENUCONFIG=false MK_DRY_RUN=0 M=" "; T() { :; }
+prelate() { ( _R="${H}"; MK_SYSROOT="${H}"; MK_CONF="${W}/pl.conf"; MK_STATE="${W}/pl"; SRC_ROOT="${W}/pl"; TOTAL=12; mkdir -p "${W}/pl/pre-install" "${W}/pl/etc"; HOST_KERNEL_VERSION="" DET_MK_KERNEL="" CHILD_DEVICES="" KERNEL_TRACK=latest KERNEL_PINNED_COMMIT="" KERNEL_SRC=/s KERNEL_BASE_CONFIG=running KERNEL_MENUCONFIG=false MK_DRY_RUN=0 M=" "; T() { :; }
     ui_msg() { :; }; ui_yesno() { :; }; ui_init() { :; }; _ui_auto() { false; }; mk_detect_all() { :; }; mk_detect_load() { DET_MK_KERNEL="${HOST_KERNEL_VERSION}"; }; plan_kernel_version() { :; }; kernel_ask() { [ -z "${HOST_KERNEL_VERSION}" ] || KERNEL_TRACK=pinned; }; plan_kernel_use() { false; }; kernel_changes() { :; }; mk_child_was_outdated() { :; }; step_kerf() { echo kerf; }
     set_conf() { printf -v "$1" '%s' "$2"; }; mark() { M+="$1 "; }; unmark() { local u; for u in "$@"; do M="${M/ ${u} / }"; done; }; done_step() { [[ "${M}" == *" $1 "* ]]; }
     ui_run() { local v=7.1-late o=ACPI_WMI=m; [[ "$*" != *"--track pinned"* ]] || { v=7.0-pin; o=MULTIKERNEL_DISPLAY=y; }; [ "${v}" = 7.0-pin ] || [[ "$*" != *--need-screen* ]] || return 1; mkdir -p "${H}/lib/modules/${v}"; echo "CONFIG_${o}" > "${H}/lib/modules/${v}/config"; echo "${v}" > "${MK_STATE}/built-kernel"; echo "built ${v}$(grep -o ' --need-screen' <<< "$*")"; }
@@ -1334,6 +1334,131 @@ printf 'static NvBool nv_treat_missing_irq_as_error(void)\n{\n#if defined(X)\n  
 eq "NVIDIA's driver does without an interrupt line" "$(grep -c 'return NV_FALSE;' "${W}/nv-pci.c") $(grep -c 'return 1;' "${W}/nv-pci.c")" "2 1"
 ( MK_SYSTEMD_RUN="${W}/sdrun"; mkdir -p "${MK_SYSTEMD_RUN}"; systemctl() { :; }; mk_handover_key on; grep -q 'mkultra stop --all' "${MK_SYSTEMD_RUN}/mkultra-giveback.service" && [ -f "${MK_SYSTEMD_RUN}/ctrl-alt-del.target" ] && mk_handover_key off && [ -z "$(ls "${MK_SYSTEMD_RUN}")" ] ) \
     && ok "Ctrl+Alt+Del on the host gives the screen back, and only then" || bad "handover key"
+# platform simple-framebuffer + vtcon unbind/rebind
+mkdir -p "${H}/sys/bus/platform/devices/simple-framebuffer.0" "${H}/sys/bus/platform/drivers/simple-framebuffer" "${H}/sys/class/vtconsole/vtcon0" "${H}/sys/class/vtconsole/vtcon1"
+ln -sfn "${H}/sys/bus/platform/drivers/simple-framebuffer" "${H}/sys/bus/platform/devices/simple-framebuffer.0/driver"
+echo "(S) dummy device" > "${H}/sys/class/vtconsole/vtcon0/name"; echo 1 > "${H}/sys/class/vtconsole/vtcon0/bind"
+echo "(M) frame buffer device" > "${H}/sys/class/vtconsole/vtcon1/name"; echo 1 > "${H}/sys/class/vtconsole/vtcon1/bind"
+eq "handover: finds platform simple-framebuffer" "$(MK_SYSROOT="${H}"; mk_firmware_screens 0000:01:00.0)" "simple-framebuffer/simple-framebuffer.0"
+eq "handover: finds bound framebuffer vtcon only" "$(MK_SYSROOT="${H}"; mk_vtcon_fb_bound)" "vtcon1"
+# multi-GPU handover scoping: NVIDIA minor mapping, AMD shared /dev/kfd, and platform framebuffer ownership
+(
+    mg="${W}/mgpu"
+    mkdir -p "${mg}/sys/bus/pci/devices/0000:01:00.0" "${mg}/sys/bus/pci/devices/0000:07:00.0" \
+        "${mg}/proc/driver/nvidia/gpus/0000:01:00.0" "${mg}/proc/driver/nvidia/gpus/0000:07:00.0" \
+        "${mg}/dev" \
+        "${mg}/sys/bus/platform/devices/simple-framebuffer.0" "${mg}/sys/bus/platform/devices/efi-framebuffer.1" \
+        "${mg}/sys/bus/platform/drivers/simple-framebuffer" "${mg}/sys/bus/platform/drivers/efi-framebuffer"
+    echo 0x030000 > "${mg}/sys/bus/pci/devices/0000:01:00.0/class"; echo 0x10de > "${mg}/sys/bus/pci/devices/0000:01:00.0/vendor"; echo 1 > "${mg}/sys/bus/pci/devices/0000:01:00.0/boot_vga"
+    echo 0x030000 > "${mg}/sys/bus/pci/devices/0000:07:00.0/class"; echo 0x10de > "${mg}/sys/bus/pci/devices/0000:07:00.0/vendor"; echo 0 > "${mg}/sys/bus/pci/devices/0000:07:00.0/boot_vga"
+    printf 'Device Minor: \t 0\n' > "${mg}/proc/driver/nvidia/gpus/0000:01:00.0/information"
+    printf 'Device Minor: \t 1\n' > "${mg}/proc/driver/nvidia/gpus/0000:07:00.0/information"
+    : > "${mg}/dev/nvidia0"; : > "${mg}/dev/nvidia1"; : > "${mg}/dev/nvidiactl"; : > "${mg}/dev/nvidia-uvm"; : > "${mg}/dev/kfd"
+    ln -sfn "${mg}/sys/bus/platform/drivers/simple-framebuffer" "${mg}/sys/bus/platform/devices/simple-framebuffer.0/driver"
+    ln -sfn "${mg}/sys/bus/platform/drivers/efi-framebuffer" "${mg}/sys/bus/platform/devices/efi-framebuffer.1/driver"
+    ln -sfn "${mg}/sys/bus/pci/devices/0000:07:00.0" "${mg}/sys/bus/platform/devices/efi-framebuffer.1/supplier:pci:0000:07:00.0"
+    MK_SYSROOT="${mg}"
+    [ "$(mk_handover_nodes 0000:01:00.0)" = "/dev/nvidia0" ] || exit 1
+    [ "$(mk_handover_nodes 0000:07:00.0)" = "/dev/nvidia1" ] || exit 2
+    [ "$(mk_firmware_screens 0000:01:00.0)" = "simple-framebuffer/simple-framebuffer.0" ] || exit 3
+    [ "$(mk_firmware_screens 0000:07:00.0)" = "efi-framebuffer/efi-framebuffer.1" ] || exit 4
+    echo 0x1002 > "${mg}/sys/bus/pci/devices/0000:01:00.0/vendor"
+    echo 0x1002 > "${mg}/sys/bus/pci/devices/0000:07:00.0/vendor"
+    [ -z "$(mk_handover_nodes 0000:01:00.0)" ] || exit 5
+    [ "$(mk_handover_nodes '0000:01:00.0 0000:07:00.0')" = "/dev/kfd" ] || exit 6
+) && ok "handover: scopes NVIDIA/AMD nodes and platform framebuffers to selected GPUs" || bad "handover multi-GPU scoping" "$?"
+grep -qE "${MK_RE_POOL_LEAK}" <<< "Instance 1 (agent): keeping its PCI devices, a CPU of it is still on" && ok "pool leak regex detects v7.0-mk6 withheld PCI devices" || bad "pool leak PCI regex" ""
+grep -q 'CONFIG_MODULE_SIG_HASH' "${ROOT}/pre-install/install-child-kernel.sh" && ! grep -q 'sign-file" sha512' "${ROOT}/pre-install/install-child-kernel.sh" && ok "NVIDIA child modules signed with kernel's CONFIG_MODULE_SIG_HASH" || bad "NVIDIA sign-file hash" ""
+# inside.py does not hijack port 11434 when model relay is off; sandbox.py enforces SUSPICIOUS seccomp allowlist + denylist
+python3 - "${ROOT}" <<'PY' && ok "child: inside.py relay gating and sandbox.py SUSPICIOUS seccomp/env" || bad "child inside/sandbox checks"
+import importlib.util, os, sys, tempfile
+root = sys.argv[1]
+def load(name, rel):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(root, rel))
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); return mod
+sb = load("sandbox", "child/sandbox.py")
+assert sb.SYSCALLS_ALLOW == "@system-service"
+for tok in ("@keyring", "io_uring_setup", "io_uring_enter", "io_uring_register", "userfaultfd"):
+    assert tok in sb.SYSCALLS, tok
+orig_cmd = sb.cmdline
+try:
+    sb.cmdline = lambda: ["console=mktty0"]
+    args_off = sb.nspawn_args(["/bin/bash"], False)
+    assert "--system-call-filter=@system-service" in args_off
+    assert "--setenv=npm_config_ignore_scripts=true" in args_off
+    assert "--setenv=MKULTRA_MODEL_RELAY=1" not in args_off
+    sb.cmdline = lambda: ["console=mktty0", "mkultra.model=relay"]
+    args_on = sb.nspawn_args(["/bin/bash"], False)
+    assert "--setenv=MKULTRA_MODEL_RELAY=1" in args_on
+finally:
+    sb.cmdline = orig_cmd
+ins = load("inside", "child/inside.py")
+with tempfile.TemporaryDirectory() as td:
+    limit = os.path.join(td, "max_user_namespaces")
+    with open(limit, "w", encoding="ascii") as out:
+        out.write("0\n")
+    os.mkdir(os.path.join(td, "model"))
+    ins.LIMIT = limit
+    ins.MODEL_SOCKET = os.path.join(td, "model", "model.sock")
+    called, execed = [], []
+    ins.forward = lambda: called.append(1)
+    orig_execvp, orig_argv = ins.os.execvp, ins.sys.argv
+    try:
+        ins.os.execvp = lambda cmd, argv: execed.append((cmd, list(argv)))
+        ins.sys.argv = ["inside.py", "/bin/true", "--ok"]
+        os.environ.pop("MKULTRA_MODEL_RELAY", None)
+        ins.main()
+        assert called == [], called
+        assert execed == [("/bin/true", ["/bin/true", "--ok"])], execed
+        os.environ["MKULTRA_MODEL_RELAY"] = "1"
+        ins.main()
+        assert called == [1], called
+        assert len(execed) == 2
+    finally:
+        os.environ.pop("MKULTRA_MODEL_RELAY", None)
+        ins.os.execvp, ins.sys.argv = orig_execvp, orig_argv
+PY
+python3 - "${ROOT}" <<'PY' && ok "child: probe.py verifies io_uring_setup, userfaultfd, and keyctl reject EINVAL/EFAULT" || bad "probe.py seccomp checks"
+import contextlib, errno, importlib.util, io, os, sys
+spec = importlib.util.spec_from_file_location("probe", os.path.join(sys.argv[1], "child/probe.py"))
+pr = importlib.util.module_from_spec(spec); spec.loader.exec_module(pr)
+src = open(os.path.join(sys.argv[1], "child/probe.py"), encoding="ascii").read()
+for name in ("keyctl", "userfaultfd", "io_uring_setup"):
+    assert f'refused("{name}"' in src and "errno.EPERM, errno.ENOSYS)" in src.split(f'refused("{name}"', 1)[1].splitlines()[0], name
+def capture(name, code):
+    buf = io.StringIO()
+    def boom(): raise OSError(code, os.strerror(code))
+    with contextlib.redirect_stdout(buf):
+        pr.refused(name, boom, errno.EPERM, errno.ENOSYS)
+    return buf.getvalue().strip()
+assert capture("keyctl", errno.EINVAL).startswith("FAIL keyctl is denied:")
+assert capture("io_uring_setup", errno.EFAULT).startswith("FAIL io_uring_setup is denied:")
+assert capture("keyctl", errno.EPERM) == "PASS keyctl is denied"
+assert capture("io_uring_setup", errno.ENOSYS) == "PASS io_uring_setup is denied"
+PY
+grep -q 'hooksPath = /dev/null' "${ROOT}/lib/backend.sh" && grep -q 'ignore-scripts=true' "${ROOT}/lib/backend.sh" && ok "sandbox root installs SUSPICIOUS git/npm guardrails" || bad "sandbox git/npm guardrails" ""
+grep -q 'mk_vsock_listeners_ok' "${ROOT}/detection/resident-watch.sh" && grep -q 'mk_child_status' "${ROOT}/detection/resident-watch.sh" && grep -q 'AUDIT_GRACE="${CHILD_AUDIT_WAIT:-120}"' "${ROOT}/detection/resident-watch.sh" && grep -q 'now - audit_first_seen' "${ROOT}/detection/resident-watch.sh" && ok "watcher continuously checks host vsock listeners and child sandbox audit with startup grace" || bad "watcher continuous checks" ""
+grep -q 'bits \${b}' "${ROOT}/scripts/first-spawn-validate.sh" && grep -q 'allowlisted' "${ROOT}/scripts/first-spawn-validate.sh" && ok "first-spawn-validate reports allowlisted modules and taint bits on exception" || bad "first-spawn-validate exception output" ""
+# signed allowlisted out-of-tree host modules (HOST_TAINT_ALLOW_MODULES)
+htaint() { (
+    local sr="${W}/taint-$1"; mkdir -p "${sr}/proc/sys/kernel" "${sr}/sys/module/module/parameters" "${sr}/sys/module/nvidia"
+    echo "$2" > "${sr}/proc/sys/kernel/tainted"
+    echo "$3" > "${sr}/sys/module/module/parameters/sig_enforce"
+    echo "$4" > "${sr}/sys/module/nvidia/taint"
+    [ -z "${6:-}" ] || { mkdir -p "${sr}/sys/module/$6"; echo O > "${sr}/sys/module/$6/taint"; }
+    MK_SYSROOT="${sr}" HOST_TAINT_ALLOW_MODULES="$5"
+    . "${ROOT}/scripts/lib-hardware.sh"
+    assess_host_taint | awk '{print $1}'
+); }
+eq "taint: bit 12 without allowlist is violation"          "$(htaint a 4096 Y O '')" violation
+eq "taint: bit 12 with allowlist but sig_enforce=N fails" "$(htaint b 4096 N O 'nvidia')" violation
+eq "taint: bit 12 signed + allowlisted is exception"      "$(htaint c 4096 Y O 'nvidia')" exception
+eq "taint: bit 12 + unlisted OOT module is violation"     "$(htaint d 4096 Y O 'nvidia' evilmod)" violation
+eq "taint: bit 12 + unsigned (OE) is violation"           "$(htaint e 12288 Y OE 'nvidia')" violation
+eq "taint: proprietary (P) is violation"                  "$(htaint f 4097 Y PO 'nvidia')" violation
+eq "taint: bit 18 + allowlisted signed bit 12 ok"         "$(htaint g 266240 Y O 'nvidia')" exception
+( MK_SYSROOT="${W}/taint-c" MK_CONF=/dev/null HOST_TAINT_ALLOW_MODULES="nvidia" bash "${ROOT}/detection/monitor-module-loading.sh" >/dev/null 2>&1 ) && ok "monitor-module-loading accepts signed allowlisted OOT module" || bad "monitor-module-loading allowlist" ""
+( MK_SYSROOT="${W}/taint-d" MK_CONF=/dev/null HOST_TAINT_ALLOW_MODULES="nvidia" bash "${ROOT}/detection/monitor-module-loading.sh" >/dev/null 2>&1 ) && bad "monitor-module-loading unlisted OOT" "" || ok "monitor-module-loading rejects unlisted OOT module"
 hmode() { ( unset CHILD_ROOT_MODE CHILD_DISK CHILD_ROOT_DEVICE CHILD_ROOT_UUID CHILD_ROOT_PARTUUID; eval "$1"; mk_config_defaults; echo "${CHILD_ROOT_MODE}" ); }
 eq "no disk recorded: in memory"            "$(hmode :)" ram
 eq "'disk' without a disk: in memory"       "$(hmode CHILD_ROOT_MODE=disk)" ram

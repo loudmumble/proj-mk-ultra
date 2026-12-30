@@ -39,8 +39,18 @@ mkdir -p "${STATE_DIR}"
 INTERVAL="${WATCH_INTERVAL:-5}"
 [[ "${INTERVAL}" =~ ^[1-9][0-9]*$ ]] || INTERVAL=5      # a bad value must not turn this into a busy loop
 BOOT_CHECK_EVERY=60     # seconds between boot-chain hashes (cheap but not free)
+VSOCK_CHECK_EVERY=30    # seconds between host vsock listener checks while a child runs
+CHILD_AUDIT_EVERY=60    # seconds between child sandbox audit polls while the agent runs
+AUDIT_GRACE="${CHILD_AUDIT_WAIT:-120}"
+[[ "${AUDIT_GRACE}" =~ ^[0-9]+$ ]] || AUDIT_GRACE=120
 last_boot_check=0
 last_boot_state=ok
+last_vsock_check=0
+last_audit_check=0
+audit_mark=""
+audit_first_seen=0
+audit_seen_pass=0
+audit_misses=0
 
 last_line=""
 log() {  # consecutive identical lines are written once (this loop runs every few seconds)
@@ -114,6 +124,43 @@ while :; do
                 *fail*|*error*|*crash*|*panic*) respond "instance $(basename "${d}") reports '${st%%[[:space:]]*}'" ;;
             esac
         done
+    fi
+
+    # Continuous post-launch check: no host process may start listening on a
+    # vsock port while a child runs.
+    if have_instances && [ $(( now - last_vsock_check )) -ge "${VSOCK_CHECK_EVERY}" ]; then
+        last_vsock_check=${now}
+        if ! mk_vsock_listeners_ok >/dev/null 2>&1; then
+            respond "a program on the host started listening on a vsock port while the child runs"
+        fi
+    fi
+
+    # Continuous child sandbox audit poll: catches a failed periodic audit or
+    # a dead broker even if the child kernel did not stop itself.
+    agent="${INSTANCE_NAME:-agent}"
+    if [ "${CHILD_SANDBOX:-}" = on ] && [ "$(mk_instance_status "${agent}")" = active ]; then
+        cur_mark="$(mk_run_mark "${agent}")"
+        if [ "${cur_mark}" != "${audit_mark}" ]; then
+            audit_mark="${cur_mark}"; audit_first_seen=${now}; audit_seen_pass=0; audit_misses=0; last_audit_check=${now}
+        fi
+        if [ $(( now - last_audit_check )) -ge "${CHILD_AUDIT_EVERY}" ]; then
+            last_audit_check=${now}
+            astat="$(mk_child_status "${agent}" 2>/dev/null || true)"
+            case "${astat}" in
+                PASS*) audit_seen_pass=1; audit_misses=0 ;;
+                FAIL*) respond "child ${agent} sandbox audit failed: $(head -n 1 <<< "${astat}")" ;;
+                OFF*)  respond "child ${agent} reports sandbox off while CHILD_SANDBOX=on" ;;
+                *)
+                    if [ "${audit_seen_pass}" = 1 ] || [ $(( now - audit_first_seen )) -ge "${AUDIT_GRACE}" ]; then
+                        audit_misses=$(( audit_misses + 1 ))
+                        if [ "${audit_misses}" -ge 3 ]; then
+                            respond "child ${agent} stopped answering sandbox audit polls (${audit_misses} consecutive misses)"
+                        fi
+                    fi ;;
+            esac
+        fi
+    else
+        audit_mark=""; audit_first_seen=0; audit_seen_pass=0; audit_misses=0
     fi
     sleep "${INTERVAL}"
 done

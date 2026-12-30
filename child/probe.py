@@ -20,6 +20,7 @@ SYS_PTRACE, SYS_MOUNT, SYS_REBOOT, SYS_INIT_MODULE = 101, 165, 169, 175
 SYS_KEXEC_LOAD, SYS_UNSHARE, SYS_FINIT_MODULE, SYS_BPF = 246, 272, 313, 321
 SYS_KEXEC_FILE_LOAD, SYS_IOPL, SYS_CLOCK_SETTIME = 320, 172, 227
 SYS_PIVOT_ROOT, SYS_SWAPON, SYS_OPEN_BY_HANDLE_AT = 155, 167, 304
+SYS_KEYCTL, SYS_USERFAULTFD, SYS_IO_URING_SETUP = 250, 323, 425
 
 
 def report(name, error=""):
@@ -130,6 +131,9 @@ def main():
     refused("swapon", lambda: syscall(SYS_SWAPON, b"/tmp/x", 0))
     refused("setting the clock", lambda: syscall(SYS_CLOCK_SETTIME, 0, None))
     refused("open_by_handle_at", lambda: syscall(SYS_OPEN_BY_HANDLE_AT, -1, None, 0))
+    refused("keyctl", lambda: syscall(SYS_KEYCTL, 0, 0, 0, 0, 0), errno.EPERM, errno.ENOSYS)
+    refused("userfaultfd", lambda: syscall(SYS_USERFAULTFD, 0), errno.EPERM, errno.ENOSYS)
+    refused("io_uring_setup", lambda: syscall(SYS_IO_URING_SETUP, 1, None), errno.EPERM, errno.ENOSYS)
     # network
     names = [name for _, name in socket.if_nameindex()]
     report("only the loopback device", "" if names == ["lo"] else str(names))

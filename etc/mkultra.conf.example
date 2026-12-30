@@ -81,6 +81,7 @@ CHILD_AGENT_SUDO="false"         # true: no sandbox, and 'agent' may sudo inside
 ALLOW_DEVICES_WITHOUT_IOMMU="false"  # true: hand devices over with no DMA protection (child can reach all host memory)
 CONSOLE_LOG_MAX_MB="64"          # cap on the captured child console log
 MODULE_SIGNING_ENFORCE="false"
+HOST_TAINT_ALLOW_MODULES=""      # space-separated signed out-of-tree host modules allowed under module.sig_enforce=1 (e.g. "nvidia nvidia_modeset nvidia_drm nvidia_uvm")
 CHILD_SANDBOX=""                 # on | off, recorded when the child OS is built: the agent's sandbox in it
 CHILD_AUDIT_WAIT="120"           # seconds a launch waits for the child to prove its sandbox; without proof the child is stopped
 CHILD_SCREEN_WAIT="90"           # seconds the child has to light the screen it was given; otherwise the host takes it back

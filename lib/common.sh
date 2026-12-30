@@ -204,6 +204,7 @@ mk_config_defaults() {
     : "${FETCH_MAX_MB:=1024}"
     : "${BTRFS_SNAPSHOT_ENABLE:=false}"
     : "${BTRFS_SNAPSHOT_KEEP:=5}"
+    : "${HOST_TAINT_ALLOW_MODULES:=}"       # signed out-of-tree host modules allowed under sig_enforce (e.g. "nvidia nvidia_modeset nvidia_drm nvidia_uvm")
 }
 
 # Refuse to source a config another user could have written (it runs as root).
@@ -677,7 +678,7 @@ _mk_child_shadow_field() { # ROOT VALUE USER - set USER's password field
 # -q": with pipefail, grep leaving early kills dmesg and the pipeline then
 # counts as failed although the line was found.)
 mk_dmesg_has() { [ -n "$(dmesg 2>/dev/null | grep -E -m1 -- "$1" || true)" ]; }
-MK_RE_POOL_LEAK='leaking its [0-9]+ byte pool|never parked, keeping its memory'
+MK_RE_POOL_LEAK='leaking its [0-9]+ byte pool|never parked, keeping its memory|keeping its PCI devices, a CPU of it is still on'
 
 # rm -rf for our own state directories only: the path must look like ours
 mk_rm_own_dir() {

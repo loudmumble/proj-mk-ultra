@@ -67,7 +67,7 @@ def main():
         if time.monotonic() > deadline:
             raise SystemExit("sandbox: not closed in time - nothing was started")
         time.sleep(0.02)
-    if os.path.isdir(os.path.dirname(MODEL_SOCKET)):
+    if os.path.exists(MODEL_SOCKET) or os.environ.get("MKULTRA_MODEL_RELAY") == "1":
         forward()
     os.execvp(sys.argv[1], sys.argv[1:])
 

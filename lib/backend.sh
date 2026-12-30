@@ -313,11 +313,36 @@ mk_keyboard_in() { # "pci pci ..."
 # desktop is closed first, and started again when the card is back. What was
 # closed is written down before anything is.
 MK_HANDOVER="${MK_RUN}/handover"
-mk_handover_nodes() { # "pci pci ..." -> the device nodes of their graphics and sound
-    local d f n
+_mk_char_exists() {
+    if [ -n "${MK_SYSROOT:-}" ]; then [ -e "${MK_SYSROOT}$1" ]
+    else [ -c "$1" ]; fi
+}
+mk_handover_nodes() { # "pci pci ..." -> the device nodes of their graphics, compute and sound
+    local d f n v bdf g other sel_bdfs=" "
+    for d in $1; do sel_bdfs+="$(mk_pci_full "${d}" | tr 'A-F' 'a-f') "; done
     for d in $1; do
         find "$(readlink -f "$(_mk_dev "${d}")")" \( -path '*/drm/*' -o -path '*/sound/*' -o -path '*/graphics/*' -o -path '*/video4linux/*' \) -name uevent 2>/dev/null \
             | while read -r f; do n="$(sed -n 's/^DEVNAME=//p' "${f}")"; [ -z "${n}" ] || echo "/dev/${n#/dev/}"; done
+        if mk_is_gpu "${d}"; then
+            v="$(cat "$(_mk_dev "${d}")/vendor" 2>/dev/null)"
+            if [ "${v}" = 0x1002 ] && _mk_char_exists /dev/kfd; then
+                other=""
+                for g in "${MK_SYSROOT:-}"/sys/bus/pci/devices/*; do
+                    [ -d "${g}" ] || continue
+                    [ "$(cat "${g}/vendor" 2>/dev/null)" = 0x1002 ] || continue
+                    mk_is_gpu "$(basename "${g}")" || continue
+                    case "${sel_bdfs}" in *" $(basename "${g}" | tr 'A-F' 'a-f') "*) ;; *) other=1; break ;; esac
+                done
+                [ -n "${other}" ] || echo /dev/kfd
+            fi
+            if [ "${v}" = 0x10de ]; then
+                bdf="$(mk_pci_full "${d}" | tr 'A-F' 'a-f')"
+                n="$(awk -F: '/^Device Minor:/{gsub(/[[:space:]]/, "", $2); print $2}' "${MK_SYSROOT:-}/proc/driver/nvidia/gpus/${bdf}/information" 2>/dev/null)"
+                if [[ "${n}" =~ ^[0-9]+$ ]] && _mk_char_exists "/dev/nvidia${n}"; then
+                    echo "/dev/nvidia${n}"
+                fi
+            fi
+        fi
     done | sort -u
 }
 mk_handover_users() { # NODES -> PIDs that hold one open, without this program and its parents
@@ -329,14 +354,66 @@ mk_handover_users() { # NODES -> PIDs that hold one open, without this program a
     find /proc/[0-9]*/fd -maxdepth 1 -type l \( "${args[@]:1}" \) 2>/dev/null | cut -d/ -f3 | sort -un \
         | while read -r p; do case "${own}" in *" ${p} "*) ;; *) echo "${p}" ;; esac; done
 }
+_mk_fb_pci() { # platform-fb-dir -> owning PCI BDF if sysfs exposes one
+    local dir="$1" real l base
+    real="$(readlink -f "${dir}" 2>/dev/null || true)"
+    if [[ "${real}" =~ /([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])/ ]]; then
+        echo "${BASH_REMATCH[1],,}"; return 0
+    fi
+    for l in "${dir}"/supplier:pci:*; do
+        [ -e "${l}" ] || continue
+        base="$(basename "${l}")"
+        base="${base#supplier:pci:}"
+        if [[ "${base}" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]$ ]]; then
+            echo "${base,,}"; return 0
+        fi
+    done
+    if [ -e "${dir}/device" ]; then
+        real="$(readlink -f "${dir}/device" 2>/dev/null || true)"
+        if [[ "${real}" =~ /([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])(/|$) ]]; then
+            echo "${BASH_REMATCH[1],,}"; return 0
+        fi
+    fi
+    return 1
+}
 # A card without a driver of its own shows the firmware's picture, which the
-# host would go on writing to: DRIVER/DEVICE of what draws it
+# host would go on writing to: DRIVER/DEVICE of what draws it. On modern
+# kernels simple-framebuffer / efi-framebuffer live under /sys/bus/platform.
 mk_firmware_screens() { # "pci pci ..."
-    local d s
-    for d in $1; do
-        for s in "$(_mk_dev "${d}")"/{simple-framebuffer,efi-framebuffer,vesa-framebuffer}.*/driver; do
-            [ -e "${s}" ] && echo "$(basename "$(readlink -f "${s}")")/$(basename "$(dirname "${s}")")"
+    local d s fbdir owner sel_gpus=" " has_boot_gpu=""
+    {
+        for d in $1; do
+            if mk_is_gpu "${d}"; then
+                sel_gpus+="$(mk_pci_full "${d}" | tr 'A-F' 'a-f') "
+                [ "$(cat "$(_mk_dev "${d}")/boot_vga" 2>/dev/null)" = 1 ] && has_boot_gpu=1
+            fi
+            for s in "$(_mk_dev "${d}")"/{simple-framebuffer,efi-framebuffer,vesa-framebuffer}.*/driver; do
+                [ -e "${s}" ] && echo "$(basename "$(readlink -f "${s}")")/$(basename "$(dirname "${s}")")"
+            done
         done
+        if [ "${sel_gpus}" != " " ]; then
+            for s in "${MK_SYSROOT:-}"/sys/bus/platform/devices/{simple-framebuffer,efi-framebuffer,vesa-framebuffer}.*/driver; do
+                [ -e "${s}" ] || continue
+                fbdir="$(dirname "${s}")"
+                if owner="$(_mk_fb_pci "${fbdir}")"; then
+                    [[ "${sel_gpus}" == *" ${owner} "* ]] || continue
+                else
+                    [ -n "${has_boot_gpu}" ] || continue
+                fi
+                echo "$(basename "$(readlink -f "${s}")")/$(basename "${fbdir}")"
+            done
+        fi
+    } | sort -u
+    return 0
+}
+# Bound framebuffer virtual consoles: fbcon holds a kernel DRM reference
+# until unbound, which can stall GPU unbind on handover.
+mk_vtcon_fb_bound() {
+    local v
+    for v in "${MK_SYSROOT:-}"/sys/class/vtconsole/vtcon*; do
+        [ -d "${v}" ] || continue
+        grep -qi 'frame buffer' "${v}/name" 2>/dev/null || continue
+        [ "$(cat "${v}/bind" 2>/dev/null)" = 1 ] && basename "${v}"
     done
     return 0
 }
@@ -356,8 +433,9 @@ mk_handover_key() { # on|off
     systemctl daemon-reload 2>/dev/null || true
 }
 mk_handover_begin() { # "pci pci ..."
-    local nodes pids p i units="" sig=TERM u
+    local nodes pids p i units="" sig=TERM u vtcons=""
     nodes="$(mk_handover_nodes "$1" | tr '\n' ' ')"
+    vtcons="$(mk_vtcon_fb_bound | tr '\n' ' ' | sed 's/ $//')"
     if mk_have systemctl; then
         u="$(systemctl show -p Id --value display-manager.service 2>/dev/null)"
         # active, or this boot is about to start it (and it will find no screen)
@@ -368,7 +446,7 @@ mk_handover_begin() { # "pci pci ..."
         fi
     fi
     mkdir -p "${MK_RUN}"
-    { echo "devices=$1"; echo "units=${units% }"; echo "firmware=$(mk_firmware_screens "$1" | tr '\n' ' ' | sed 's/ $//')"; } > "${MK_HANDOVER}" || return 1
+    { echo "devices=$1"; echo "units=${units% }"; echo "firmware=$(mk_firmware_screens "$1" | tr '\n' ' ' | sed 's/ $//')"; echo "vtcons=${vtcons}"; } > "${MK_HANDOVER}" || return 1
     mk_handover_key on
     if [ -n "${units}" ]; then
         mk_info "closing the desktop (${units% })"
@@ -378,7 +456,8 @@ mk_handover_begin() { # "pci pci ..."
     for (( i=0; i<30; i++ )); do
         pids="$(mk_handover_users "${nodes}" | tr '\n' ' ')"
         if [ -z "${pids// /}" ]; then
-            for p in $(mk_firmware_screens "$1"); do echo "${p#*/}" > "/sys/bus/platform/drivers/${p%/*}/unbind" 2>/dev/null; done
+            for p in ${vtcons}; do echo 0 > "${MK_SYSROOT:-}/sys/class/vtconsole/${p}/bind" 2>/dev/null || true; done
+            for p in $(mk_firmware_screens "$1"); do echo "${p#*/}" > "${MK_SYSROOT:-}/sys/bus/platform/drivers/${p%/*}/unbind" 2>/dev/null || true; done
             return 0
         fi
         [ "${i}" -lt 16 ] || sig=KILL
@@ -392,10 +471,12 @@ mk_handover_begin() { # "pci pci ..."
     for p in $(mk_handover_users "$(tr ' ' '\n' <<< "${nodes}" | grep -v '^/dev/snd/' | tr '\n' ' ')"); do
         [ "$(cat "/proc/${p}/comm" 2>/dev/null)" = systemd-logind ] || { mk_err "process ${p} ($(cat "/proc/${p}/comm" 2>/dev/null)) does not let go of the graphics card - it stays with the host"; return 1; }
     done
+    for p in ${vtcons}; do echo 0 > "${MK_SYSROOT:-}/sys/class/vtconsole/${p}/bind" 2>/dev/null || true; done
+    for p in $(mk_firmware_screens "$1"); do echo "${p#*/}" > "${MK_SYSROOT:-}/sys/bus/platform/drivers/${p%/*}/unbind" 2>/dev/null || true; done
 }
 # The devices are back with the host (or never left): its desktop too.
 mk_handover_end() {
-    local units p d m firmware=""
+    local units p d m firmware="" vtcons=""
     [ -f "${MK_HANDOVER}" ] || return 0
     # The firmware's picture does not survive another kernel using the card. A
     # host that ran on it (Arch's nvidia-utils keeps nouveau from loading by
@@ -408,7 +489,9 @@ mk_handover_end() {
         done
         [ -n "$(_mk_dev_driver "${d}")" ] || firmware="$(sed -n 's/^firmware=//p' "${MK_HANDOVER}")"
     done
-    for p in ${firmware}; do echo "${p#*/}" > "/sys/bus/platform/drivers/${p%/*}/bind" 2>/dev/null; done
+    for p in ${firmware}; do echo "${p#*/}" > "${MK_SYSROOT:-}/sys/bus/platform/drivers/${p%/*}/bind" 2>/dev/null || true; done
+    vtcons="$(sed -n 's/^vtcons=//p' "${MK_HANDOVER}")"
+    for p in ${vtcons}; do echo 1 > "${MK_SYSROOT:-}/sys/class/vtconsole/${p}/bind" 2>/dev/null || true; done
     units="$(sed -n 's/^units=//p' "${MK_HANDOVER}")"
     rm -f "${MK_HANDOVER}"
     mk_handover_key off
@@ -456,7 +539,8 @@ mk_child_wait_screen() { # NAME MARK
 # 4: waits at its end until the host has stored the results, and pauses the
 #    agent for the last copy before a stop
 # 5: NVIDIA's driver starts without an interrupt line
-MK_CHILD_BUILD_VERSION=5
+# 6: inside.py frees port 11434 for in-child models, GPU node perms, SUSPICIOUS seccomp allowlist and git/npm guardrails
+MK_CHILD_BUILD_VERSION=6
 mk_child_image_misfit() { # "pci pci ..." -> the reason, and 0, when the child has to be built again for them
     local d miss=""
     case "${CHILD_ROOT_MODE:-ram}" in initramfs) return 1 ;; esac
@@ -473,11 +557,6 @@ mk_child_image_misfit() { # "pci pci ..." -> the reason, and 0, when the child h
     if [ "${CHILD_BUILD_VERSION:-0}" -lt "${MK_CHILD_BUILD_VERSION}" ] 2>/dev/null; then
         # a child on a disk has all drivers; only the screen needs the new parts
         [ "${CHILD_ROOT_MODE:-ram}" = ram ] || { [ "${CHILD_BUILD_VERSION:-0}" -lt 2 ] && [ -n "$(mk_screens_in "$1")" ]; } || return 1
-        # 5 is about graphics cards only: without one, version 4 is as good
-        if [ "${CHILD_BUILD_VERSION:-0}" = 4 ] && [ -z "${miss}" ]; then
-            for d in $1; do ! mk_is_gpu "${d}" || miss=gpu; done
-            [ -n "${miss}" ] || return 1
-        fi
         echo "it was built by an older version, which lacks parts that this one needs"; return 0
     fi
     [ -n "${miss}" ] || return 1
@@ -865,20 +944,23 @@ mk_console_attach() { # NAME - exit status of the console
 mk_instance_start() { # NAME [console]
     local name="$1" console="${2:-}" st i
     if [ "${console}" = console ] && mk_is_tty; then
-        local k rc; k=$(mk_kerf_bin) || return 1
-        if "${k}" start --help 2>&1 | grep -qw -- '--console'; then
+        local k rc help flag=""; k=$(mk_kerf_bin) || return 1
+        help="$("${k}" start --help 2>&1 || true)"
+        if grep -qw -- '--attach' <<< "${help}"; then flag="--attach"
+        elif grep -qw -- '--console' <<< "${help}"; then flag="--console"; fi
+        if [ -n "${flag}" ]; then
             mk_info "starting ${name} with console attached (detach: Ctrl+] then .)"
             mkdir -p "${MK_LOG_DIR}"
-            echo "[$(date '+%F %T')] kerf start --console ${name}" >> "${MK_KERF_LOG}"
-            mk_console_filtered "${k}" start --console "${name}"; rc=$?
+            echo "[$(date '+%F %T')] kerf start ${flag} ${name}" >> "${MK_KERF_LOG}"
+            mk_console_filtered "${k}" start "${flag}" "${name}"; rc=$?
             # back from the console (detached, or the start failed)
             st=$(mk_instance_status "${name}")
             if [ "${st}" = active ]; then mk_console_capture "${name}"; mk_ok "instance ${name} is running (status: active)"; return 0; fi
             if [ "${rc}" != 2 ] || [ "${st}" != loaded ]; then
-                mk_err "instance ${name} is not running after 'kerf start --console' (status: ${st}, kerf exit ${rc})"
+                mk_err "instance ${name} is not running after 'kerf start ${flag}' (status: ${st}, kerf exit ${rc})"
                 return 1
             fi
-            mk_warn "'kerf start --console' was rejected (exit 2) - starting normally and attaching 'kerf console'"
+            mk_warn "'kerf start ${flag}' was rejected (exit 2) - starting normally and attaching 'kerf console'"
         fi
     fi
     mk_console_capture "${name}"
@@ -976,10 +1058,10 @@ _mk_instance_stop() {
     mk_kerf delete "${name}" || true
     if mk_instance_exists "${name}"; then mk_kerf_explain "instance ${name} still present after delete"; return 1; fi
     mk_ok "${name} stopped and deleted"
-    # The kernel only hands an instance's memory back once it has seen every
-    # one of its CPUs stop. If a CPU never reported back (a child that hung
-    # or never came up), it keeps that memory out of the pool for good.
-    local leak; leak="$(dmesg 2>/dev/null | tail -n 60 | grep -F "(${name}): leaking its" | tail -1 || true)"
+    # The kernel only hands an instance's memory and PCI devices back once it
+    # has seen every one of its CPUs stop. If a CPU never reported back (a
+    # child that hung or never came up), it keeps them out of the pool.
+    local leak; leak="$(dmesg 2>/dev/null | tail -n 60 | grep -E "\(${name}\): (leaking its|keeping its PCI devices)" | tail -1 || true)"
     if [ -n "${leak}" ]; then
         mkdir -p "${MK_RUN}"; echo "${leak}" > "${MK_RUN}/pool-degraded"
         mk_warn "the kernel could not confirm that ${name}'s CPUs stopped, so it kept that instance's memory out of the pool:"
@@ -1292,6 +1374,9 @@ mk_child_install_sandbox() { # ROOT ram|disk
     printf 'hosts: files\n' > "${a}/etc/nsswitch.conf"
     printf '# no network\n' > "${a}/etc/resolv.conf"
     printf '%032d\n' 1 > "${a}/etc/machine-id"
+    # SUSPICIOUS workspace guardrails: block repo-supplied git hooks and npm lifecycle scripts
+    printf '[core]\n\thooksPath = /dev/null\n[protocol "ext"]\n\tallow = never\n' > "${a}/etc/gitconfig"
+    printf 'ignore-scripts=true\n' > "${a}/etc/npmrc"
     cp -L "${r}/usr/lib/os-release" "${a}/etc/os-release" 2>/dev/null || echo 'ID=agent' > "${a}/etc/os-release"
     # places for the parts of the child's own /etc that programs need (ETC in
     # sandbox.py): they are mounted at start, so package updates show up
@@ -2004,7 +2089,7 @@ mk_results_save() { # NAME MARK [last]
 # for this to save the agent's results.
 mk_guard_start() { # NAME MARK
     mk_have systemd-run || return 0
-    [ -f "${MK_HANDOVER}" ] || { [ "${RESULTS_SAVE}" = true ] && mk_results_in_memory "$1"; } || return 0
+    [ -f "${MK_HANDOVER}" ] || { [ "${RESULTS_SAVE:-true}" = true ] && mk_results_in_memory "$1"; } || return 0
     systemctl stop mkultra-guard.service 2>/dev/null
     systemctl reset-failed mkultra-guard.service 2>/dev/null
     systemd-run --quiet --collect --unit=mkultra-guard --setenv=SUDO_USER="${SUDO_USER:-}" "${MK_ROOT}/bin/mkultra" --conf "$(readlink -f "${MK_CONF}")" _guard "$1" "$2" 2>/dev/null && return 0
@@ -2012,7 +2097,7 @@ mk_guard_start() { # NAME MARK
 }
 mk_guard_run() { # NAME MARK
     local i id rc save="" watch="" since=0 failed=0
-    [ "${RESULTS_SAVE}" = true ] && mk_results_in_memory "$1" && save=1
+    [ "${RESULTS_SAVE:-true}" = true ] && mk_results_in_memory "$1" && save=1
     id="$(mk_instance_id "$1")"
     while [ "$(mk_run_mark "$1")" = "$2" ] && [ "$(mk_instance_status "$1")" = active ]; do
         if [ -n "${watch}" ] && ! kill -0 "${watch}" 2>/dev/null; then
@@ -2049,6 +2134,10 @@ mk_guard_run() { # NAME MARK
     # nobody can type on this host until that has worked: do not give up at once
     for (( i=1; i<=${MK_GUARD_TRIES:-20}; i++ )); do
         MK_CHILDREN_LOCK_WAIT=60 mk_children_locked _mk_guard_home "$1" "$2" && return 0
+        if grep -q 'keeping its PCI devices' "${MK_RUN}/pool-degraded" 2>/dev/null; then
+            mk_err "the kernel withheld $1's PCI devices because a CPU did not park - a reboot is required to recover the screen"
+            return 1
+        fi
         sleep "${MK_GUARD_PAUSE:-5}"
     done
     mk_err "the screen could not be taken back - over SSH: sudo mkultra stop --all --release, or restart this machine"
