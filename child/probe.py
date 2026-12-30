@@ -131,9 +131,9 @@ def main():
     refused("swapon", lambda: syscall(SYS_SWAPON, b"/tmp/x", 0))
     refused("setting the clock", lambda: syscall(SYS_CLOCK_SETTIME, 0, None))
     refused("open_by_handle_at", lambda: syscall(SYS_OPEN_BY_HANDLE_AT, -1, None, 0))
-    refused("keyctl", lambda: syscall(SYS_KEYCTL, 0, 0, 0, 0, 0))
-    refused("userfaultfd", lambda: syscall(SYS_USERFAULTFD, 0))
-    refused("io_uring_setup", lambda: syscall(SYS_IO_URING_SETUP, 1, None))
+    refused("keyctl", lambda: syscall(SYS_KEYCTL, 0, 0, 0, 0, 0), errno.EPERM, errno.ENOSYS)
+    refused("userfaultfd", lambda: syscall(SYS_USERFAULTFD, 0), errno.EPERM, errno.ENOSYS)
+    refused("io_uring_setup", lambda: syscall(SYS_IO_URING_SETUP, 1, None), errno.EPERM, errno.ENOSYS)
     # network
     names = [name for _, name in socket.if_nameindex()]
     report("only the loopback device", "" if names == ["lo"] else str(names))

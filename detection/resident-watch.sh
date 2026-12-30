@@ -41,11 +41,14 @@ INTERVAL="${WATCH_INTERVAL:-5}"
 BOOT_CHECK_EVERY=60     # seconds between boot-chain hashes (cheap but not free)
 VSOCK_CHECK_EVERY=30    # seconds between host vsock listener checks while a child runs
 CHILD_AUDIT_EVERY=60    # seconds between child sandbox audit polls while the agent runs
+AUDIT_GRACE="${CHILD_AUDIT_WAIT:-120}"
+[[ "${AUDIT_GRACE}" =~ ^[0-9]+$ ]] || AUDIT_GRACE=120
 last_boot_check=0
 last_boot_state=ok
 last_vsock_check=0
 last_audit_check=0
 audit_mark=""
+audit_first_seen=0
 audit_seen_pass=0
 audit_misses=0
 
@@ -138,7 +141,7 @@ while :; do
     if [ "${CHILD_SANDBOX:-}" = on ] && [ "$(mk_instance_status "${agent}")" = active ]; then
         cur_mark="$(mk_run_mark "${agent}")"
         if [ "${cur_mark}" != "${audit_mark}" ]; then
-            audit_mark="${cur_mark}"; audit_seen_pass=0; audit_misses=0; last_audit_check=${now}
+            audit_mark="${cur_mark}"; audit_first_seen=${now}; audit_seen_pass=0; audit_misses=0; last_audit_check=${now}
         fi
         if [ $(( now - last_audit_check )) -ge "${CHILD_AUDIT_EVERY}" ]; then
             last_audit_check=${now}
@@ -148,7 +151,7 @@ while :; do
                 FAIL*) respond "child ${agent} sandbox audit failed: $(head -n 1 <<< "${astat}")" ;;
                 OFF*)  respond "child ${agent} reports sandbox off while CHILD_SANDBOX=on" ;;
                 *)
-                    if [ "${audit_seen_pass}" = 1 ]; then
+                    if [ "${audit_seen_pass}" = 1 ] || [ $(( now - audit_first_seen )) -ge "${AUDIT_GRACE}" ]; then
                         audit_misses=$(( audit_misses + 1 ))
                         if [ "${audit_misses}" -ge 3 ]; then
                             respond "child ${agent} stopped answering sandbox audit polls (${audit_misses} consecutive misses)"
@@ -157,7 +160,7 @@ while :; do
             esac
         fi
     else
-        audit_mark=""; audit_seen_pass=0; audit_misses=0
+        audit_mark=""; audit_first_seen=0; audit_seen_pass=0; audit_misses=0
     fi
     sleep "${INTERVAL}"
 done

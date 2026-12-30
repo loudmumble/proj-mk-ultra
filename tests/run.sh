@@ -1341,6 +1341,32 @@ echo "(S) dummy device" > "${H}/sys/class/vtconsole/vtcon0/name"; echo 1 > "${H}
 echo "(M) frame buffer device" > "${H}/sys/class/vtconsole/vtcon1/name"; echo 1 > "${H}/sys/class/vtconsole/vtcon1/bind"
 eq "handover: finds platform simple-framebuffer" "$(MK_SYSROOT="${H}"; mk_firmware_screens 0000:01:00.0)" "simple-framebuffer/simple-framebuffer.0"
 eq "handover: finds bound framebuffer vtcon only" "$(MK_SYSROOT="${H}"; mk_vtcon_fb_bound)" "vtcon1"
+# multi-GPU handover scoping: NVIDIA minor mapping, AMD shared /dev/kfd, and platform framebuffer ownership
+(
+    mg="${W}/mgpu"
+    mkdir -p "${mg}/sys/bus/pci/devices/0000:01:00.0" "${mg}/sys/bus/pci/devices/0000:07:00.0" \
+        "${mg}/proc/driver/nvidia/gpus/0000:01:00.0" "${mg}/proc/driver/nvidia/gpus/0000:07:00.0" \
+        "${mg}/dev" \
+        "${mg}/sys/bus/platform/devices/simple-framebuffer.0" "${mg}/sys/bus/platform/devices/efi-framebuffer.1" \
+        "${mg}/sys/bus/platform/drivers/simple-framebuffer" "${mg}/sys/bus/platform/drivers/efi-framebuffer"
+    echo 0x030000 > "${mg}/sys/bus/pci/devices/0000:01:00.0/class"; echo 0x10de > "${mg}/sys/bus/pci/devices/0000:01:00.0/vendor"; echo 1 > "${mg}/sys/bus/pci/devices/0000:01:00.0/boot_vga"
+    echo 0x030000 > "${mg}/sys/bus/pci/devices/0000:07:00.0/class"; echo 0x10de > "${mg}/sys/bus/pci/devices/0000:07:00.0/vendor"; echo 0 > "${mg}/sys/bus/pci/devices/0000:07:00.0/boot_vga"
+    printf 'Device Minor: \t 0\n' > "${mg}/proc/driver/nvidia/gpus/0000:01:00.0/information"
+    printf 'Device Minor: \t 1\n' > "${mg}/proc/driver/nvidia/gpus/0000:07:00.0/information"
+    : > "${mg}/dev/nvidia0"; : > "${mg}/dev/nvidia1"; : > "${mg}/dev/nvidiactl"; : > "${mg}/dev/nvidia-uvm"; : > "${mg}/dev/kfd"
+    ln -sfn "${mg}/sys/bus/platform/drivers/simple-framebuffer" "${mg}/sys/bus/platform/devices/simple-framebuffer.0/driver"
+    ln -sfn "${mg}/sys/bus/platform/drivers/efi-framebuffer" "${mg}/sys/bus/platform/devices/efi-framebuffer.1/driver"
+    ln -sfn "${mg}/sys/bus/pci/devices/0000:07:00.0" "${mg}/sys/bus/platform/devices/efi-framebuffer.1/supplier:pci:0000:07:00.0"
+    MK_SYSROOT="${mg}"
+    [ "$(mk_handover_nodes 0000:01:00.0)" = "/dev/nvidia0" ] || exit 1
+    [ "$(mk_handover_nodes 0000:07:00.0)" = "/dev/nvidia1" ] || exit 2
+    [ "$(mk_firmware_screens 0000:01:00.0)" = "simple-framebuffer/simple-framebuffer.0" ] || exit 3
+    [ "$(mk_firmware_screens 0000:07:00.0)" = "efi-framebuffer/efi-framebuffer.1" ] || exit 4
+    echo 0x1002 > "${mg}/sys/bus/pci/devices/0000:01:00.0/vendor"
+    echo 0x1002 > "${mg}/sys/bus/pci/devices/0000:07:00.0/vendor"
+    [ -z "$(mk_handover_nodes 0000:01:00.0)" ] || exit 5
+    [ "$(mk_handover_nodes '0000:01:00.0 0000:07:00.0')" = "/dev/kfd" ] || exit 6
+) && ok "handover: scopes NVIDIA/AMD nodes and platform framebuffers to selected GPUs" || bad "handover multi-GPU scoping" "$?"
 grep -qE "${MK_RE_POOL_LEAK}" <<< "Instance 1 (agent): keeping its PCI devices, a CPU of it is still on" && ok "pool leak regex detects v7.0-mk6 withheld PCI devices" || bad "pool leak PCI regex" ""
 grep -q 'CONFIG_MODULE_SIG_HASH' "${ROOT}/pre-install/install-child-kernel.sh" && ! grep -q 'sign-file" sha512' "${ROOT}/pre-install/install-child-kernel.sh" && ok "NVIDIA child modules signed with kernel's CONFIG_MODULE_SIG_HASH" || bad "NVIDIA sign-file hash" ""
 # inside.py does not hijack port 11434 when model relay is off; sandbox.py enforces SUSPICIOUS seccomp allowlist + denylist
@@ -1368,19 +1394,51 @@ finally:
     sb.cmdline = orig_cmd
 ins = load("inside", "child/inside.py")
 with tempfile.TemporaryDirectory() as td:
+    limit = os.path.join(td, "max_user_namespaces")
+    with open(limit, "w", encoding="ascii") as out:
+        out.write("0\n")
     os.mkdir(os.path.join(td, "model"))
+    ins.LIMIT = limit
     ins.MODEL_SOCKET = os.path.join(td, "model", "model.sock")
-    called = []
+    called, execed = [], []
     ins.forward = lambda: called.append(1)
-    os.environ.pop("MKULTRA_MODEL_RELAY", None)
-    assert not (os.path.exists(ins.MODEL_SOCKET) or os.environ.get("MKULTRA_MODEL_RELAY") == "1")
-    os.environ["MKULTRA_MODEL_RELAY"] = "1"
-    assert os.path.exists(ins.MODEL_SOCKET) or os.environ.get("MKULTRA_MODEL_RELAY") == "1"
-    os.environ.pop("MKULTRA_MODEL_RELAY", None)
+    orig_execvp, orig_argv = ins.os.execvp, ins.sys.argv
+    try:
+        ins.os.execvp = lambda cmd, argv: execed.append((cmd, list(argv)))
+        ins.sys.argv = ["inside.py", "/bin/true", "--ok"]
+        os.environ.pop("MKULTRA_MODEL_RELAY", None)
+        ins.main()
+        assert called == [], called
+        assert execed == [("/bin/true", ["/bin/true", "--ok"])], execed
+        os.environ["MKULTRA_MODEL_RELAY"] = "1"
+        ins.main()
+        assert called == [1], called
+        assert len(execed) == 2
+    finally:
+        os.environ.pop("MKULTRA_MODEL_RELAY", None)
+        ins.os.execvp, ins.sys.argv = orig_execvp, orig_argv
 PY
-grep -q 'SYS_IO_URING_SETUP' "${ROOT}/child/probe.py" && grep -q 'SYS_USERFAULTFD' "${ROOT}/child/probe.py" && grep -q 'SYS_KEYCTL' "${ROOT}/child/probe.py" && ok "child: probe.py verifies io_uring_setup, userfaultfd, and keyctl are denied" || bad "probe.py seccomp checks" ""
+python3 - "${ROOT}" <<'PY' && ok "child: probe.py verifies io_uring_setup, userfaultfd, and keyctl reject EINVAL/EFAULT" || bad "probe.py seccomp checks"
+import contextlib, errno, importlib.util, io, os, sys
+spec = importlib.util.spec_from_file_location("probe", os.path.join(sys.argv[1], "child/probe.py"))
+pr = importlib.util.module_from_spec(spec); spec.loader.exec_module(pr)
+src = open(os.path.join(sys.argv[1], "child/probe.py"), encoding="ascii").read()
+for name in ("keyctl", "userfaultfd", "io_uring_setup"):
+    assert f'refused("{name}"' in src and "errno.EPERM, errno.ENOSYS)" in src.split(f'refused("{name}"', 1)[1].splitlines()[0], name
+def capture(name, code):
+    buf = io.StringIO()
+    def boom(): raise OSError(code, os.strerror(code))
+    with contextlib.redirect_stdout(buf):
+        pr.refused(name, boom, errno.EPERM, errno.ENOSYS)
+    return buf.getvalue().strip()
+assert capture("keyctl", errno.EINVAL).startswith("FAIL keyctl is denied:")
+assert capture("io_uring_setup", errno.EFAULT).startswith("FAIL io_uring_setup is denied:")
+assert capture("keyctl", errno.EPERM) == "PASS keyctl is denied"
+assert capture("io_uring_setup", errno.ENOSYS) == "PASS io_uring_setup is denied"
+PY
 grep -q 'hooksPath = /dev/null' "${ROOT}/lib/backend.sh" && grep -q 'ignore-scripts=true' "${ROOT}/lib/backend.sh" && ok "sandbox root installs SUSPICIOUS git/npm guardrails" || bad "sandbox git/npm guardrails" ""
-grep -q 'mk_vsock_listeners_ok' "${ROOT}/detection/resident-watch.sh" && grep -q 'mk_child_status' "${ROOT}/detection/resident-watch.sh" && ok "watcher continuously checks host vsock listeners and child sandbox audit" || bad "watcher continuous checks" ""
+grep -q 'mk_vsock_listeners_ok' "${ROOT}/detection/resident-watch.sh" && grep -q 'mk_child_status' "${ROOT}/detection/resident-watch.sh" && grep -q 'AUDIT_GRACE="${CHILD_AUDIT_WAIT:-120}"' "${ROOT}/detection/resident-watch.sh" && grep -q 'now - audit_first_seen' "${ROOT}/detection/resident-watch.sh" && ok "watcher continuously checks host vsock listeners and child sandbox audit with startup grace" || bad "watcher continuous checks" ""
+grep -q 'bits \${b}' "${ROOT}/scripts/first-spawn-validate.sh" && grep -q 'allowlisted' "${ROOT}/scripts/first-spawn-validate.sh" && ok "first-spawn-validate reports allowlisted modules and taint bits on exception" || bad "first-spawn-validate exception output" ""
 # signed allowlisted out-of-tree host modules (HOST_TAINT_ALLOW_MODULES)
 htaint() { (
     local sr="${W}/taint-$1"; mkdir -p "${sr}/proc/sys/kernel" "${sr}/sys/module/module/parameters" "${sr}/sys/module/nvidia"

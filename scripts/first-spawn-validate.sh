@@ -84,7 +84,7 @@ case "${1:-}" in
         read -r t b <<< "$(assess_host_taint)"
         case "${t}" in
             clean) pass "host kernel taint: 0" ;;
-            exception) pass "host kernel taint: only the multikernel test marker (bit 18)" ;;
+            exception) pass "host kernel taint: allowed exception (multikernel test marker / allowlisted signed out-of-tree modules; bits ${b})" ;;
             violation) fail "host kernel is tainted by a foreign module (bits ${b}) - see: sudo mkultra audit" ;;
             *) revw "host kernel taint bits ${b} - not a module violation, but unexplained" ;;
         esac

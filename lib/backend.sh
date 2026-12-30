@@ -313,18 +313,34 @@ mk_keyboard_in() { # "pci pci ..."
 # desktop is closed first, and started again when the card is back. What was
 # closed is written down before anything is.
 MK_HANDOVER="${MK_RUN}/handover"
+_mk_char_exists() {
+    if [ -n "${MK_SYSROOT:-}" ]; then [ -e "${MK_SYSROOT}$1" ]
+    else [ -c "$1" ]; fi
+}
 mk_handover_nodes() { # "pci pci ..." -> the device nodes of their graphics, compute and sound
-    local d f n v
+    local d f n v bdf g other sel_bdfs=" "
+    for d in $1; do sel_bdfs+="$(mk_pci_full "${d}" | tr 'A-F' 'a-f') "; done
     for d in $1; do
         find "$(readlink -f "$(_mk_dev "${d}")")" \( -path '*/drm/*' -o -path '*/sound/*' -o -path '*/graphics/*' -o -path '*/video4linux/*' \) -name uevent 2>/dev/null \
             | while read -r f; do n="$(sed -n 's/^DEVNAME=//p' "${f}")"; [ -z "${n}" ] || echo "/dev/${n#/dev/}"; done
         if mk_is_gpu "${d}"; then
             v="$(cat "$(_mk_dev "${d}")/vendor" 2>/dev/null)"
-            if [ "${v}" = 0x1002 ] && [ -c /dev/kfd ]; then echo /dev/kfd; fi
-            if [ "${v}" = 0x10de ]; then
-                for n in /dev/nvidia /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset; do
-                    [ -c "${n}" ] && echo "${n}"
+            if [ "${v}" = 0x1002 ] && _mk_char_exists /dev/kfd; then
+                other=""
+                for g in "${MK_SYSROOT:-}"/sys/bus/pci/devices/*; do
+                    [ -d "${g}" ] || continue
+                    [ "$(cat "${g}/vendor" 2>/dev/null)" = 0x1002 ] || continue
+                    mk_is_gpu "$(basename "${g}")" || continue
+                    case "${sel_bdfs}" in *" $(basename "${g}" | tr 'A-F' 'a-f') "*) ;; *) other=1; break ;; esac
                 done
+                [ -n "${other}" ] || echo /dev/kfd
+            fi
+            if [ "${v}" = 0x10de ]; then
+                bdf="$(mk_pci_full "${d}" | tr 'A-F' 'a-f')"
+                n="$(awk -F: '/^Device Minor:/{gsub(/[[:space:]]/, "", $2); print $2}' "${MK_SYSROOT:-}/proc/driver/nvidia/gpus/${bdf}/information" 2>/dev/null)"
+                if [[ "${n}" =~ ^[0-9]+$ ]] && _mk_char_exists "/dev/nvidia${n}"; then
+                    echo "/dev/nvidia${n}"
+                fi
             fi
         fi
     done | sort -u
@@ -338,21 +354,53 @@ mk_handover_users() { # NODES -> PIDs that hold one open, without this program a
     find /proc/[0-9]*/fd -maxdepth 1 -type l \( "${args[@]:1}" \) 2>/dev/null | cut -d/ -f3 | sort -un \
         | while read -r p; do case "${own}" in *" ${p} "*) ;; *) echo "${p}" ;; esac; done
 }
+_mk_fb_pci() { # platform-fb-dir -> owning PCI BDF if sysfs exposes one
+    local dir="$1" real l base
+    real="$(readlink -f "${dir}" 2>/dev/null || true)"
+    if [[ "${real}" =~ /([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])/ ]]; then
+        echo "${BASH_REMATCH[1],,}"; return 0
+    fi
+    for l in "${dir}"/supplier:pci:*; do
+        [ -e "${l}" ] || continue
+        base="$(basename "${l}")"
+        base="${base#supplier:pci:}"
+        if [[ "${base}" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]$ ]]; then
+            echo "${base,,}"; return 0
+        fi
+    done
+    if [ -e "${dir}/device" ]; then
+        real="$(readlink -f "${dir}/device" 2>/dev/null || true)"
+        if [[ "${real}" =~ /([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])(/|$) ]]; then
+            echo "${BASH_REMATCH[1],,}"; return 0
+        fi
+    fi
+    return 1
+}
 # A card without a driver of its own shows the firmware's picture, which the
 # host would go on writing to: DRIVER/DEVICE of what draws it. On modern
 # kernels simple-framebuffer / efi-framebuffer live under /sys/bus/platform.
 mk_firmware_screens() { # "pci pci ..."
-    local d s has_gpu=""
+    local d s fbdir owner sel_gpus=" " has_boot_gpu=""
     {
         for d in $1; do
-            ! mk_is_gpu "${d}" || has_gpu=1
+            if mk_is_gpu "${d}"; then
+                sel_gpus+="$(mk_pci_full "${d}" | tr 'A-F' 'a-f') "
+                [ "$(cat "$(_mk_dev "${d}")/boot_vga" 2>/dev/null)" = 1 ] && has_boot_gpu=1
+            fi
             for s in "$(_mk_dev "${d}")"/{simple-framebuffer,efi-framebuffer,vesa-framebuffer}.*/driver; do
                 [ -e "${s}" ] && echo "$(basename "$(readlink -f "${s}")")/$(basename "$(dirname "${s}")")"
             done
         done
-        if [ -n "${has_gpu}" ]; then
+        if [ "${sel_gpus}" != " " ]; then
             for s in "${MK_SYSROOT:-}"/sys/bus/platform/devices/{simple-framebuffer,efi-framebuffer,vesa-framebuffer}.*/driver; do
-                [ -e "${s}" ] && echo "$(basename "$(readlink -f "${s}")")/$(basename "$(dirname "${s}")")"
+                [ -e "${s}" ] || continue
+                fbdir="$(dirname "${s}")"
+                if owner="$(_mk_fb_pci "${fbdir}")"; then
+                    [[ "${sel_gpus}" == *" ${owner} "* ]] || continue
+                else
+                    [ -n "${has_boot_gpu}" ] || continue
+                fi
+                echo "$(basename "$(readlink -f "${s}")")/$(basename "${fbdir}")"
             done
         fi
     } | sort -u

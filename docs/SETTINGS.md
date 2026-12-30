@@ -62,7 +62,7 @@ A change counts from the next launch. Keys marked **boot** are part of the boot 
 | `PRESERVE_ON_AUTO_DESTROY` | `false` | `true` also mounts the data partition of a child that was stopped, read-only, and archives it. The host then reads a file system the child wrote |
 | `AUDIT_TIMER_ENABLE` | `true` | a security audit every day; it only reports |
 | `MODULE_SIGNING_ENFORCE` | `false` | **boot**. the host's kernel refuses unsigned modules. Only with a kernel that signs all of its own |
-| `HOST_TAINT_ALLOW_MODULES` | empty | space-separated signed out-of-tree host module names (e.g. `nvidia nvidia_modeset nvidia_drm nvidia_uvm`) permitted by the watcher when `module.sig_enforce=1` is active; unsigned, proprietary, or unlisted modules still trigger a violation |
+| `HOST_TAINT_ALLOW_MODULES` | empty | space-separated signed out-of-tree host module names (e.g. `nvidia nvidia_modeset nvidia_drm nvidia_uvm`) permitted by the watcher when `module.sig_enforce=1` is active; unsigned, proprietary, or unlisted modules still trigger a violation. The running watcher reads this allowlist only at startup, so restart `mkultra-watch.service` after changing it |
 | `CONSOLE_LOG_MAX_MB` | `64` | most that is kept of the child's console output |
 
 ## Results and model
