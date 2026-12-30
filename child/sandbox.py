@@ -22,6 +22,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -48,8 +49,10 @@ DISK_WORKSPACE = "/data/workspace"
 # and what an earlier agent left there must not run at the next login.
 DISK_HOME = "/var/lib/mkultra-home"
 
+SYSCALLS_ALLOW = "@system-service"
 SYSCALLS = ("~@privileged @clock @cpu-emulation @obsolete @swap @mount @module "
-            "@debug @reboot @raw-io")
+            "@debug @reboot @raw-io @keyring io_uring_setup io_uring_enter "
+            "io_uring_register userfaultfd")
 # parts of the child's /etc that programs need; none of them is secret
 ETC = ("alternatives", "bash.bashrc", "bashrc", "ca-certificates", "crypto-policies",
        "inputrc", "ld.so.cache", "ld.so.conf", "ld.so.conf.d",
@@ -135,9 +138,33 @@ def setup():
     subprocess.run(["modprobe", "-q", "mk_transport"], check=False)
     # no tunnel devices next to the loopback in a new network namespace
     write("/proc/sys/net/core/fb_tunnels_only_for_init_net", "2", missing_ok=True)
-    # NVIDIA creates its device nodes from user space, which the agent cannot
+    ensure_gpu_nodes()
+
+
+def ensure_gpu_nodes():
+    """Make handed-over GPU device nodes exist and be reachable from the
+    user-namespaced sandbox (where the agent's outer UID is not in video/render)."""
     if os.path.exists("/sys/module/nvidia_uvm") and os.path.exists("/usr/bin/nvidia-modprobe"):
         subprocess.run(["nvidia-modprobe", "-u", "-c", "0"], check=False)
+    for name in sorted(os.listdir("/dev")):
+        if not GPU_NODES.fullmatch(name):
+            continue
+        path = f"/dev/{name}"
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISCHR(st.st_mode):
+            with contextlib.suppress(OSError):
+                os.chmod(path, 0o666)
+        elif stat.S_ISDIR(st.st_mode):
+            for entry in os.listdir(path):
+                sub = f"{path}/{entry}"
+                try:
+                    if stat.S_ISCHR(os.lstat(sub).st_mode):
+                        os.chmod(sub, 0o666)
+                except OSError:
+                    pass
 
 
 def bind(source, target):
@@ -167,11 +194,13 @@ def nspawn_args(command, tty):
             "--machine=agent", f"--directory={AGENT_ROOT}", "--read-only",
             "--private-users=pick", "--private-users-ownership=auto",
             "--private-network", "--no-new-privileges=yes", "--drop-capability=all",
+            f"--system-call-filter={SYSCALLS_ALLOW}",
             f"--system-call-filter={SYSCALLS}",
             "--link-journal=no", "--resolv-conf=off", "--timezone=off",
             "--user=agent", "--chdir=/workspace/io",
             "--bind-ro=/usr", "--tmpfs=/tmp:mode=1777",
-            f"--bind={IO}:/workspace/io:idmap", f"--bind={HOME}:/home/agent:idmap"]
+            f"--bind={IO}:/workspace/io:idmap", f"--bind={HOME}:/home/agent:idmap",
+            "--setenv=npm_config_ignore_scripts=true"]
     for name in ETC:
         if os.path.exists(f"/etc/{name}") and os.path.lexists(f"{AGENT_ROOT}/etc/{name}"):
             args.append(f"--bind-ro=/etc/{name}")
@@ -180,6 +209,7 @@ def nspawn_args(command, tty):
             args.append(f"--bind=/dev/{name}")
     if "mkultra.model=relay" in cmdline():
         args += [f"--bind-ro={MODEL_DIR}:/run/model",
+                 "--setenv=MKULTRA_MODEL_RELAY=1",
                  "--setenv=OPENAI_BASE_URL=http://127.0.0.1:11434/v1",
                  "--setenv=OLLAMA_HOST=127.0.0.1:11434"]
     if os.environ.get("TERM"):
@@ -215,6 +245,7 @@ def start(command, tty=False, **popen):
     further user namespaces. That is done once inside.py runs: nspawn and its
     helpers have given up their privileges by then."""
     with one_at_a_time():
+        ensure_gpu_nodes()
         proc = subprocess.Popen(nspawn_args(command, tty), **popen)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and proc.poll() is None:

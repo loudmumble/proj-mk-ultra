@@ -347,7 +347,7 @@ step_kernel() {
     fi
     local src="${KERNEL_SRC}" base="${KERNEL_BASE_CONFIG}" track="${KERNEL_TRACK}" menu="${KERNEL_MENUCONFIG}"
     ui_yesno "$(T 3 'Start the build')" "Ready to build. This is the long step:\n\n- running-local: ~15-60 min\n- running: ~1-4 hours\n\nThe build output scrolls on screen; you can leave it running. If it fails, the error is the last lines shown and in ${MK_LOG_DIR}/install.log.\n\nStart now?" y || { mk_warn "kernel build postponed - run the installer again to continue"; exit 0; }
-    local flags=(--src "${src}" --base "${base}" --track "${track}"); [ "${track}" != pinned ] || flags+=(--commit "${KERNEL_PINNED_COMMIT}"); [ "${menu}" = true ] && flags+=(--menuconfig)
+    local flags=(--src "${src}" --base "${base}" --track "${track}"); [ "${track}" != pinned ] || [ -z "${KERNEL_PINNED_COMMIT:-}" ] || flags+=(--commit "${KERNEL_PINNED_COMMIT}"); [ "${menu}" = true ] && flags+=(--menuconfig)
     [ "${MK_DRY_RUN:-0}" = 1 ] && flags+=(--dry-run)
     # stop before the long build when its result could not show the child's screen
     ! mk_kernel_dark none "$(plan_devices)" || flags+=(--need-screen)

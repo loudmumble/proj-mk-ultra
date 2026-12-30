@@ -329,13 +329,24 @@ build_nvidia_arch() {
         mk_warn "NVIDIA: the modules did not compile against ${KVER} - last lines:"; tail -n 12 "${log}" | sed 's/^/      /' >&2
         rm -rf "${bdir}"; return 1
     fi
+    local sighash
+    sighash="$(sed -n 's/^CONFIG_MODULE_SIG_HASH="\([^"]*\)"/\1/p' "${kbuild}/.config" 2>/dev/null | head -1)"
+    sighash="${sighash:-sha256}"
     mkdir -p "${R}/lib/modules/${KVER}/updates/nvidia"
     while IFS= read -r ko; do
         strip --strip-debug "${ko}" 2>/dev/null || true
         # signed with the kernel's own build key when there is one, so the
         # child can keep module signature checking and lockdown on
         if [ -x "${kbuild}/scripts/sign-file" ] && [ -f "${kbuild}/certs/signing_key.pem" ] && [ -f "${kbuild}/certs/signing_key.x509" ]; then
-            "${kbuild}/scripts/sign-file" sha512 "${kbuild}/certs/signing_key.pem" "${kbuild}/certs/signing_key.x509" "${ko}" 2>/dev/null || true
+            if ! "${kbuild}/scripts/sign-file" "${sighash}" "${kbuild}/certs/signing_key.pem" "${kbuild}/certs/signing_key.x509" "${ko}" >> "${log}" 2>&1; then
+                mk_warn "NVIDIA: signing $(basename "${ko}") with ${sighash} failed (see ${log})"
+                if [ "${CHILD_LOCKDOWN:-integrity}" != none ]; then
+                    rm -rf "${bdir}" "${R}/lib/modules/${KVER}/updates/nvidia"
+                    return 1
+                fi
+            fi
+        elif [ "${CHILD_LOCKDOWN:-integrity}" != none ]; then
+            mk_warn "NVIDIA: kernel build key missing (${kbuild}/certs/signing_key.pem) - unsigned modules would be rejected under CHILD_LOCKDOWN=${CHILD_LOCKDOWN}"
         fi
         install -m 0644 "${ko}" "${R}/lib/modules/${KVER}/updates/nvidia/" && n=$((n + 1))
     done < <(find "${src}" -name 'nvidia*.ko' -type f)
